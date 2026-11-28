@@ -39,15 +39,15 @@ The 256 KB image size and this config-field layout place the part in the **MMC21
 ## 2. SGFM program/erase model (from public silicon docs)
 From Freescale AN2286, AN1756 and the SGFM/ColdFire-CFM register model:
 - Registers: a configuration register (CBEIE/CCIE), a **clock-divider (CLKD)** register that must be
-  written once before any command (or no command executes), a **status** register with **CBEIF**
-  (command-buffer-empty, bit 7) and **CCIF** (command-complete, bit 6) plus ACCERR/PVIOL/BLANK, a
-  **command** register, and protection/security registers.
+ written once before any command (or no command executes), a **status** register with **CBEIF**
+ (command-buffer-empty, bit 7) and **CCIF** (command-complete, bit 6) plus ACCERR/PVIOL/BLANK, a
+ **command** register, and protection/security registers.
 - Commands ([*MMC2114*](../docs/references/MMC2114D_Rev1_Apr2002.pdf) Table 10-5): **`$05` erase-verify** (RDARY1 / all 1s), **`$20` word program**
-  (PGM), **`$40` page erase** (PGERS), **`$41` mass erase** (MASERS).
+ (PGM), **`$40` page erase** (PGERS), **`$41` mass erase** (MASERS).
 - Sequence: write CLKD once; clear ACCERR/PVIOL; write the target word to the flash address; write
-  the command; write 1 to CBEIF to launch; poll CCIF until set.
+ the command; write 1 to CBEIF to launch; poll CCIF until set.
 - Granularity: **program = one 32-bit word; page erase = 1 KB** (two interleaved 512-byte pages;
-  low address bits ignored). [C]
+ low address bits ignored). [C]
 
 This **corrects** the earlier inference (in `e46_m3_mk60_kline_access_and_flash.md`) that the erase
 block might be 4 KB from the ZCP padding: SGFM page erase is **1 KB**. Under a 1 KB page, the
@@ -119,27 +119,62 @@ hardware/ID gate. [C] for the image identity; [I] for where the gate lives.
 ## 7. What routes remain (research only)
 With no resident programming path, the only routes that could in principle write this flash are:
 1. Upload a transient routine into SRAM via the factory K-line RAM-exec path (A5 then A6 **K / L / K / O**,
-   proven for RAM by Heinz, NAM3 #147) and have **it** elevate with `mfcr r1, SS4` (`0x10A1`). Elevate
-   is proven on the 818.3 spare. Elevated reads of the MMC2114-family candidate base `0x00D00000`
-   faulted (2026-11-26, `e46_m3_mk60_elevated_mmio_findings.md`). A live program or erase is **not**
-   demonstrated. [open]
+ proven for RAM by Heinz, NAM3 #147) and have **it** elevate with `mfcr r1, SS4` (`0x10A1`). Elevate
+ is proven on the 818.3 spare. Elevated reads of the MMC2114-family candidate base `0x00D00000`
+ faulted (2026-11-26, `e46_m3_mk60_elevated_mmio_findings.md`). A live program or erase is **not**
+ demonstrated. [open]
 2. A bench **BDM/OnCE** route: the M·CORE OnCE port's lockout-recovery mass-erases the whole array
-   (clearing the security word), after which the part is unsecured — destructive, requires a full
-   known-good image to restore, and the OnCE lines are not on the vehicle connector (open-unit
-   only). [C] that the mechanism exists; [I] that it yields a usable reflash.
+ (clearing the security word), after which the part is unsecured — destructive, requires a full
+ known-good image to restore, and the OnCE lines are not on the vehicle connector (open-unit
+ only). [C] that the mechanism exists; [I] that it yields a usable reflash.
 
 SS4 elevate is proven on the 818.3 spare; the elevated SGFMUSTAT read faulted (2026-11-26, see
 `e46_m3_mk60_elevated_mmio_findings.md`). A program/erase stub is not shown. A flashable-unit bootloader image or a captured
 authenticated flash session would still be independent evidence, since the application images do
 not contain a resident programming path.
 
+## 8. JTAG/OnCE connector pinout (MMC2114D reference)
+On this M·CORE part the BDM-equivalent debug interface is the **JTAG/OnCE port**. The MMC2114D
+Rev.1 (April 2002) manual, Section 22.14.18 / Figure 22-17 "Recommended Connector Interface to
+JTAG/OnCE Port" (p. 609), specifies a 14-pin 0.1-inch (center-to-center) header:
+
+| Pin | Signal |
+|-----|--------|
+| 1 | TDI |
+| 2 | GND |
+| 3 | TDO |
+| 4 | GND |
+| 5 | TCLK |
+| 6 | GND |
+| 7 | KEY (no connect) |
+| 8 | GPIO/SI |
+| 9 | TARGET_RESET (wired-OR with system reset; must be able to assert/monitor system RESET) |
+| 10 | TMS |
+| 11 | TARGET VDD |
+| 12 | DE (debug enable) |
+| 13 | GPIO/SO |
+| 14 | TRST |
+
+Each signal has a 10 kΩ pull referenced to TARGET VDD. GPIO/SI and GPIO/SO are **not** required
+for OnCE operation; they exist only for the optional high-speed download interface. [C]
+
+This is the generic MMC2114 recommended connector from the datasheet — what the silicon exposes —
+not a verified mapping of pads or a harness on any MK60 board.
+
+Live E46 MK60 818.3 (M3) bench work since this section was first drafted strengthens why this
+pinout matters: elevated/diag-session probes of the MMC2114-family SGFM/clock windows fault or
+no-reply, and the on-chip EFFFxx NVM controller is structurally a data-NVM path (not the
+18-bit code-flash programmer). With no resident code-flash path reachable from mfg/diag context,
+OnCE/BDM on a spare remains the named hardware lever. Board-level pad identification against this
+14-pin reference is still **[open]** — nothing in the K-line work touched TCK/TMS/TDI/TDO/TRST.
+
 ## Open questions
 - [x] SS4 elevate (`0x10A1`) on the 818.3 spare, 2026-11-26. The following elevated halfword
-      reads of the MMC2114-family candidate bases faulted. See
-      `e46_m3_mk60_elevated_mmio_findings.md`.
+ reads of the MMC2114-family candidate bases faulted. See
+ `e46_m3_mk60_elevated_mmio_findings.md`.
 - [ ] A live program or erase. Not shown. Next lever named there: OnCE/BDM on a spare.
 - [ ] Whether the SGFM protection registers (seeded from the 0x200 field) would allow a RAM routine
-      to program the cal pages at all.
+ to program the cal pages at all.
 - [ ] Whether a program must also write the ECC window at `0x00100000+`, or ECC is automatic.
 - [ ] The external programming path (bootloader / authenticated mode); not present in any image here.
 
