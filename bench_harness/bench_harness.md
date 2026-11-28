@@ -76,7 +76,7 @@ A lot of these parts can also be found used in your local junkyard or online, si
 
 I laid the harness out as follows. Staggering the 12V and GND splices helps keep its profile down.
 
-![MK60 -> OBD II Harness No Sleeve (TODO)](pictures/TODO)
+![MK60 -> OBD II Harness Wiring](pictures/mk60_obd_harness_wiring.jpg)
 
 ### OBD II Connector Boot
 
@@ -211,6 +211,9 @@ STEP files in `./parts/gauge.s_mk60_interface_case/`.
 6. Plug connectors into Gauge.S.
 7. Slide top clamshell into place, making sure perimeter lips and bores for the relay retaining pins aren't getting caught up on anything.
 8. Install and tighten the three M3 screws.
+
+> [!NOTE]
+> The perimeter lip on the case is tightly toleranced to avoid rattles. If opening the case back up, run a plastic pry tool along the seam. Alternate prying from one side to the other and it should pop open.
 
 ### Final Product
 
