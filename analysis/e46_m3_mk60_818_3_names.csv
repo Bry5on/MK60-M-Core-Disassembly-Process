@@ -798,3 +798,177 @@ address,kind,old_name,new_name,confidence,source,basis
 000181B8,function,FUN_000181b8,math_helper_181b8,[I],818.3 listing (large-body decode),no callees/RAM; pure register math (in the abs_sat/clamp math-helper block)
 0003CB88,function,FUN_0003cb88,timer_channel_config_cb88,[I],"818.3 listing (timer channel config, line-decoded)","FACT (line-decoded): index(r2)+flags(r3) selector configuring TPU/timer channels; switches live bank 0x00FF8032/34/2E vs shadow 0x007F8032/34/2E, bit set/clear per flag. Promoted from batch-8 tentative (was held as fp-over-extended into cal-table region) — real code, not a cal table"
 0003C920,function,FUN_0003c920,timer_channel_config_shadow_c920,[I],"818.3 listing (timer channel config, line-decoded)","FACT (line-decoded): sibling of 0x3CB88; index(r2)+flags(r3) selector over shadow timer bank 0x007F8032/2E, bit set/clear. Promoted from batch-8 tentative (was held as fp-over-extended into cal-table region)"
+0002D162,function,FUN_0002d162,channel_b_block_compute_d162,[I],818.3 listing (batch 9 decode),0x2E2A4+ayc_scale(0x2FA48)+0x2FC58; large channel-B filter array 0x400B04-0x400B4C + 0x400C/D + 0x400D94-9C; const 0x3EC14
+0002E088,function,FUN_0002e088,channel_c40_filter_e088,[I],818.3 listing (batch 9 decode),delta_div_clamp_sym+0x2FC58; 0x400C40-0x400C5A + 0x400D17-22
+0003092A,function,FUN_0003092a,channel_d_block_update_3092a,[I],818.3 listing (batch 9 decode),0x30058/0x300F8/0x30600; 0x400B06/08 + 0x400DA4-0x400DEE; consts 0x3EBDC+/0x3EC14
+0002250C,function,FUN_0002250c,drvmode_tyre_calc_2250c,[I],818.3 listing (batch 9 decode),0x215FC+shared drvmode helper 0x22B22; driver-mode block 0x4008E4-0x400901 + 0x400730-73E + channel bank
+000225C0,function,FUN_000225c0,drvmode_tyre_calc_225c0,[I],818.3 listing (batch 9 decode),shared drvmode helper 0x22B22; driver-mode block 0x4008E4-0x400901 + channel bank
+000226A0,function,FUN_000226a0,drvmode_tyre_calc_226a0,[I],818.3 listing (batch 9 decode),shared drvmode helper 0x22B22; driver-mode block 0x4008E4-0x400901
+0002273C,function,FUN_0002273c,drvmode_tyre_calc_2273c,[I],818.3 listing (batch 9 decode),shared drvmode helper 0x22B22; driver-mode block 0x4008E4-0x400901
+00022B5A,function,FUN_00022b5a,drvmode_tyre_tol_calc_22b5a,[I],818.3 listing (batch 9 decode),tyre_tol_normalise; driver-mode block 0x4008E4-0x4008F6
+00022C44,function,FUN_00022c44,drvmode_field_calc_22c44,[I],818.3 listing (batch 9 decode),no callees; driver-mode block 0x4008E8-0x400900 + channel bank
+00022D48,function,FUN_00022d48,drvmode_field_calc_22d48,[I],818.3 listing (batch 9 decode),no callees; driver-mode fields 0x4008EC/FA
+00022E4A,function,FUN_00022e4a,drvmode_field_calc_22e4a,[I],818.3 listing (batch 9 decode),0x215FC; driver-mode block 0x4008FA-904 + 0x400DFC
+000238F8,function,FUN_000238f8,drvmode_leaf_238f8,[I],818.3 listing (batch 9 decode),no callees; 0x400644 gate (drvmode leaf)
+000239AC,function,FUN_000239ac,drvmode_select_dispatch_239ac,[I],818.3 listing (batch 9 decode),drvmode selector: calls drvmode_main_compute(0x22F76)+0x238F8+wheel_minmax_select+drvmode_calc_23c74+0x24198; control block + channel bank
+00023AE8,function,FUN_00023ae8,drvmode_table_calc_23ae8,[I],818.3 listing (batch 9 decode),jump table; 0x17074; control block 0x401035-0x40103D
+00023B9C,function,FUN_00023b9c,drvmode_eeprom_calc_23b9c,[I],818.3 listing (batch 9 decode),eeprom_block_read; 0x4008E1/986/99B + 0x401046 + channel bank
+0000F276,function,FUN_0000f276,dsc_curve_calc_f276,[I],818.3 listing (batch 9 decode),abs_sat16+0x181A2+clamp_s16+interp_linear_xy; state block 0x400337-0x40049C; curves 0x3D14E+
+0000D824,function,FUN_0000d824,dsc_iir_calc_d824,[I],818.3 listing (batch 9 decode),abs_sat16+clamp_s16+iir_blend_q8; 0x400480/4AE-4B2
+0000D69A,function,FUN_0000d69a,dsc_iir_calc_d69a,[I],818.3 listing (batch 9 decode),abs_sat16+clamp_s16+iir_blend_q8; 0x400470-4AC + coding 0x40100E; consts 0x3D416/432
+000036B8,function,FUN_000036b8,channel_calc_36b8,[I],818.3 listing (batch 9 decode),abs_sat16; control block 0x401043-0x4010D0
+00004392,function,FUN_00004392,channel_calc_4392,[I],818.3 listing (batch 9 decode),no callees; control block 0x401038-0x4010B8 + channel bank
+00004924,function,FUN_00004924,channel_calc_4924,[I],818.3 listing (batch 9 decode),0x3B50+0x81BE; control block 0x401052/74/0x4010D0
+000014C0,function,FUN_000014c0,channel_dispatch_14c0,[I],818.3 listing (batch 9 decode),jump table; 6 callees incl yaw_corr_gate_flag(0x7290); control block 0x401035-0x4010D8 + channel bank
+00003DA8,function,FUN_00003da8,channel_calc_3da8,[I],818.3 listing (batch 9 decode),no callees; control block 0x401036-0x401100 + channel bank
+00002198,function,FUN_00002198,channel_calc_2198,[I],818.3 listing (batch 9 decode),no callees (callee of channel_calc_1fec); control block 0x401035-082 + channel bank
+00005AFE,function,FUN_00005afe,channel_calc_5afe,[I],818.3 listing (batch 9 decode),0x5A7E; 0x400305 + control block 0x401035-0x401106
+000054C0,function,FUN_000054c0,channel_calc_54c0,[I],818.3 listing (batch 9 decode),no callees; control block 0x401048-0x401106
+00007C2C,function,FUN_00007c2c,channel_dispatch_7c2c,[I],818.3 listing (batch 9 decode),sub-dispatcher: 5 callees (0x74F4/77D4/7840/7BA6/8084); control block + channel bank
+00007952,function,FUN_00007952,channel_curve_calc_7952,[I],818.3 listing (batch 9 decode),0x7934+curve_interp_s16; 0x4007B6/CC + 0x401074/0x401100; consts 0x3CF62/78
+00007F38,function,FUN_00007f38,channel_curve_calc_7f38,[I],818.3 listing (batch 9 decode),0x3250+curve_interp_s16; control block + channel bank; consts 0x3CD2C/0x3CE26/3C
+000018B4,function,FUN_000018b4,channel_calc_18b4,[I],818.3 listing (batch 9 decode),no callees; 0x400644 + 0x4010C4/D0
+0002559C,function,FUN_0002559c,yaw_actuator_calc_2559c,[I],818.3 listing (batch 9 decode),iir_blend_q8+clamp_sym16_091A26; 0x400974-0x4009C8 + 0x4009F1 gate
+00025442,function,FUN_00025442,yaw_actuator_calc_25442,[I],818.3 listing (batch 9 decode),abs_sat16+clamp_sym16; 0x400974-0x4009C1 + 0x4009F1 gate (sibling of 0x2559C)
+00024D1A,function,FUN_00024d1a,yaw_actuator_fault_24d1a,[I],818.3 listing (batch 9 decode),abs_sat16+iir_blend_q8+0x24E2A+fault_report+fault_latched; 0x400959-0x4009DE + 0x4009F1; consts 0x3E974+
+0001ABF8,function,FUN_0001abf8,asic_fault_monitor_1abf8,[I],818.3 listing (batch 9 decode),fault_report_latch; ASIC status 0x400626-62A + 0x4006E8-708 + 0x401152
+00032FD6,function,FUN_00032fd6,fault_mem_calc_32fd6,[I],818.3 listing (batch 9 decode),0x34550; fault/diag memory block 0x400E00-E08 + 0x400E43/46
+00014A40,function,FUN_00014a40,diag_record_calc_14a40,[I],818.3 listing (batch 9 decode),diag subs (0x14B7C/4C4E/4D4A/54A0)+curve_interp+0x24846; diag buffer 0x400531-596 + coding 0x401016
+0001477E,function,FUN_0001477e,diag_select_dispatch_1477e,[I],818.3 listing (batch 9 decode),jump table; diag subs + _is_off + coding_bit6_is_set + 0x3B592; diag buffer 0x400530-5A0
+000358CC,function,FUN_000358cc,coding_block_calc_358cc,[I],818.3 listing (batch 9 decode),no callees; coding/output block 0x400EB6-0x400F90
+00035EE4,function,FUN_00035ee4,coding_block_calc_35ee4,[I],818.3 listing (batch 9 decode),no callees; output/coding block 0x400F04-0x400FB2
+00035BAC,function,FUN_00035bac,coding_block_calc_35bac,[I],818.3 listing (batch 9 decode),no callees; output/coding block 0x400EC6-0x400FB2 (sibling of 0x35EE4)
+0000163C,function,FUN_0000163c,channel_scheduler_163c,[I],818.3 listing (batch 10 decode),jump-table scheduler: fans into ~20 channel-calc leaves (0x16E8/18B4/19CC/1BD6/1D24/288C/2930/2958/2C80/3264/331C/3378/346C/A8E0/CF34/CFA8/D21A); control block 0x401035+ + channel bank 0x401700
+0000421E,function,FUN_0000421e,channel_calc_dispatch_421e,[I],818.3 listing (batch 10 decode),dispatcher: 8 channel-calc callees (0x3A98/3B50/4006/4854/4AAC/4E20/54C0/81BE); control block 0x401043-074
+0000D21A,function,FUN_0000d21a,channel_dispatch_d21a,[I],818.3 listing (batch 10 decode),mixed dispatcher: 0x3320+fault_gate_calc_d0a8+0xD19A+asic subs 0x198E4/1994E/19A3C; 0x401074/8E
+00002570,function,FUN_00002570,channel_dispatch_2570,[I],818.3 listing (batch 10 decode),jump table; channel_dispatch_14c0+0x23CE+0x26CA; control block + channel bank
+000024BC,function,FUN_000024bc,channel_dispatch_24bc,[I],818.3 listing (batch 10 decode),jump table; same callee set as 0x2570 (0x14C0+0x23CE+0x26CA); control block + channel bank (sibling)
+0000140C,function,FUN_0000140c,hyd_plant_entry_140c,[I],818.3 listing (batch 10 decode),hyd_plant_main(0xA8E4)+0x1028+0x23CC+0x8278; control block 0x40105C-0x4010B8 + channel bank
+0000D57E,function,FUN_0000d57e,dsc_iir_calc_d57e,[I],818.3 listing (batch 10 decode),abs_sat16+clamp_s16+iir_blend_q8; 0x400470-4AC; curves 0x3D416/432/4F6/512
+0000D3C8,function,FUN_0000d3c8,dsc_rate_calc_d3c8,[I],818.3 listing (batch 10 decode),abs_sat16+clamp_s16+iir_blend_q8+rate_limit_step16+0x2991C; 0x400472-4BC + 0x4004F3; curves 0x3D44E+
+0000D4CC,function,FUN_0000d4cc,dsc_iir_calc_d4cc,[I],818.3 listing (batch 10 decode),clamp_s16+iir_blend_q8 (callee of dsc_iir_calc_112b0); 0x400480 + coding 0x40100E; curves 0x3D44E+
+0000F414,function,FUN_0000f414,dsc_calc_f414,[I],818.3 listing (batch 10 decode),abs_sat16+0x18 math helpers+clamp_s16; 0x400426/474 + 0x400934-938
+000106C4,function,FUN_000106c4,dsc_calc_106c4,[I],818.3 listing (batch 10 decode),no callees; 0x40034D/7D5 + 0x400922/931/934 + 0x400DFA/DFE
+00012136,function,FUN_00012136,dsc_curve_calc_12136,[I],818.3 listing (batch 10 decode),no callees; 0x40044E-464 + channel bank
+00011D34,function,FUN_00011d34,dsc_calc_11d34,[I],818.3 listing (batch 10 decode),0x136AC+clamp_s16+0x20974; 0x400350/44E + 0x4007C0-7E4; const 0x3D00A
+00008F18,function,FUN_00008f18,channel_calc_8f18,[I],818.3 listing (batch 10 decode),no callees; control block 0x4010B8-0x4010D0
+00003378,function,FUN_00003378,channel_calc_3378,[I],818.3 listing (batch 10 decode),no callees; 0x40105C/082
+0000CFA8,function,FUN_0000cfa8,channel_calc_cfa8,[I],818.3 listing (batch 10 decode),no callees; 0x401128/130
+000055FC,function,FUN_000055fc,channel_calc_55fc,[I],818.3 listing (batch 10 decode),no callees; control block 0x40103D-0x4010D0
+00004854,function,FUN_00004854,channel_calc_4854,[I],818.3 listing (batch 10 decode),no callees (callee of dispatch 0x421E); 0x4010D0
+00007AE0,function,FUN_00007ae0,channel_calc_7ae0,[I],818.3 listing (batch 10 decode),0x7AA8; control block 0x40103D-0x401100
+000022F8,function,FUN_000022f8,channel_calc_22f8,[I],818.3 listing (batch 10 decode),no callees; control block 0x401036-0x4010D0 + channel bank
+00002CAC,function,FUN_00002cac,channel_calc_2cac,[I],818.3 listing (batch 10 decode),no callees; control block 0x40104C-070
+00003264,function,FUN_00003264,channel_calc_3264,[I],818.3 listing (batch 10 decode),abs_sat16; control block + 0x4008E6 + channel bank
+00005C26,function,FUN_00005c26,channel_calc_5c26,[I],818.3 listing (batch 10 decode),0x5A7E (sibling of channel_calc_5afe); 0x400305 + control block
+000023D4,function,FUN_000023d4,channel_calc_23d4,[I],818.3 listing (batch 10 decode),no callees; control block 0x401036-0x4010D0
+00003F1C,function,FUN_00003f1c,channel_calc_3f1c,[I],818.3 listing (batch 10 decode),no callees; control block 0x401036-0x4010D0
+0000346C,function,FUN_0000346c,channel_calc_346c,[I],818.3 listing (batch 10 decode),no callees; control block 0x401038-082 + channel bank
+00005D46,function,FUN_00005d46,channel_calc_5d46,[I],818.3 listing (batch 10 decode),no callees; 0x400305 + control block
+0000288C,function,FUN_0000288c,channel_calc_288c,[I],818.3 listing (batch 10 decode),no callees; control block 0x401035-074
+00003D22,function,FUN_00003d22,channel_calc_3d22,[I],818.3 listing (batch 10 decode),no callees; control block 0x401035-0x401100 + channel bank
+0000D19A,function,FUN_0000d19a,channel_calc_d19a,[I],818.3 listing (batch 10 decode),0x215FC; 0x401051
+000063EA,function,FUN_000063ea,channel_calc_63ea,[I],818.3 listing (batch 10 decode),self-loop+0x6B1C+0x8158; 0x400300/305 + control block + channel bank
+000064D2,function,FUN_000064d2,channel_calc_64d2,[I],818.3 listing (batch 10 decode),0x63EA+0x6B1C+0x8158 (sibling of 0x63EA); 0x400300/305 + control block
+00007840,function,FUN_00007840,channel_curve_calc_7840,[I],818.3 listing (batch 10 decode),curve_interp_s16; control block + 0x4010C6; curves 0x3CEF6/F12
+00008084,function,FUN_00008084,channel_curve_calc_8084,[I],818.3 listing (batch 10 decode),curve_interp_s16; control block 0x401070-0x40108E; curves 0x3CE26/3C
+0000D0A8,function,FUN_0000d0a8,fault_gate_calc_d0a8,[I],818.3 listing (batch 10 decode),0x2B8F8+cluster_fault_any; control block + 0x40094E
+00012D72,function,FUN_00012d72,math_table_calc_12d72,[I],818.3 listing (batch 10 decode),no RAM; pure table math; consts 0x3D23C/248
+0001305C,function,FUN_0001305c,nvm_param_calc_1305c,[I],818.3 listing (batch 10 decode),eeprom_block_read; 0x4004DE-4F6 + coding 0x40100E; consts 0x3D226+/0x3D3DE
+00013BAC,function,FUN_00013bac,diag_record_calc_13bac,[I],818.3 listing (batch 10 decode),no callees; diag buffer 0x400531-584 + channel bank
+00013724,function,FUN_00013724,diag_record_calc_13724,[I],818.3 listing (batch 10 decode),diag_record_build(0x148C0); diag buffer 0x400531-59E
+000137F6,function,FUN_000137f6,diag_record_calc_137f6,[I],818.3 listing (batch 10 decode),_is_off+coding_bit6_is_set+0x3B592; diag buffer 0x400531-582
+00013898,function,FUN_00013898,diag_record_calc_13898,[I],818.3 listing (batch 10 decode),no callees (callee of diag_record_dispatch_13974); diag buffer 0x400531-582
+00016C4E,function,FUN_00016c4e,system_init_dispatch_16c4e,[I],818.3 listing (batch 11 decode),jump-table top-level init sequencer: ~19 callees incl mfg_session_start+image_check_range_validate(0x15CAC)+digio_strap_read_elevated(0x3C730)+subsystem inits (0x1BF50/1DF38/23B9C/2D138/31474/328E4/34F0C); RAM 0x400000/300/621-680 + 0x40113C + 0x401800
+0003109A,function,FUN_0003109a,nvm_param_dispatch_3109a,[I],818.3 listing (batch 11 decode),NVM param dispatcher: ecu_in_test_mode+eeprom calc subs(0x31254/276/292/2AC/2CA)+diag_status_mode_bit; NVM buffer 0x4011BB/BE/EC; consts 0x3EEA0/0x3F680
+0001B6AA,function,FUN_0001b6aa,can_tx_table_dispatch_1b6aa,[I],818.3 listing (batch 11 decode),jump table over 9-entry config table (consts 0x3DB2C-0x3DBAC); calls 0x19F04; 0x400701
+00003CA8,function,FUN_00003ca8,channel_calc_dispatch_3ca8,[I],818.3 listing (batch 11 decode),dispatcher: 0x3D10+channel_calc_3d22+0x451A/5764/6614; control block + channel bank
+00007BA6,function,FUN_00007ba6,channel_curve_dispatch_7ba6,[I],818.3 listing (batch 11 decode),curve-calc sub-dispatcher: 0x74F4/channel_curve_calc_77d4/7840/7952/channel_calc_7ae0/8084; control block + channel bank
+00013630,function,FUN_00013630,diag_main_dispatch_13630,[I],818.3 listing (batch 11 decode),jump-table diag dispatcher: diag_record_dispatch_13974+diag_main_build_13EBA+diag_select_dispatch_1477E+0x148C0+coding_feature_get; diag buffer 0x400530-59E; const 0x3E0A8
+00002660,function,FUN_00002660,channel_dispatch_2660,[I],818.3 listing (batch 11 decode),jump table; channel_dispatch_14c0+0x23CE+0x26CA (sibling of 0x2570/24BC)
+000026F2,function,FUN_000026f2,channel_dispatch_26f2,[I],818.3 listing (batch 11 decode),jump table; channel_dispatch_14c0+0x23CE+0x26CA (sibling set)
+0002C18E,function,FUN_0002c18e,channel_b_filter_c18e,[I],818.3 listing (batch 11 decode),0x30236; channel-B block 0x400B0F-B46 + 0x400C22/CA8/CB8 + 0x400D17-2E; consts 0x3EBE4-0x3EC14
+00036A74,function,FUN_00036a74,coding_output_calc_36a74,[I],818.3 listing (batch 11 decode),curve_interp_s16; coding/output block 0x400EB6-0x400FD8; const 0x3FBA0
+00035726,function,FUN_00035726,coding_output_calc_35726,[I],818.3 listing (batch 11 decode),0x20974+coding_block_calc_358cc; output block 0x400EB6-0x400FAA
+000354B6,function,FUN_000354b6,coding_output_calc_354b6,[I],818.3 listing (batch 11 decode),no callees; output/coding block 0x400EC6-0x400FB2 (sibling of 0x358CC/35EE4)
+000249EE,function,FUN_000249ee,yaw_fault_calc_249ee,[I],818.3 listing (batch 11 decode),abs_sat16+fault_report_latch; 0x400910/912/95E/962 + 0x40097E/9AB
+00029A90,function,FUN_00029a90,yaw_fault_calc_29a90,[I],818.3 listing (batch 11 decode),abs_sat16+fault_report_latch+0x34C0A; 0x400932/959 + 0x4009EE/F0/0x400A0E
+00024E2A,function,FUN_00024e2a,ayc_calc_24e2a,[I],818.3 listing (batch 11 decode),no callees (callee of yaw_actuator_fault_24d1a); 0x400924
+00024680,function,FUN_00024680,ayc_calc_24680,[I],818.3 listing (batch 11 decode),no callees; 0x4005BA + 0x4008D6/942 + channel bank
+000345D0,function,FUN_000345d0,fault_mem_calc_345d0,[I],818.3 listing (batch 11 decode),0x15594+fault_report_latch; fault mem 0x400E00 + 0x400E8A-8F
+00033F22,function,FUN_00033f22,fault_mem_calc_33f22,[I],818.3 listing (batch 11 decode),fault_report_latch+0x3401A; fault mem 0x400E00/E08 + 0x400E43-45 + 0x40113C
+00018366,function,FUN_00018366,digio_access_18366,[I],818.3 listing (batch 11 decode),digio_3f_access(0x16494)+asic_cmd_issue(0x18A2A)+ecu_in_test_mode; 0x400626/69C-69E + 0x401152/57 (sibling of digio_fault_dispatch_187dc)
+0001928C,function,FUN_0001928c,asic_sensor_calc_1928c,[I],818.3 listing (batch 11 decode),0x193E0+0x160A; ASIC fields 0x40062A/69C/70C
+0001A4C2,function,FUN_0001a4c2,asic_status_calc_1a4c2,[I],818.3 listing (batch 11 decode),0x18784+clear_status_bits_struct(0x187C2)+0x1A59A/5AE+fault_report_latch; ASIC 0x40062A/6A2/6A4/6C2
+0001A8CC,function,FUN_0001a8cc,asic_cmd_loop_1a8cc,[I],818.3 listing (batch 11 decode),self-loop+0x1A884+0x3C118; ASIC buffer 0x400624-629 + 0x4006C2
+0003C79C,function,FUN_0003c79c,timer_config_c79c,[I],818.3 listing (batch 11 decode),no RAM; TIMER regs 0x7F8030/32 + 0xFF8010/24/30/32 (timer-module register config)
+00016D88,function,FUN_00016d88,image_check_16d88,[I],818.3 listing (batch 11 decode),no callees; 0x4005AE + 0x40118B (image/config range check)
+00010604,function,FUN_00010604,dsc_state_calc_10604,[I],818.3 listing (batch 11 decode),abs_sat16 (callee of dsc_state_compute_10020); 0x400322/324 + 0x400730-748 + 0x400F94
+00010658,function,FUN_00010658,dsc_state_calc_10658,[I],818.3 listing (batch 11 decode),"abs_sat16 (callee of dsc_state_compute_10020, sibling of 0x10604); 0x400322/324 + 0x400F94"
+0000D31C,function,FUN_0000d31c,dsc_iir_calc_d31c,[I],818.3 listing (batch 11 decode),abs_sat16+iir_blend_q8; 0x40046E-49C
+0000D37E,function,FUN_0000d37e,dsc_calc_d37e,[I],818.3 listing (batch 11 decode),no callees; 0x40046E/476/484
+0000D7B8,function,FUN_0000d7b8,dsc_iir_calc_d7b8,[I],818.3 listing (batch 11 decode),abs_sat16+clamp_s16+iir_blend_q8; 0x40031C/332/477/734
+0001075C,function,FUN_0001075c,dsc_calc_1075c,[I],818.3 listing (batch 11 decode),no callees; 0x400922/931/934
+0001391A,function,FUN_0001391a,diag_record_calc_1391a,[I],818.3 listing (batch 11 decode),_is_off+coding_bit6_is_set+0x3B592; diag buffer 0x400531-57E (sibling of 0x137F6)
+00002C08,function,FUN_00002c08,channel_calc_2c08,[I],818.3 listing (batch 11 decode),no callees; control block 0x40104C-074 + channel bank
+00003324,function,FUN_00003324,channel_calc_3324,[I],818.3 listing (batch 11 decode),no callees; control block 0x40105C/082
+00003664,function,FUN_00003664,channel_calc_3664,[I],818.3 listing (batch 11 decode),no callees; control block 0x401035/082
+0000385C,function,FUN_0000385c,channel_calc_385c,[I],818.3 listing (batch 11 decode),no callees; 0x4010D0
+0000901E,function,FUN_0000901e,channel_calc_901e,[I],818.3 listing (batch 11 decode),no callees; 0x400644/918
+00009A68,function,FUN_00009a68,channel_calc_9a68,[I],818.3 listing (batch 11 decode),no callees; 0x401036/066 + channel bank
+0000CF34,function,FUN_0000cf34,channel_calc_cf34,[I],818.3 listing (batch 11 decode),no callees; 0x401038 + 0x4010E4
+00005CDE,function,FUN_00005cde,channel_calc_5cde,[I],818.3 listing (batch 11 decode),no callees; 0x400305 + control block 0x401035-0x401106
+000065B2,function,FUN_000065b2,channel_calc_65b2,[I],818.3 listing (batch 11 decode),no callees; 0x400305
+000077D4,function,FUN_000077d4,channel_curve_calc_77d4,[I],818.3 listing (batch 11 decode),curve_interp_s16; control block + 0x4010C6; curves 0x3CEF6/F12
+00000FE8,function,FUN_00000fe8,channel_calc_fe8,[I],818.3 listing (batch 11 decode),no callees; 0x40092C + 0x40105C/072
+00032022,function,FUN_00032022,nvm_commit_block_32022,[I],818.3 listing (batch 11 decode),ORPHAN (zero static inbound): nvm_commit_write(0x15F5E); NVM seq 0x4011B9/E4/E7/E8; consts 0x3EDF0-0x3EE08
+000321CC,function,FUN_000321cc,nvm_commit_block_321cc,[I],818.3 listing (batch 11 decode),ORPHAN (zero static inbound): nvm_commit_write(0x15F5E)+0x1C7A2/80E; NVM seq 0x4011B9/E4/E5/E8; consts 0x3EE10/18
+00031A82,function,FUN_00031a82,nvm_seq_calc_31a82,[I],818.3 listing (batch 11 decode),ORPHAN (zero static inbound): 0x30F5C/F7C/31A34; NVM seq 0x4011E4-F6
+0001804A,function,FUN_0001804a,task_main_dispatch_1804a,[I],818.3 listing (batch 12 decode),top-level task scheduler: 12 callees incl asic_io_dispatch(0x189C4)+asic_qspi_prep+asic_selftest(0x1A9B6)+mfg_command_dispatch_main(0x1AD30)+can_veh_task_dispatch(0x1BFE0)+ecu_mode_ge; 0x400626/652
+0001E56C,function,FUN_0001e56c,diag_main_calc_1e56c,[I],818.3 listing (batch 12 decode),large diag computation (callee of diag_main_build_13EBA): 7 diag subs 0x1E66E/E73A/EA04/EF52/F04E/F0CE/F25C; diag buffer 0x400508-852; consts 0x3E0A8+
+0001F44C,function,FUN_0001f44c,valve_dispatch_1f44c,[I],818.3 listing (batch 12 decode),jump-table valve/hydraulic dispatcher: 9 valve subs 0x1F4F2/5A2/742/834/A10/2007C/2046E/20544/20756; 0x400846 + 0x400F04
+000190C6,function,FUN_000190c6,asic_sensor_dispatch_190c6,[I],818.3 listing (batch 12 decode),jump table; 7 ASIC sensor subs 0x18FF8/906C/918C/920E/928C/936A/937C; 0x40070C
+00036492,function,FUN_00036492,tcs_slip_dispatch_36492,[I],818.3 listing (batch 12 decode),jump table; 0x3622C+coding_output_calc_36264+0x3632A/363A6+tcs_yaw_slip_term(0x363FC)+0x39164; channel bank
+00035A40,function,FUN_00035a40,coding_output_dispatch_35a40,[I],818.3 listing (batch 12 decode),0x20974+0x35A28/35CEE/36032; coding/output block 0x400EC6-0x400FB2; const 0x3FA14
+00031594,function,FUN_00031594,coding_status_dispatch_31594,[I],818.3 listing (batch 12 decode),jump table; vehicle_status_dispatch(0x1DF88)+0x21D0C+coding_feature_get; coding state 0x4011F9-0x401202
+00014B7C,function,FUN_00014b7c,diag_record_calc_14b7c,[I],818.3 listing (batch 12 decode),self-loop+0x14C4E/4D4A/54A0+curve_interp_s16; diag buffer 0x400563-596 + coding 0x401016; curves 0x3D83C+ (sibling of diag_record_calc_14a40)
+00017DEC,function,FUN_00017dec,can_rx_dispatch_17dec,[I],818.3 listing (batch 12 decode),0x17E92/EAA+can_rx_calc_17ec2+0x1E202; 0x400613/63D/63F
+00017EC2,function,FUN_00017ec2,can_rx_calc_17ec2,[I],818.3 listing (batch 12 decode),0x17F6A+0x1E202; 0x40063D/63F
+0001BA76,function,FUN_0001ba76,mfg_rx_handler_1ba76,[I],818.3 listing (batch 12 decode),jump table; mfg_memcpy+mfg_reply_send+mfg_rx_descriptor (sibling of 0x1BB46/1B9AE); mfg buffers 0x4005C2-71E + 0x400DF4-E00
+0001B9AE,function,FUN_0001b9ae,mfg_rx_handler_1b9ae,[I],818.3 listing (batch 12 decode),jump table; mfg_memcpy+mfg_reply_send+mfg_rx_descriptor+0x3C374; mfg buffers 0x4005C2-71E + 0x400DF4-E00; consts 0x3C374/0x3DB08
+000326D8,function,FUN_000326d8,nvm_seq_calc_326d8,[I],818.3 listing (batch 12 decode),0x1555C/15566+0x31720; NVM seq 0x4011B9-0x4011F8
+00030CE4,function,FUN_00030ce4,nvm_param_calc_30ce4,[I],818.3 listing (batch 12 decode),0x1626C+0x19F04+eeprom subs 0x31202/254/276; NVM 0x4011BE/E4/EC; const 0x3EC70
+00030A4E,function,FUN_00030a4e,nvm_uart_calc_30a4e,[I],818.3 listing (batch 12 decode),uart_flags_get+0x15572+0x2D3E4/436+0x32662; NVM 0x4011B9/BB + 0x400DF2
+00032BC0,function,FUN_00032bc0,nvm_fault_commit_32bc0,[I],818.3 listing (batch 12 decode),nvm_commit_write(0x15F5E)+0x161E4+0x19DC0+fault_report; fault mem 0x400E00-E61 + channel bank; const 0x3F682
+000162A0,function,FUN_000162a0,eeprom_qspi_xfer_162a0,[I],818.3 listing (batch 12 decode),eeprom_read(0x163A6)+0x30DBC+qspi_xfer(0x3C3F4)+qspi_cs(0x3C468); 0x40118A/8C; consts 0x3C3F4/468/0x3DA5C/AA0
+00034CBC,function,FUN_00034cbc,can_fault_mem_34cbc,[I],818.3 listing (batch 12 decode),can_mailbox_enable_or_tx(0x156AC)+0x2A1A4; 0x400614 + fault mem 0x400E86-0x400EA4 + 0x40113C
+00015594,function,FUN_00015594,can_hw_status_read_15594,[I],818.3 listing (batch 12 decode),can_hw_status_decode(0x3BAE0)+asic_qspi_cmd_xfer(0x3C1AC); 0x401134
+0003C050,function,FUN_0003c050,can_hw_init_c050,[I],818.3 listing (batch 12 decode),CAN hardware init/config: QSPI/CAN regs 0xFFFA08-0x0E + 0x40102C
+00032EF8,function,FUN_00032ef8,fault_mem_calc_32ef8,[I],818.3 listing (batch 12 decode),fault_report_latch+fault_latched; 0x400E06/E3D/E42 + 0x40113C
+00017164,function,FUN_00017164,fault_report_17164,[I],818.3 listing (batch 12 decode),0x1724E/725A+fault_report_latch+fault_latched; 0x40063A/69F + 0x40113C/119B
+00024B34,function,FUN_00024b34,ayc_fault_calc_24b34,[I],818.3 listing (batch 12 decode),0x184BA+0x198E4+ecu_in_test_mode+fault_report_latch; 0x40094A + 0x400DFC-E00
+00024C60,function,FUN_00024c60,yaw_actuator_calc_24c60,[I],818.3 listing (batch 12 decode),abs_sat16+interp_linear_xy+clamp_sym16; 0x400964-97E + 0x4009DA + 0x4009F1 gate; consts 0x3EA60/64
+000268F8,function,FUN_000268f8,tcs_calc_268f8,[I],818.3 listing (batch 12 decode),abs_sat16; TCS block 0x400958 + 0x400A0E-A14 + 0x400AC2
+00028DAA,function,FUN_00028daa,tcs_calc_28daa,[I],818.3 listing (batch 12 decode),no callees; TCS block 0x400A3E/A7E-A82
+00024758,function,FUN_00024758,ayc_calc_24758,[I],818.3 listing (batch 12 decode),no callees; 0x4005BA + 0x400942 + channel bank
+0001E2AC,function,FUN_0001e2ac,diag_calc_1e2ac,[I],818.3 listing (batch 12 decode),0x198E4+0x30AE4; diag buffer 0x400530 + 0x400EB6/F00/F60 + 0x40113C
+0002D7D8,function,FUN_0002d7d8,channel_c_filter_d7d8,[I],818.3 listing (batch 12 decode),0x2FC58; channel-C block 0x400B4A/58 + 0x400C40-CBE + 0x400D17-1B
+0002DC70,function,FUN_0002dc70,channel_c_filter_dc70,[I],818.3 listing (batch 12 decode),channel_c_filter_d7d8+0x2D8A8; 0x400B12/20 + 0x400C3C/CA8/D17; const 0x3EC14
+00030198,function,FUN_00030198,channel_d_update_30198,[I],818.3 listing (batch 12 decode),0x30236+0x30600; 0x400C22/CA8/D17; const 0x3EC36 (sibling of 0x2FDE0/3092A)
+0002D068,function,FUN_0002d068,channel_calc_d068,[I],818.3 listing (batch 12 decode),no callees; 0x401038
+00019F92,function,FUN_00019f92,asic_cmd_calc_19f92,[I],818.3 listing (batch 12 decode),0x1A05C+0x3BF90/C038; ASIC 0x4006C6-0x4006DA; const 0x3C038
+00019446,function,FUN_00019446,asic_sensor_calc_19446,[I],818.3 listing (batch 12 decode),0x194E8/954A/95CE/960A; ASIC 0x40062A/69C/70C
+00019DE8,function,FUN_00019de8,asic_init_calc_19de8,[I],818.3 listing (batch 12 decode),fault_report+fault_latched+0x3C918/91C; 0x400000 + 0x4006C6 + 0x4011B4 + 0x401800
+0001A400,function,FUN_0001a400,asic_status_calc_1a400,[I],818.3 listing (batch 12 decode),clear_status_bits_struct(0x187C2)+0x1A59A/5AE+fault_report; ASIC 0x4006A2/A4/C2 + 0x40071C + 0x401152 (sibling of 0x1A4C2)
+00018E84,function,FUN_00018e84,asic_fault_calc_18e84,[I],818.3 listing (batch 12 decode),asic_qspi_cmd_xfer(0x3C1AC); 0x40074C + 0x400E00 + 0x401154/0x40118B
+0001FC84,function,FUN_0001fc84,valve_level_calc_1fc84,[I],818.3 listing (batch 12 decode),interp_linear_xy+inlet_valve_level(0x20624); 0x40083C + coding 0x40100E; consts 0x3E342+
+00036B80,function,FUN_00036b80,coding_output_calc_36b80,[I],818.3 listing (batch 12 decode),curve_interp_s16; coding/output block 0x400EB6-0x400FD8; const 0x3FBA0 (sibling of 0x36A74)
+00036198,function,FUN_00036198,coding_output_calc_36198,[I],818.3 listing (batch 12 decode),0x20974; coding/output block 0x400EB6-0x400FB2 + channel bank + 0x4017C0
+00035828,function,FUN_00035828,coding_output_calc_35828,[I],818.3 listing (batch 12 decode),no callees; coding/output block 0x400EB6-0x400FAA
+00035AE4,function,FUN_00035ae4,coding_output_calc_35ae4,[I],818.3 listing (batch 12 decode),no callees; coding/output block 0x400EC6-0x400FB2; const 0x3FA14
+00036264,function,FUN_00036264,coding_output_calc_36264,[I],818.3 listing (batch 12 decode),no callees; coding/output block 0x400EB6-0x400FB2 + channel bank
+00036DE6,function,FUN_00036de6,coding_output_calc_36de6,[I],818.3 listing (batch 12 decode),no callees; 0x400730 + coding/output block 0x400EC6-0x400FD0
+00035E4C,function,FUN_00035e4c,coding_output_calc_35e4c,[I],818.3 listing (batch 12 decode),no callees; 0x400F5A/FB2; const 0x3FA64
+0001B7D8,function,FUN_0001b7d8,uart_rx_dispatch_1b7d8,[I],818.3 listing (batch 12 decode),ORPHAN (zero static inbound): jump table; 0x1555C/15572+uart_rx_byte_pending(0x1B7B0); 0x4005BF/5E9/6E8
+0001A188,function,FUN_0001a188,asic_init_calc_1a188,[I],818.3 listing (batch 12 decode),ORPHAN (zero static inbound): fault_report+0x3C31C/3CB5C; ASIC 0x400624-6C2 + 0x400E00 + 0x40114C; consts 0x3C31C/0x3CB5C/0x3DAF0
+0002D628,function,FUN_0002d628,channel_c_filter_d628,[I],818.3 listing (batch 12 decode),ORPHAN (zero static inbound): 0x2D624; channel-C 0x400B4A/CA8/CB8 + 0x400D0B/D14/D84
