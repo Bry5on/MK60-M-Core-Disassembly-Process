@@ -413,7 +413,7 @@ address,kind,old_name,new_name,confidence,source,basis
 0003BFC8,function,FUN_0003bfc8,qspi_rx_byte,[C],818.3 listing (vector table / ISR map),"QSPI receive primitive: reads data reg 0xFFFA0E masked by mode shadow RAM 0x40102C, zero-extends. Paired with qspi_tx_byte."
 0003BFE0,function,FUN_0003bfe0,qspi_pin_status_read,[C],818.3 listing (vector table / ISR map),"Reads QSPI port/pin status 0xFFFA0C bits 0,1,3,2 and packs them into r2 bits 0-3. Used by isr_wheel_ref_capture_vec44 to sample sensor/input lines."
 0003C11C,function,FUN_0003c11c,asic_qspi_xfer,[C],818.3 listing (vector table / ISR map),"Full-duplex ASIC (valve/pump driver) transaction over QSPI: resets queue ptr 0xFFFA1F / ctrl 0xFFFA1C, writes command byte to cmd RAM 0xFFFB40 and 16-bit data to TX RAM 0xFFFB20, asserts chip-select 0xEFFF21 bit0, sets start 0xFFFA1A bit15, polls SPIF 0xFFFA1F bit7, clears start, reads response from RX RAM 0xFFFB00. Primary hydraulic-actuator command path."
-0003C1B4,function,FUN_0003c1b4,asic_qspi_xfer_b,[I],818.3 listing (vector table / ISR map),"Sibling ASIC/QSPI transaction (variant B). Same entry signature as asic_qspi_xfer: st.b 0 -> 0xFFFA1F then st.h 0 -> 0xFFFA1C, then QSPI frame. Distinct command/channel to the valve ASIC."
+0003C1AC,function,FUN_0003c1ac,asic_qspi_cmd_xfer_elevated,[C],818.3 listing (high-yield decode),"TRUE prologue of the elevated ASIC QSPI cmd xfer: subi r0,0x10 / stm r13-r15 / mov r13,r2 / trap#3, then reset 0xFFFA1F/1C, cmd->0xFFFB20, CS 0xEFFF21, start 0xFFFA1A b15, poll SPIF, read 0xFFFB00, trap#2, epilogue. NAMING CORRECTION: earlier maps labeled mid-function 0x3C1B4 as asic_qspi_xfer_b (immediately after trap#3); that mid-fn name is dropped."
 0003C21C,function,FUN_0003c21c,asic_qspi_xfer_c,[I],818.3 listing (vector table / ISR map),"Sibling ASIC/QSPI transaction (variant C), identical init pair (0xFFFA1F/0xFFFA1C) + QSPI frame. Called from isr_timer_b_chan_vec49."
 0003C284,function,FUN_0003c284,asic_qspi_xfer_d,[I],818.3 listing (vector table / ISR map),"Sibling ASIC/QSPI transaction (variant D), identical init pair + QSPI frame."
 0003C31C,function,FUN_0003c31c,asic_qspi_xfer_e,[I],818.3 listing (vector table / ISR map),"Sibling ASIC/QSPI transaction (variant E), identical init pair + QSPI frame."
@@ -445,10 +445,10 @@ address,kind,old_name,new_name,confidence,source,basis
 0003B138,function,FUN_0003b138,coding_write_2E,[C],818.3 listing (KWP write dispatch),coding-image write entry for SID 0x2E; tail-calls coding_subop_dispatch
 0003B71A,function,FUN_0003b71a,coding_subop_dispatch,[I],818.3 listing (KWP write dispatch),"coding sub-op jump-table dispatcher (table 0x3B170, 0xD+1 entries) invoked by coding_write_2E"
 0003B31E,function,FUN_0003b31e,coding_record_validate,[C],818.3 listing (NVM / EEPROM write path),reads and validates the EEPROM-backed coding records 0x7B/0x73/0x77 (read/validate side; the write side is nvm_commit_write)
-00015520,function,FUN_00015520,testmode_7B_wrapper,[C],818.3 listing (test-mode 0x7B entry),"test-mode entry wrapper: accepts only command 0x7B (else returns 0x43), runs two ASIC/QSPI commands (0x9E66, 0x7A01) via asic_qspi_prep then calls testmode_entry_stub"
+00015520,function,FUN_00015520,testmode_7B_wrapper,[C],818.3 listing (test-mode 0x7B entry),"test-mode entry wrapper: accepts only command 0x7B (else returns 0x43), runs two ASIC/QSPI commands (0x9E66, 0x7A01) via asic_qspi_prep then asic_qspi_cmd_xfer_elevated (0x3C1AC; formerly mid-fn asic_qspi_xfer_b @ 0x3C1B4) then calls testmode_entry_stub"
 0003C5C0,function,FUN_0003c5c0,testmode_entry_stub,[C],818.3 listing (test-mode 0x7B entry),"test-mode entry stub: elevates, sets up, double-indirect loads *(0x3C610)=0xF8006C then *(0xF8006C) and jmp; external target"
 0003C630,function,FUN_0003c630,testmode_entry_stub_twin,[C],818.3 listing (test-mode 0x7B entry),"twin test-mode entry stub (r2=4, minimal setup); same double-indirect *(0xF8006C) jmp pattern"
-00018F38,function,FUN_00018f38,asic_qspi_prep,[I],818.3 listing (test-mode 0x7B entry),ASIC/QSPI command prep used by testmode_7B_wrapper; feeds the asic_qspi_xfer family
+00018F38,function,FUN_00018f38,asic_qspi_prep,[I],818.3 listing (test-mode 0x7B entry),ASIC/QSPI command prep used by testmode_7B_wrapper; feeds asic_qspi_cmd_xfer_elevated (0x3C1AC; formerly mid-fn asic_qspi_xfer_b @ 0x3C1B4)
 00015504,function,FUN_00015504,strap_probe_bit2,[C],818.3 listing (DIGIO strap),reads the DIGIO strap at 0xEFFF06 bit2 (sibling of the reset-time sampler 0x14EF0); gates clearing bit7 of the 0xEFFA00/0xEFFB00 config registers
 0003C730,function,FUN_0003c730,digio_strap_read_elevated,[C],818.3 listing (DIGIO strap),trap-gated elevated read of the DIGIO strap used by the strap-probe path
 0002B3B0,function,FUN_0002b3b0,nvm_commit_pair_9EA,[C],818.3 listing (orphan map),orphan (no static bsr/jsri in first pass); gate 0x4009EA bits 0..3 commit record pair 0x3EAA8/0x3EAB0 via nvm_commit_write; polls via nvm_dir_status_match
@@ -472,3 +472,53 @@ address,kind,old_name,new_name,confidence,source,basis
 00011528,function,FUN_00011528,channel_yaw_state_update,[I],818.3 listing (orphan map),orphan; updates 0x400328/349/7CC/90E/93E/970 from current_channel and yaw/status bits; entry corrected -2
 00024874,function,FUN_00024874,rate_limit_97e,[I],818.3 listing (orphan map),orphan; asymmetric rate-limit on 0x40097E+4/+6 via clamp_sym16; gated by 0x4009F1; entry corrected -2
 00028E7E,function,FUN_00028e7e,ayc_obs_pack_large,[I],818.3 listing (orphan map),orphan; large AYC observation packer; abs_sat16 + interp_linear_xy on yaw_vs_bar fields
+00032AD8,function,FUN_00032ad8,fault_report_latch,[C],818.3 listing (high-yield decode),"central fault setter: gates ecu_mode_ge(3), bounds code<=0x14, latches into fault tables 0x400E08(halfword)/0x400E34(32b), sets new-fault flag 0x400E61 bit5, tail-calls fcan_fault_report; most-called fn (60 inbound)"
+000181A2,function,FUN_000181a2,s32_is_nonnegative,[C],818.3 listing (high-yield decode),"test bit31; returns 1 if >=0 else 0, sexth result"
+000198E4,function,FUN_000198e4,status_field_select_get,[I],818.3 listing (high-yield decode),selector 0..5 -> returns status nibbles from 0x40062A / 0x40070C (gearbox/channel status)
+0003C91C,function,FUN_0003c91c,priv_drop_trap2,[C],818.3 listing (high-yield decode),trap #2; ret -- de-elevate privilege primitive (de-elevation half used by eeprom_write)
+0003C918,function,FUN_0003c918,priv_raise_trap3,[C],818.3 listing (high-yield decode),trap #3; ret -- elevate privilege primitive (elevation twin of priv_drop_trap2)
+000215FC,function,FUN_000215fc,condition_select_query,[I],818.3 listing (high-yield decode),"11-entry jump table (0x21660); returns bool per selector by probing DSC/AYC gate flags 0x400932,0x400F60,0x400EB6,0x400EB4 b6,0x400F00 mask,_is_off,0x400530,0x4007D4"
+00030E3E,function,FUN_00030e3e,status_select_get_1200,[I],818.3 listing (high-yield decode),13-entry jump table (0x30E58); returns status bool from 0x401200/0x401202
+00030EA8,function,FUN_00030ea8,config_flag_select_get,[I],818.3 listing (high-yield decode),13-entry jump table (0x30EC4); extracts coding/config flag bits from 0x4011F9-0x4011FF block
+00020974,function,FUN_00020974,cal_const_select,[I],818.3 listing (high-yield decode),selector 0/1/2 -> returns signed-16 cal constants (immediates or table 0x3E3E4 indexed by k_ds 0x40100E+5)
+00029518,function,FUN_00029518,rate_limit_step16,[C],818.3 listing (high-yield decode),"asymmetric slew: moves r3 toward r2 by at most r4 per call, sign-aware, sexth result"
+0001BA5E,function,FUN_0001ba5e,state_6e8_field_not_4,[I],818.3 listing (high-yield decode),returns true when low-3-bit field of 0x4006E9 != 4 (session/mode-state predicate)
+00020702,function,FUN_00020702,circuit_state_check,[I],818.3 listing (high-yield decode),"indexes 0x4007BC+r2 (cmp 0xE), for r2 0/1 masks 0x400DF8 bit4/bit5; returns combined bool"
+0001E202,function,FUN_0001e202,copy_triple_858,[I],818.3 listing (high-yield decode),copies 3 bytes from 0x400858 into caller buffer (r2)[0..2]
+0001818E,function,FUN_0001818e,abs_sat32,[C],818.3 listing (high-yield decode),"32-bit abs with saturation: positive unchanged, INT_MIN -> 0x7FFFFFFF, else negate (companion to abs_sat16 0x1817A)"
+000181AE,function,FUN_000181ae,s32_sign_to_bool_raw,[I],818.3 listing (high-yield decode),returns 1 if r2>=0 else 0 (no sexth; raw variant of s32_is_nonnegative)
+000187C2,function,FUN_000187c2,clear_status_bits_struct,[I],818.3 listing (high-yield decode),"masks bytes (r2+1)/(r2+2) of a 3-byte struct, clearing specific status bits"
+00018A2A,function,FUN_00018a2a,asic_cmd_issue_69c,[I],818.3 listing (high-yield decode),"reads 0x40069C, ORs 0x1E00, calls asic_qspi_xfer_c(0x3C21C), stores to 0x40069D clearing bit5"
+0002E2A4,function,FUN_0002e2a4,ayc_state_clear_c60,[I],818.3 listing (high-yield decode),"zeroes 0x400C80 and 0x400C60..+6 (4 halfwords), clears bit3 of 0x400D18 -- AYC/channel state reset"
+00030058,function,FUN_00030058,status_d14_select_a,[I],818.3 listing (high-yield decode),selector 0/1 -> 0x400D14 bit3 / bit7 (nibble-pair getter family)
+000300F8,function,FUN_000300f8,status_d14_select_b,[I],818.3 listing (high-yield decode),selector 0/1 -> 0x400D14 bit1 / bit5
+00030092,function,FUN_00030092,status_d14_select_c,[I],818.3 listing (high-yield decode),selector 0/1 -> 0x400D14 bit2 / bit6
+00030132,function,FUN_00030132,status_d14_select_d,[I],818.3 listing (high-yield decode),selector 0/1 -> 0x400D14 bit0 / bit4
+0003007A,function,FUN_0003007a,status_d14_set_bit,[I],818.3 listing (high-yield decode),selector 0/1 -> OR bit (0x08 or 0x80) into 0x400D14 (=0x400D08+0xC)
+0003003C,function,FUN_0003003c,thr_1038_vs_cal_ec36,[I],818.3 listing (high-yield decode),compares signed 0x401038 vs cal const 0x3EC36+2; returns clamped bool
+0003B592,function,FUN_0003b592,coding_bit10_get,[I],818.3 listing (high-yield decode),"reads coding halfword 0x40102A (0x401016+0x14), masks bit10, rounds, returns bool"
+0001555C,function,FUN_0001555c,flag_6c6_bit9_clear,[I],818.3 listing (high-yield decode),clears bit9 of wheel-ref RAM halfword 0x4006C6
+00016F5E,function,FUN_00016f5e,io_status_select_dispatch,[I],818.3 listing (high-yield decode),20-entry jump-table selector dispatcher returning mode constants; reads 0x40062A/0x40063A/0xEFFF2A/0xEFFF2B
+000184C4,function,FUN_000184c4,coding_1157_bit6_not,[I],818.3 listing (high-yield decode),"returns NOT bit6 of 0x401157, &1"
+0001C6E8,function,FUN_0001c6e8,can_rx_timeout_handler_74d,[I],818.3 listing (high-yield decode),reads CAN status 0x40113C (mask 0x5); conditionally clamps counter 0x400775; sets bit3 of 0x40074D
+0001C726,function,FUN_0001c726,can_mailbox_setup_walk,[I],818.3 listing (high-yield decode),"walks CAN config directory 0x3DCB2, processes mailbox entries, tail-calls can_mailbox_enable_or_tx(0x156AC)"
+0001C7A2,function,FUN_0001c7a2,can_tx_by_id_lookup,[I],818.3 listing (high-yield decode),"searches CAN ID directory 0x3DCB2 for 32-bit id (r2); if found and 0x40113C bit3, calls can_mailbox_xfer(0x1575C)"
+0001C80E,function,FUN_0001c80e,can_rx_status_by_id,[I],818.3 listing (high-yield decode),"searches 0x3DCB2 id directory, returns rx status from 0x400778 array for matching id"
+0001C894,function,FUN_0001c894,can_rx_status_init_copy,[I],818.3 listing (high-yield decode),copies 8 bytes from directory 0x3DE98 (stride 7) into 0x400778 rx-status array
+0001DCC2,function,FUN_0001dcc2,fault_state_set_73e_group,[I],818.3 listing (high-yield decode),"sets bits 2,3,4,5,6 in 0x40073E[0] and bit4 in 0x400788[0] (fault-state latch)"
+0001DCE2,function,FUN_0001dce2,fault_state_set_73e_full,[I],818.3 listing (high-yield decode),"sets bits in 0x40073E[0]/[1], clears 0x400790 halfword (fault-state latch full)"
+0001DD08,function,FUN_0001dd08,fault_state_set_73e1_b23,[I],818.3 listing (high-yield decode),"sets bits 2,3 in 0x40073E[1]"
+0001DD18,function,FUN_0001dd18,fault_a0010_set_748,[I],818.3 listing (high-yield decode),fault_report_latch(0xA0010) then sets 0x400748 bits0-2 and 0x40073E[1] bit5
+0001DD3A,function,FUN_0001dd3a,fault_a0010_latch_748,[I],818.3 listing (high-yield decode),fault_report_latch(0xA0010) then sets 0x400748 bits0-2
+0001DE24,function,FUN_0001de24,fault_clear_reload_790,[I],818.3 listing (high-yield decode),"clears 0x400790, sets 0x400788 bit4, cond sets 0x400751 bit1, sets 0x40079D bits3,7, tail-calls eeprom_block_read(id6)"
+0001DE8A,function,FUN_0001de8a,val_794_times10,[I],818.3 listing (high-yield decode),returns 0x400794(word) * 10
+0001DE94,function,FUN_0001de94,flag_79d_bit7_get,[I],818.3 listing (high-yield decode),returns bit7 of 0x40079D
+0003C780,function,FUN_0003c780,watchdog_reg_read_discard,[I],818.3 listing (high-yield decode),"reads 0xEF830C (watchdog/clock block), discards, returns 0 (bench HANGs on live read here)"
+0003C038,function,FUN_0003c038,qspi_ctrl_bit5_set,[I],818.3 listing (high-yield decode),sets/clears bit5 of QSPI ctrl 0xFFFA0A based on r2
+0003C0F4,function,FUN_0003c0f4,qspi_mode_clear_drain,[I],818.3 listing (high-yield decode),"masks 0xFFFA0A with 0xFF0F, reads/drains 0xFFFA0C and 0xFFFA0E"
+0002FFDC,function,FUN_0002ffdc,running_avg_saturate,[C],818.3 listing (high-yield decode),running-average integrator into (r3) halfword with ±bounds 0x7EF4/0xFFFF810C; sets 0x400CAB bit4 on saturate; tail target of chan_struct_avg_tail 0x2E206
+0002CCD4,function,FUN_0002ccd4,delta_div_clamp_sym,[C],818.3 listing (high-yield decode),(r2-r3)/r4 or symmetric ±r5 clamp of (r2-r3); sexth result
+0002E9A8,function,FUN_0002e9a8,ayc_scale_calc_5b2,[I],818.3 listing (high-yield decode),"selector r2==2 computes yaw/speed scaling from 0x4005B2 struct, 0x400736, 0x400730, 0x401038; calls 0x2EA30"
+000205B0,function,FUN_000205b0,valve_setpoint_calc_828,[I],818.3 listing (high-yield decode),"per-channel valve setpoint: if pump_circuit_active, cmp 0x400828[idx] vs 0x400846, select 0x400830[idx]/table 0x3E33C(k_ds); clamp vs 0x400824[idx]"
+00019958,function,FUN_00019958,gear_state_validate_70c,[I],818.3 listing (high-yield decode),gear/state validation for selector 0..0xF over 0x40070C gearbox-status halfwords; updates status; calls state_6e8_field_not_4 + 0x198BC
+0001A230,function,FUN_0001a230,fault_bits_spread_6b4,[I],818.3 listing (high-yield decode),spreads bit mask (r2) across 0x4006B4[] halfword array over signed index range from r2/r3 (both directions)

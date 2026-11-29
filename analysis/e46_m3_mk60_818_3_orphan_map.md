@@ -80,3 +80,15 @@ Helpers (`nvm_dir_status_match`, `eeprom_block_read`, `flag_40063A_probe`) also 
 - Image: 818.3, M·CORE BE, base 0.
 - First pass: function discovery by prologue, then reject any address present as a BE 32-bit word or targeted by a long `jsri`/`bsr` form.
 - Second pass: short `br`/`bsr` (0xF000–0xFFFF) landing scan; absolute-word scan; Ghidra xrefs on the named entries (COMPUTED_JUMP for the tail wrappers, COMPUTED_CALL + DATA for the table slots).
+
+
+## Follow-up (2026-11-29)
+
+A later high-yield pass (`e46_m3_mk60_818_3_high_yield_batch2.md`) found two more bodies with no static inbound, of the same class as the table above:
+
+| Addr | Name | Conf | Role |
+|---|---|---|---|
+| 0x01DD18 | `fault_a0010_set_748` | [I] | `fault_report_latch(0xA0010)`, then `0x400748` bits 0–2 and `0x40073E[1]` bit 5 |
+| 0x01DD3A | `fault_a0010_latch_748` | [I] | `fault_report_latch(0xA0010)`, then `0x400748` bits 0–2 |
+
+No `bsr`/`jsri` and no static pointer word to either address was found in this pass. They are in the name catalog; they remain unreached by static edges.
