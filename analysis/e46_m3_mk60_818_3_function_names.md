@@ -2,11 +2,11 @@
 
 2026-11-20. Read-only analysis of the 818.3 (non-ZCP E46 M3) Continental Teves MK60 image. This is a map of names assigned on a Ghidra recovery of that image, not a procedure for writing a BIN or a car.
 
-Companion documents: `e46_m3_mk60_mtrack_mode4.md` (what live M-track mode changes), `e46_m3_mk60_can_map.md` (both CAN buses and every RX/TX), `e46_m3_mk60_traction_control.md` (TCS slip chain and the `0x153` torque request), `e46_m3_mk60_gauge_s_validation.md` (Gauge.S predictor and channel check), `e46_m3_dataset10_vs_zcp.md` (dataset-10 `r_ref` and the numeric mode-1 / mode-4 oversteer bars), `e46_m3_mk60_image_check_word.md` (the main-range check word), `e46_m3_mk60_tooling_status.md` (M·CORE tooling and coverage). The full name table is `e46_m3_mk60_818_3_names.csv`.
+Companion documents: `e46_m3_mk60_mtrack_mode4.md` (what live M-track mode changes), `e46_m3_mk60_can_map.md` (both CAN buses and every RX/TX), `e46_m3_mk60_traction_control.md` (TCS slip chain and the `0x153` torque request), `e46_m3_mk60_gauge_s_validation.md` (Gauge.S predictor and channel check), `e46_m3_dataset10_vs_zcp.md` (dataset-10 `r_ref` and the numeric mode-1 / mode-4 oversteer bars), `e46_m3_mk60_image_check_word.md` (the main-range check word), `e46_m3_mk60_tooling_status.md` (M·CORE tooling and coverage), `e46_m3_mk60_818_3_vector_isr_map.md` (vector table, ISR to peripheral map, QSPI / ASIC, EF8000 / EF8100 config bits). The full name table is `e46_m3_mk60_818_3_names.csv`.
 
 ## Counts
 
-A first pass of unambiguous signature and call-site ports from the already-named 817.3 ZCP recovery produced **51** user-named functions on this image (50 ports plus `reset`), out of **1585** recovered functions (verify HEALTHY). A later pass, using the same recovery and the method below, brought that to **113** named functions and added **61** user labels (RAM variables, MDM / TCS / A-B calibration tables, and the `0xF028` taper site). A further pass over the CAN layer (both buses), the traction-control path, and the driver-mode inputs brought the catalog to **219** named functions and **109** user labels (328 rows). A pass on the 0x153 "DSC Active" bit and the AYC on/off state machine (`e46_m3_mk60_dsc_active_dwell.md`) added 4 functions, renamed 3, and added 35 labels (RAM, timers, and the entry / hold / release calibration constants). The catalog is now **223** named functions and **144** user labels (367 rows). The recovery already had imported vector names and a large set of auto `tbl_*` flash-table labels; those were left in place and are not in the 144.
+A first pass of unambiguous signature and call-site ports from the already-named 817.3 ZCP recovery produced **51** user-named functions on this image (50 ports plus `reset`), out of **1585** recovered functions (verify HEALTHY). A later pass, using the same recovery and the method below, brought that to **113** named functions and added **61** user labels (RAM variables, MDM / TCS / A-B calibration tables, and the `0xF028` taper site). A further pass over the CAN layer (both buses), the traction-control path, and the driver-mode inputs brought the catalog to **219** named functions and **109** user labels (328 rows). A pass on the 0x153 "DSC Active" bit and the AYC on/off state machine (`e46_m3_mk60_dsc_active_dwell.md`) added 4 functions, renamed 3, and added 35 labels (RAM, timers, and the entry / hold / release calibration constants). The catalog is now **223** named functions and **144** user labels (367 rows). A further pass over the reset path, the vector table and interrupt handlers, the QSPI / timer / TouCAN register windows and the EF8000 / EF8100 configuration helpers added 31 functions and 31 labels (62 rows). The catalog is now **254** named functions and **175** user labels (429 rows); confidence on the full catalog is **202 [C]**, **49 [I]**, **3 [?]** for functions and **124 [C]** / **44 [I]** / **7 [?]** for labels. The recovery already had imported vector names and a large set of auto `tbl_*` flash-table labels; those were left in place and are not in the 144.
 
 The 223 does not include seven generic `thunk_FUN_*` stubs. Confidence on the full catalog is **177 [C]**, **43 [I]**, and **3 [?]** for functions, and **97 [C]** / **40 [I]** / **7 [?]** for labels.
 
@@ -58,9 +58,34 @@ An ambiguous fuzzy tie at `0x25A48` (`steer_task` vs `control_dispatcher`) was l
 - `ayc_yaw_ctrl_activation` (`0xF4B0`; previously `yaw_bars_secondary`) is the OS/US controller on/off state machine. It writes `ayc_ctrl_state` (`0x40045D`) and `yaw_ctrl_active_flags` (`0x400932`) bit 0, using counters `ayc_os_onoff_counter` / `ayc_us_onoff_counter` (`0x400458` / `0x40045A`). Its constants are `cal_ayc_os_entry_ticks_long` / `_steer` / `_short` (35 / 17 / 5 at `0x3D16A` / `0x3D16C` / `0x3D160`) and `cal_ayc_os_release_ticks` (25 at `0x3D15C`). [C]
 - `ayc_torque_path_state` (`0xFD08`, 0x400932 bit 1) [I], `yaw_ctrl_inhibit_update` (`0x11498`, bit 7) [I], `yaw_ctrl_alt_brake_hold` (`0x12438`) [?], `yaw_ctrl_flag_clear_aux` (`0x1222C`) [?].
 
+## Reset, vector-table and ISR names
+
+The latest pass names what the vector table points at and what those handlers touch. Details, tables and
+the QSPI / CAN boundary are in `e46_m3_mk60_818_3_vector_isr_map.md`.
+
+- **Reset and exceptions:** `reset_handler` (`0x14E60`, the body vector 0 points at; `0x0` stays `reset`),
+  `exc_vec1_fatal_halt` / `exc_vec2_fatal_halt` / `exc_vec4_fatal_halt`, `exc_vec3_recoverable`,
+  `exc_default_fatal_halt` (79 of the 128 vectors), `fault_log_stub`, `irq_spurious_default` (23 vectors).
+  `vec_misaligned_access` (`0x14D70`) keeps its name.
+- **Interrupt handlers and peripherals:** `isr_can_vec40`, `isr_timer_a_tick_vec52`, `isr_timer_b_chan_vec49`,
+  `isr_sched_8phase_vec60`, `isr_wheel_ref_capture_vec44`, four wheel-speed capture ISRs (vectors 56–59),
+  three QSPI primitives, five `asic_qspi_xfer*` functions, and labels for the two timer modules, the QSPI
+  block and its RX / TX / CMD RAM, the TouCAN base / IMASK / IFLAG, the `0xEFFF21` chip-select byte and
+  `0xEF8304`.
+- **Reset-path and mfg support names:** the EFFFxx pointer-word labels read by `reset_handler`,
+  `efff_driver_blob_invoke`, `efff_super_mmio_driver_blob`, the mfg command table `mfg_cmd_handler_table`
+  and the K / L staging helpers `mfg_kblock_finalize` / `mfg_lblock_append`, and the
+  `ef8000_cfg_bits_rmw` / `ef8004_cfg_bit0_rmw` / `ef8100_cfg_bits_rmw` helpers.
+
+The 62 added rows are 25 [C] and 6 [I] functions, 27 [C] and 4 [I] labels. Register names follow the
+image's own pool words and the TouCAN register table in `e46_mk60_clock_touscan_nvm.md`; the basis for each
+row is in the CSV. No existing row was changed. These are evidence names for what the image does; the
+EFFFxx sequence in `reset_handler` is a boot-time configuration step and this pass does not claim a
+code-flash programming path.
+
 ## The table
 
-`e46_m3_mk60_818_3_names.csv` has one row per named function and per new label (367 rows: 223 functions, 144 labels), with columns `address`, `kind`, `old_name`, `new_name`, `confidence`, `source`, and `basis`. `old_name` is the generic `FUN_…` (or empty, for a new label) unless the name was already present. `source` is one of: already present (ZCP signature port); unique signature or fuzzy n-gram versus a named E9x M3 image; or the 818.3 listing (M-track / vehicle model, dataset 10, the image check word, the CAN layer, TCS, or DSC Active / AYC activation).
+`e46_m3_mk60_818_3_names.csv` has one row per named function and per new label (429 rows: 254 functions, 175 labels), with columns `address`, `kind`, `old_name`, `new_name`, `confidence`, `source`, and `basis`. `old_name` is the generic `FUN_…` (or empty, for a new label) unless the name was already present. `source` is one of: already present (ZCP signature port); unique signature or fuzzy n-gram versus a named E9x M3 image; or the 818.3 listing (M-track / vehicle model, dataset 10, the image check word, the CAN layer, TCS, or DSC Active / AYC activation).
 
 ## Method and provenance
 
