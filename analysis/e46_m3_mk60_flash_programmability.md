@@ -1,6 +1,6 @@
 # E46 MK60 flash programmability and the SGFM flash module
 
-Hand-written note (2026-11-21; updated 2026-11-25). Companion to `e46_m3_mk60_kline_access_and_flash.md`,
+Hand-written note (2026-11-21; updated 2026-11-29). Companion to `e46_m3_mk60_kline_access_and_flash.md`,
 `e46_m3_mk60_image_check_word.md`, `e46_m3_non_zcp_mk60_image.md`, `nonm_mk60_image.md` and
 `zcp_mk60_image.md`. Addresses are from the 818.3 non-ZCP image unless a twin is named. This is a
 description of what the three E46 application images contain and do not contain; it is not a
@@ -168,11 +168,43 @@ no-reply, and the on-chip EFFFxx NVM controller is structurally a data-NVM path 
 OnCE/BDM on a spare remains the named hardware lever. Board-level pad identification against this
 14-pin reference is still **[open]** — nothing in the K-line work touched TCK/TMS/TDI/TDO/TRST.
 
+### Board-level pad hunt on E46 Temic/ATE MK60 — still **[open]**
+
+Photo review of a spare ATE MK60 818.3 (M3) board (Motorola `SC5500xx` QFP = MCU;
+ATE-logo QFP beside it = companion, ignore for debug) points at likely OnCE landing
+zones. Closest public relative is the MMC2114, whose OnCE pins sit on the **left**
+package edge near Pin 1. Nobody on NAM3 has published a verified pad map, so the
+candidates below are **unverified** — continuity to the MCU OnCE pins is still
+required before claiming any pad.
+
+**Hunt order (continuity, power off):**
+
+1. **Primary:** orient the board so the Motorola marking is readable and the pin-1
+   dimple is top-left. On the **left** pin row, upper third toward Pin 1, look for a
+   tight column of 5–8 small vias a few mm out. A vertical row of `472` (4.7 kΩ)
+   resistors between those MCU pins and the via column is a strong tell for
+   series/pull resistors on debug nets. Buzz consecutive left-edge pins into those
+   vias. Nets with ~4.7–10 kΩ pull-ups to 3.3 V are TDI / TMS / TCLK / TRST
+   candidates; an open-drain-with-pull-up only is likely DE; a net that also hits
+   the reset supervisor is TARGET_RESET.
+2. **Secondary:** small vias just **above** the MCU top edge, left side near Pin 1.
+3. **Last:** via field to the **right** of the MCU (toward the ST M95040 EEPROM).
+
+**Ignore:** oval "racetrack" pads with silkscreen `1 2 3 4` (solenoid/test, not
+OnCE), heavy top-edge valve lands, and crystal pads.
+
+**Pod:** M·CORE OnCE is a JTAG TAP. Suitable pods are NXP/Motorola **MMC14EBDI02**
+or Lauterbach TRACE32 M·CORE — not P&E Micro. Once pads are buzzed, the first
+read-only goals are IDCODE and the SGFM security/status words (no erase/program).
+
+No K-line / mfg-exec work has driven TCK/TMS/TDI/TDO/TRST, so there is still no
+hardware confirmation of which pad is which.
+
 ## Open questions
 - [x] SS4 elevate (`0x10A1`) on the 818.3 spare, 2026-11-26. The following elevated halfword
  reads of the MMC2114-family candidate bases faulted. See
  `e46_m3_mk60_elevated_mmio_findings.md`.
-- [ ] A live program or erase. Not shown. Next lever named there: OnCE/BDM on a spare.
+- [ ] A live program or erase. Not shown. Next lever named there: OnCE/BDM on a spare (board pads still unverified; see §8).
 - [ ] Whether the SGFM protection registers (seeded from the 0x200 field) would allow a RAM routine
  to program the cal pages at all.
 - [ ] Whether a program must also write the ECC window at `0x00100000+`, or ECC is automatic.
