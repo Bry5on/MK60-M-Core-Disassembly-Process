@@ -972,3 +972,101 @@ address,kind,old_name,new_name,confidence,source,basis
 0001B7D8,function,FUN_0001b7d8,uart_rx_dispatch_1b7d8,[I],818.3 listing (batch 12 decode),ORPHAN (zero static inbound): jump table; 0x1555C/15572+uart_rx_byte_pending(0x1B7B0); 0x4005BF/5E9/6E8
 0001A188,function,FUN_0001a188,asic_init_calc_1a188,[I],818.3 listing (batch 12 decode),ORPHAN (zero static inbound): fault_report+0x3C31C/3CB5C; ASIC 0x400624-6C2 + 0x400E00 + 0x40114C; consts 0x3C31C/0x3CB5C/0x3DAF0
 0002D628,function,FUN_0002d628,channel_c_filter_d628,[I],818.3 listing (batch 12 decode),ORPHAN (zero static inbound): 0x2D624; channel-C 0x400B4A/CA8/CB8 + 0x400D0B/D14/D84
+0001E378,function,FUN_0001e378,diag_master_1e378,[I],818.3 listing (batch 13 decode),diag master above diag_main_calc: 15 callees incl 0x1E400/1E620/1E66E..1F25C + cluster_fault_any; diag buffer 0x400508-852 + channel bank; consts 0x3E0A8+
+000328EE,function,FUN_000328ee,fault_diag_dispatch_328ee,[I],818.3 listing (batch 13 decode),fault/diag top dispatcher: 13 callees (fault-mem calcs 0x32B6C/BC0/C8E/D12/EF8/FC8 + mfg_rx 0x1BB46 + 0x33CAC/F14/3456A/3A628); fault mem 0x400E61
+00035010,function,FUN_00035010,coding_output_master_35010,[I],818.3 listing (batch 13 decode),coding-output master dispatcher: 10 callees 0x368F4/36B80/371A8/38514/38BCC/38F68/39298/3A4EC/3AD9C/3AF08; 0x400F96
+000314C8,function,FUN_000314c8,nvm_dispatch_314c8,[I],818.3 listing (batch 13 decode),jump-table NVM command dispatcher: ecu_in_test_mode+NVM subs 0x30B5E/3108C/3150C/316B0/nvm_seq_dispatch_31758/32618/326D8
+00025A08,function,FUN_00025a08,yaw_dispatch_25a08,[I],818.3 listing (batch 13 decode),jump-table yaw/actuator dispatcher: 8 subs 0x247EC/24C08/24F14/251A8/28E7C/295D8/29A50/2A1EC
+00029A50,function,FUN_00029a50,tcs_dispatch_29a50,[I],818.3 listing (batch 13 decode),TCS dispatcher: yaw_fault_calc_29a90+0x29B8E/29EFC; 0x40091C + 0x400ACC/AD2 + 0x400E86
+00018FF8,function,FUN_00018ff8,asic_sensor_dispatch_18ff8,[I],818.3 listing (batch 13 decode),jump table; ASIC sensor subs 0x1906C/918C/920E/928C/936A/937C (sibling of 0x190C6)
+0001906C,function,FUN_0001906c,asic_sensor_dispatch_1906c,[I],818.3 listing (batch 13 decode),jump table; ASIC sensor subs (sibling of 0x18FF8/190C6)
+00018524,function,FUN_00018524,asic_fault_dispatch_18524,[I],818.3 listing (batch 13 decode),ASIC fault dispatcher: gpio_fault_monitor_1858a+clear_status_bits_struct+digio_fault_dispatch_187dc+asic_status_calc_1a400/1a4c2; ASIC 0x400628-6C2
+0002D768,function,FUN_0002d768,channel_c_dispatch_d768,[I],818.3 listing (batch 13 decode),0x2D574/57E/6C4/6F4; 0x400CA8/D17
+0002F9F8,function,FUN_0002f9f8,channel_master_handler_2f9f8,[I],818.3 listing (batch 13 decode),handler target of channel_master_compute's jump table at 0x2F2D4; channel struct 0x400B18/D26/D5C/D80
+0001DF38,function,FUN_0001df38,driver_mode_init_dispatch_1df38,[I],818.3 listing (batch 13 decode),jump table; driver_mode_init(0x21870)+0x21ECE; 0x4007C4 + coding; consts 0x3E0EE/106
+0001E620,function,FUN_0001e620,diag_calc_1e620,[I],818.3 listing (batch 13 decode),CAUTION fp over-extends (real 0x4E): diag family callees (same as diag_main_calc_1e56c); diag buffer 0x400508+
+0001F04E,function,FUN_0001f04e,diag_calc_1f04e,[I],818.3 listing (batch 13 decode),no callees; diag buffer 0x4007CC-852; const 0x3E0A8
+000146E4,function,FUN_000146e4,diag_record_calc_146e4,[I],818.3 listing (batch 13 decode),0x148AC/148C0+diag_main_calc_1e56c; diag buffer 0x400530-582
+00014690,function,FUN_00014690,diag_record_calc_14690,[I],818.3 listing (batch 13 decode),diag subs+diag_record_calc_149d4+diag_main_calc_1e56c; diag buffer 0x400530-59E
+00014644,function,FUN_00014644,diag_record_calc_14644,[I],818.3 listing (batch 13 decode),diag subs+diag_record_calc_149d4+diag_main_calc_1e56c; diag buffer (sibling of 0x14690)
+00014CC0,function,FUN_00014cc0,diag_record_calc_14cc0,[I],818.3 listing (batch 13 decode),0x14B7C/14C4E/14D4A/154A0; diag buffer 0x400594 + coding 0x401016
+00014C4E,function,FUN_00014c4e,diag_record_calc_14c4e,[I],818.3 listing (batch 13 decode),self+diag subs; diag buffer 0x40057E-594 + coding 0x401016
+000149D4,function,FUN_000149d4,diag_record_calc_149d4,[I],818.3 listing (batch 13 decode),no callees; diag buffer 0x40056A/57E/59E
+00032448,function,FUN_00032448,nvm_commit_block_32448,[I],818.3 listing (batch 13 decode),ORPHAN (zero static inbound): nvm_commit_write(0x15F5E)+0x16042+0x30BE8/C2C; NVM seq 0x4011B9-E8; const 0x3EE50
+00032C8E,function,FUN_00032c8e,nvm_fault_commit_32c8e,[I],818.3 listing (batch 13 decode),nvm_commit_write+0x161E4; fault mem 0x400E08-E61; const 0x3F682 (sibling of 0x32BC0)
+00032B6C,function,FUN_00032b6c,nvm_fault_commit_32b6c,[I],818.3 listing (batch 13 decode),nvm_commit_write+0x161E4; fault mem 0x400E08/34
+00030F7C,function,FUN_00030f7c,nvm_seq_calc_30f7c,[I],818.3 listing (batch 13 decode),no callees; NVM 0x4011BB/BD + 0x40113C; const 0x3DB18
+00032662,function,FUN_00032662,nvm_uart_calc_32662,[I],818.3 listing (batch 13 decode),uart_flags_get+0x1555C+0x31720; NVM 0x4011B9-F8
+000316B0,function,FUN_000316b0,nvm_uart_calc_316b0,[I],818.3 listing (batch 13 decode),uart_flags_get; NVM 0x4011B9-EA + 0x40113C
+00030AF6,function,FUN_00030af6,nvm_uart_calc_30af6,[I],818.3 listing (batch 13 decode),uart_flags_get+0x15572+0x32662; NVM 0x4011B9/BB
+0003119C,function,FUN_0003119c,nvm_param_calc_3119c,[I],818.3 listing (batch 13 decode),ecu_in_test_mode+0x312AC/2CA; NVM 0x4011BB/BE/EC; consts 0x3EEA0/0x3F680 (sibling of nvm_param_dispatch_3109a)
+00030DBC,function,FUN_00030dbc,nvm_calc_30dbc,[I],818.3 listing (batch 13 decode),0x15566; NVM 0x4011BB
+00031A34,function,FUN_00031a34,nvm_calc_31a34,[I],818.3 listing (batch 13 decode),no callees; NVM 0x4011E4
+00030C6A,function,FUN_00030c6a,nvm_calc_30c6a,[I],818.3 listing (batch 13 decode),no callees; NVM 0x4011BE
+0003103A,function,FUN_0003103a,nvm_calc_3103a,[I],818.3 listing (batch 13 decode),no callees; NVM 0x4011BD + 0x4005BE
+00031666,function,FUN_00031666,nvm_stub_31666,[I],818.3 listing (batch 13 decode),no callees/RAM; small NVM helper
+00030BE8,function,FUN_00030be8,nvm_param_calc_30be8,[I],818.3 listing (batch 13 decode),no callees; NVM 0x4011BE; consts 0x3EEA0/0x3F680
+00032618,function,FUN_00032618,nvm_coding_calc_32618,[I],818.3 listing (batch 13 decode),0x19F04+ecu_in_test_mode+0x2CBB4+coding_feature_get; NVM 0x4011B8/F4/F5; const 0x3EC54
+0002CC34,function,FUN_0002cc34,channel_c_calc_cc34,[I],818.3 listing (batch 13 decode),eeprom_block_read+0x2C048/2D574+fault_report; 0x400CA8/D17
+0002CBE2,function,FUN_0002cbe2,channel_c_calc_cbe2,[I],818.3 listing (batch 13 decode),0x161E4+0x2CC8E; 0x400D17 + 0x40113C
+0002D5A6,function,FUN_0002d5a6,channel_c_calc_d5a6,[I],818.3 listing (batch 13 decode),no callees; 0x400CA8/CB8
+0002E228,function,FUN_0002e228,channel_c_calc_e228,[I],818.3 listing (batch 13 decode),no callees; 0x400B4A/C60/C80/CBE/D17
+0002BFFC,function,FUN_0002bffc,channel_b_calc_bffc,[I],818.3 listing (batch 13 decode),no callees; 0x4008D8 + 0x400B0C/11/44 + 0x400D1B-30; const 0x3EBCE
+0002FF90,function,FUN_0002ff90,channel_d_update_ff90,[I],818.3 listing (batch 13 decode),0x30236+0x30600; 0x400C22/D08/D14/D17; const 0x3EC36 (sibling of 0x2FDE0)
+0002BA18,function,FUN_0002ba18,drvmode_control_body_ba18,[I],818.3 listing (batch 13 decode),tcs_interp_calc_2b928+0x2BC4C/channel_control_dispatch_2BC7A; drvmode 0x4008E4/E8 + 0x400AF6 + channel bank (sibling of channel_control_entry_ba5c)
+0002B928,function,FUN_0002b928,tcs_interp_calc_2b928,[I],818.3 listing (batch 13 decode),interp_linear_xy+0x34484; 0x4008DF/E0; consts 0x3EB64+
+0002686C,function,FUN_0002686c,tcs_calc_2686c,[I],818.3 listing (batch 13 decode),clamp_s16+0x28C3A/62; 0x400474/958 + 0x400AAE
+0002AF04,function,FUN_0002af04,tcs_calc_2af04,[I],818.3 listing (batch 13 decode),fault_report_latch; TCS block 0x400AEE-AF0
+00028D4A,function,FUN_00028d4a,tcs_calc_28d4a,[I],818.3 listing (batch 13 decode),no callees; TCS block 0x400A3E-A82
+0002B448,function,FUN_0002b448,tcs_fault_calc_2b448,[I],818.3 listing (batch 13 decode),0x1709A+0x30E1C+fault_report; 0x400944/9EA/9EC + 0x400E00
+0002B4BC,function,FUN_0002b4bc,tcs_fault_calc_2b4bc,[I],818.3 listing (batch 13 decode),0x1709A+fault_report; 0x400944 + 0x400E00 (sibling of 0x2B448)
+00032A86,function,FUN_00032a86,fault_calc_32a86,[I],818.3 listing (batch 13 decode),ecu_in_test_mode+tcs_fault_calc_2b448; fault mem 0x400E08/E61
+0002A1A4,function,FUN_0002a1a4,tcs_calc_2a1a4,[I],818.3 listing (batch 13 decode),no callees; 0x4009EE
+0002992E,function,FUN_0002992e,tcs_iir_calc_2992e,[I],818.3 listing (batch 13 decode),clamp_s16+iir_blend_q8+0x299C0; 0x401038
+000299D8,function,FUN_000299d8,tcs_calc_299d8,[I],818.3 listing (batch 13 decode),clamp_s16; no RAM
+00024C18,function,FUN_00024c18,yaw_actuator_calc_24c18,[I],818.3 listing (batch 13 decode),abs_sat+interp+iir+rate_limit+clamp_sym16+cluster_sensor_get; 0x400964-97E + 0x4009D8 + 0x4009F1; consts 0x3E9E4+
+00025062,function,FUN_00025062,yaw_actuator_calc_25062,[I],818.3 listing (batch 13 decode),abs_sat+interp+iir+fault_report; 0x40094C-954 + 0x40097E/9AB; consts 0x3E908+
+000251BE,function,FUN_000251be,yaw_sensor_calc_251be,[I],818.3 listing (batch 13 decode),iir+rate_limit+cluster_sensor_get; 0x400976/9AE/9B0; const 0x3EA00
+000247FE,function,FUN_000247fe,yaw_calc_247fe,[I],818.3 listing (batch 13 decode),iir+0x24846+rate_limit; 0x40095C/960 + 0x4009E4/E6
+00025720,function,FUN_00025720,yaw_calc_25720,[I],818.3 listing (batch 13 decode),iir_blend_q8; 0x400922/924/978/9CE
+000249AA,function,FUN_000249aa,yaw_fault_calc_249aa,[I],818.3 listing (batch 13 decode),abs_sat+fault_report; 0x40090E-916 + 0x40095E/97E/9AB (sibling of 0x249EE)
+00018A4C,function,FUN_00018a4c,asic_table_18a4c,[I],818.3 listing (batch 13 decode),jump table; 0x400613/69F; const 0x3C21C
+0001845C,function,FUN_0001845c,asic_cmd_calc_1845c,[I],818.3 listing (batch 13 decode),asic_cmd_issue(0x18A2A)+0x3C918/91C; ASIC 0x400652/69C/6C2 + 0x401157
+0001918C,function,FUN_0001918c,asic_sensor_calc_1918c,[I],818.3 listing (batch 13 decode),0x17074; 0x40069C/70C + 0x400E00
+0001920E,function,FUN_0001920e,asic_field_calc_1920e,[I],818.3 listing (batch 13 decode),no callees; 0x40069E/70C
+00019A46,function,FUN_00019a46,asic_calc_19a46,[I],818.3 listing (batch 13 decode),0x1BA5E; 0x40070C
+000193E0,function,FUN_000193e0,asic_field_calc_193e0,[I],818.3 listing (batch 13 decode),no callees; 0x40062A/69C/70C
+0001937C,function,FUN_0001937c,asic_field_calc_1937c,[I],818.3 listing (batch 13 decode),no callees; 0x40062A/69C/70C
+000194E8,function,FUN_000194e8,asic_field_calc_194e8,[I],818.3 listing (batch 13 decode),no callees; 0x40069D/70C
+0001A05C,function,FUN_0001a05c,asic_timer_calc_1a05c,[I],818.3 listing (batch 13 decode),no callees; TIMER 0xFF8010/20; ASIC 0x4006D2-DA
+000182F0,function,FUN_000182f0,digio_access_182f0,[I],818.3 listing (batch 13 decode),digio_access_18366; 0x400530/69E/6C2 + 0x400DF4/F00
+0001A38A,function,FUN_0001a38a,asic_calc_1a38a,[I],818.3 listing (batch 13 decode),0x1A230; 0x40069E
+000184D0,function,FUN_000184d0,asic_calc_184d0,[I],818.3 listing (batch 13 decode),no callees; 0x4006C2
+00034FA0,function,FUN_00034fa0,coding_check_34fa0,[I],818.3 listing (batch 13 decode),0x3450C+coding_feature_get; 0x400F90-FC2
+00034F0C,function,FUN_00034f0c,coding_check_34f0c,[I],818.3 listing (batch 13 decode),0x3450C+coding_feature_get; 0x400614/620 + 0x400E86/8A + 0x400F90-FC2; const 0x3F6CD
+00035CEE,function,FUN_00035cee,coding_output_dispatch_35cee,[I],818.3 listing (batch 13 decode),coding_output_calc 0x35AE4/35BAC/35CBE/35D68; coding block
+00035DD8,function,FUN_00035dd8,coding_output_calc_35dd8,[I],818.3 listing (batch 13 decode),0x20974; 0x400F04/5A/B2; const 0x3FA64
+00035D68,function,FUN_00035d68,coding_output_calc_35d68,[I],818.3 listing (batch 13 decode),no callees; 0x400644/F06
+0003632A,function,FUN_0003632a,coding_output_calc_3632a,[I],818.3 listing (batch 13 decode),no callees; coding/output block 0x400EB6-FB2
+000363A6,function,FUN_000363a6,coding_output_calc_363a6,[I],818.3 listing (batch 13 decode),no callees; 0x400644/FAA/FB2
+0003614C,function,FUN_0003614c,coding_output_calc_3614c,[I],818.3 listing (batch 13 decode),0x20974; coding/output block 0x400EB6-FB2 + channel bank + 0x4017C0
+00036D9C,function,FUN_00036d9c,coding_output_calc_36d9c,[I],818.3 listing (batch 13 decode),0x036C18+coding_output_calc_36de6; 0x400730 + 0x400EC6-FD0
+00037FDA,function,FUN_00037fda,coding_output_calc_37fda,[I],818.3 listing (batch 13 decode),ORPHAN (zero static inbound): curve_interp+0x38022; coding/output 0x400EB6-FDC + coding; consts 0x3FC58+
+0003A726,function,FUN_0003a726,coding_output_calc_3a726,[I],818.3 listing (batch 13 decode),no callees; 0x400ECE/F46/F4E + channel bank
+0003A492,function,FUN_0003a492,tcs_output_calc_3a492,[I],818.3 listing (batch 13 decode),self+0x3A31C/3F6/450; 0x400350/732/734 + 0x400EB6/F90-F9F + channel bank
+0003A450,function,FUN_0003a450,tcs_output_calc_3a450,[I],818.3 listing (batch 13 decode),self+0x3A31C/3F6+tcs_output_calc_3a492; same block as 0x3A492 (sibling)
+00034484,function,FUN_00034484,fault_mem_calc_34484,[I],818.3 listing (batch 13 decode),no callees; 0x400E58/80/82
+00034B68,function,FUN_00034b68,fault_mem_calc_34b68,[I],818.3 listing (batch 13 decode),no callees; fault mem 0x400E8A-EB0 + 0x40113C; const 0x3F7CD
+0003C48C,function,FUN_0003c48c,can_hw_reg_c48c,[I],818.3 listing (batch 13 decode),CAN register access: QSPI/CAN 0xFFFA15-1F
+0003C6E4,function,FUN_0003c6e4,digio_io_c6e4,[I],818.3 listing (batch 13 decode),IO 0xEFFF1F (DIGIO access)
+0003C374,function,FUN_0003c374,digio_io_c374,[I],818.3 listing (batch 13 decode),ORPHAN (zero static inbound): IO 0xEFFF21 (DIGIO access)
+0003C898,function,FUN_0003c898,timer_channel_config_c898,[I],818.3 listing (batch 13 decode),CAUTION fp over-extends (real 0x80): timer-channel config sibling of 0x3CB88/3C920 (selector over TPU timer bank)
+000319BE,function,FUN_000319be,nvm_coding_calc_319be,[I],818.3 listing (batch 13 decode),ORPHAN (zero static inbound): 0x161E4+0x2CBCE+0x30CB0+coding_feature_get; NVM 0x4011B9-F4
+00018F76,function,FUN_00018f76,asic_fault_calc_18f76,[I],818.3 listing (batch 13 decode),ORPHAN (zero static inbound): fault_latched+0x3C21C; 0x40069C/70C; const 0x3C21C
+00031950,function,FUN_00031950,nvm_seq_calc_31950,[I],818.3 listing (batch 13 decode),ORPHAN (zero static inbound): NVM 0x4011E4-F4 + 0x4005B2/BE/BF + channel bank
+00019E9C,function,FUN_00019e9c,asic_can_init_19e9c,[I],818.3 listing (batch 13 decode),ORPHAN (zero static inbound): 0x1A0C8+CAN init subs 0x3C008/020/038/050/0F4; ASIC 0x4006C6-DA; consts 0x3C008+
+0001A324,function,FUN_0001a324,asic_calc_1a324,[I],818.3 listing (batch 13 decode),ORPHAN (zero static inbound): 0x1A230; ASIC 0x40069E/6A6/6B4 + 0x400DF8
+0001B87A,function,FUN_0001b87a,mfg_rx_handler_1b87a,[I],818.3 listing (batch 13 decode),ORPHAN (zero static inbound): jump table; mfg_memcpy+mfg_reply_send+mfg_rx_descriptor+0x3C374; mfg buffer (sibling of 0x1BB46)
+000199E4,function,FUN_000199e4,asic_calc_199e4,[I],818.3 listing (batch 13 decode),ORPHAN (zero static inbound): 0x1BA5E; 0x40070C
+00030B90,function,FUN_00030b90,nvm_param_calc_30b90,[I],818.3 listing (batch 13 decode),ORPHAN (zero static inbound): 0x030C2C/C6A; NVM 0x4005C4/0x4011BE; consts 0x3EEA0+
+00014DFE,function,FUN_00014dfe,init_dispatch_14dfe,[I],818.3 listing (batch 13 decode),ORPHAN (zero static inbound): CAUTION fp over-extends (real 0x62); jump table; init subs; RAM 0x400000/100/300 + 0x401800
