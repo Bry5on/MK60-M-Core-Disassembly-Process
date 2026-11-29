@@ -451,3 +451,24 @@ address,kind,old_name,new_name,confidence,source,basis
 00018F38,function,FUN_00018f38,asic_qspi_prep,[I],818.3 listing (test-mode 0x7B entry),ASIC/QSPI command prep used by testmode_7B_wrapper; feeds the asic_qspi_xfer family
 00015504,function,FUN_00015504,strap_probe_bit2,[C],818.3 listing (DIGIO strap),reads the DIGIO strap at 0xEFFF06 bit2 (sibling of the reset-time sampler 0x14EF0); gates clearing bit7 of the 0xEFFA00/0xEFFB00 config registers
 0003C730,function,FUN_0003c730,digio_strap_read_elevated,[C],818.3 listing (DIGIO strap),trap-gated elevated read of the DIGIO strap used by the strap-probe path
+0002B3B0,function,FUN_0002b3b0,nvm_commit_pair_9EA,[C],818.3 listing (orphan map),orphan (no static bsr/jsri in first pass); gate 0x4009EA bits 0..3 commit record pair 0x3EAA8/0x3EAB0 via nvm_commit_write; polls via nvm_dir_status_match
+00031326,function,FUN_00031326,nvm_commit_seq_1EE,[C],818.3 listing (orphan map),orphan; state machine 0x4011EE states 1..A; commits records 0x3EC94/9C/A4/AC/B4 via nvm_commit_write
+00031476,function,FUN_00031476,eeprom_block_load_1BE,[C],818.3 listing (orphan map),"orphan; 4x eeprom_block_read (block_id 5) into 0x4011BE+{4,9,0x13,0x1E}; reaches eeprom_read via QSPI"
+000161E4,function,FUN_000161e4,nvm_dir_status_match,[C],818.3 listing (orphan map),helper; scans NVM directory 0x40115C for record whose +4 byte==arg; returns status from 0x401184[idx]
+0001620C,function,FUN_0001620c,eeprom_block_read,[C],818.3 listing (orphan map),helper; gated EEPROM block read via id table 0x3DAA0 then eeprom_read
+00017074,function,FUN_00017074,flag_40063A_probe,[C],818.3 listing (orphan map),helper; returns 1 if 0x40063A bit3 and +1 bit4 and bit0 all set
+0002E204,function,FUN_0002e204,chan_struct_avg_tail,[I],818.3 listing (orphan map),orphan; channel index -> base 0x400B4A+idx*0x12; tail-jmpi running-avg/saturate helper; entry corrected -2 for leading lrw
+0002B512,function,FUN_0002b512,fault_af4_speed_gate,[I],818.3 listing (orphan map),orphan; manages 0x400AF4 vs speed 0x401038; may report fault code 0x90010 via fcan_fault_report; entry corrected -2
+000342D6,function,FUN_000342d6,pulse_period_fsm_e54,[I],818.3 listing (orphan map),orphan; FSM on 0x400E54+2 modes 0..3; period/ratio math; fault codes 0x90001/0x90002
+0002B996,function,FUN_0002b996,cal_curve_8e1_apply,[I],818.3 listing (orphan map),orphan; interp_linear_xy on tables 0x3EBA0/0x3EBAA from 0x4008E1/E2; writes 0x4008DE
+00029824,function,FUN_00029824,yaw_ref_iir_blend5,[I],818.3 listing (orphan map),orphan; 5x iir_blend_q8 of yaw/ref bank into 0x400A20..A26 and 0x40096E; entry corrected -2
+0003A964,function,FUN_0003a964,status_pack_f6e,[I],818.3 listing (orphan map),orphan; packs status bits into 0x400F6E; mirrors into can_mdm_status_gate 0x400EB4 bit5; entry corrected -2
+0003AAA4,function,FUN_0003aaa4,status_pack_ecc,[I],818.3 listing (orphan map),orphan; companion packer into 0x400ECC; mirrors into 0x400EB4 bit6; entry corrected -2
+000056D0,function,FUN_000056d0,channel_status_305,[I],818.3 listing (orphan map),orphan; updates 0x400305 from current_channel 0x400644 + speed; entry corrected -2
+000042CA,function,FUN_000042ca,channel_cmd_adjust,[I],818.3 listing (orphan map),orphan; curve_interp_s16; adjusts channel+0x38 countdown and channel+0x35 mode codes
+0000304E,function,FUN_0000304e,channel_bank_fsm,[I],818.3 listing (orphan map),orphan; FSM on 0x40103C bits 2..3; walks channel bank 0x401700 stride 0x40; entry corrected -2
+0000A038,function,FUN_0000a038,channel_bank_scan_clear,[I],818.3 listing (orphan map),orphan; walks bank 0x401700..+0xC0; clears/sets status bits on 0x401035; entry corrected -2
+00001BD8,function,FUN_00001bd8,setpoint_corr_calc,[I],818.3 listing (orphan map),orphan; math-only; piecewise thresholds; returns signed correction; entry corrected -2
+00011528,function,FUN_00011528,channel_yaw_state_update,[I],818.3 listing (orphan map),orphan; updates 0x400328/349/7CC/90E/93E/970 from current_channel and yaw/status bits; entry corrected -2
+00024874,function,FUN_00024874,rate_limit_97e,[I],818.3 listing (orphan map),orphan; asymmetric rate-limit on 0x40097E+4/+6 via clamp_sym16; gated by 0x4009F1; entry corrected -2
+00028E7E,function,FUN_00028e7e,ayc_obs_pack_large,[I],818.3 listing (orphan map),orphan; large AYC observation packer; abs_sat16 + interp_linear_xy on yaw_vs_bar fields
