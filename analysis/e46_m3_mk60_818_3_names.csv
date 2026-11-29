@@ -759,3 +759,42 @@ address,kind,old_name,new_name,confidence,source,basis
 0003450C,function,FUN_0003450c,fcan_diag_calc_3450c,[I],818.3 listing (mfg/CAN/ASIC dispatch decode),calls 0x344DC/4F4/356E; 0x400E80/82
 000344DC,function,FUN_000344dc,fcan_diag_calc_344dc,[I],818.3 listing (mfg/CAN/ASIC dispatch decode),no callees; 0x4005AE + 0x400E80/82 (sibling of 0x3450C)
 0003929A,function,FUN_0003929a,noop_ret_stub_3929a,[C],818.3 listing (mfg/CAN/ASIC dispatch decode),single jmp r15 (ret) -- no-op stub; ZERO static inbound (orphan-class)
+0002EA98,function,FUN_0002ea98,channel_master_compute,[I],818.3 listing (large-body decode),"very large jump-table channel/pressure master: 0x2F2D4 is a jump/pointer table (entries → 0x2F9F8), not ~130 leaf functions; plus wheel helpers+0x400D14 selectors+channel_struct_calc; channel struct 0x400B/C/D + channel bank 0x401733-0x4017F3; const 0x3EC24"
+000107AC,function,FUN_000107ac,dsc_main_compute,[I],818.3 listing (large-body decode),DSC main computation: dsc_button_input_get+abs_sat16+interp_linear_xy+coding_bit_get; state block 0x40030C-0x4004AE + 0x400Exx + coding 0x40100E/16; curves 0x3D078+
+00022F76,function,FUN_00022f76,drvmode_main_compute,[I],818.3 listing (large-body decode),driver-mode/variant master: ~17 subs incl condition_select_query+tyre_tol_normalise+drvmode_state_update; driver-mode/tyre block 0x4008C4-0x400901; curves 0x3EA3A/4A
+00013EBA,function,FUN_00013eba,diag_main_build,[I],818.3 listing (large-body decode),diagnostic main: diag subs + diag_record_build(0x148C0)+curve_interp; diag buffer 0x400530-0x40059E + coding 0x401016 + channel bank; curves 0x3D8C8+
+00010020,function,FUN_00010020,dsc_state_compute_10020,[I],818.3 listing (large-body decode),calls 0x10604/64A/658+abs_sat16; state block 0x400320-0x400492 + 0x400Exx + 0x400744-748
+0002E5A0,function,FUN_0002e5a0,ayc_channel_update_e5a0,[I],818.3 listing (large-body decode),ayc_state_clear_c60+ayc_scale_calc_5b2+0x2EA30+0x2FA48/54; 0x400C22-0x400D44 block; const 0x3EBCC
+0002D8CE,function,FUN_0002d8ce,channel_filter_compute_d8ce,[I],818.3 listing (large-body decode),delta_div_clamp_sym+running_avg_saturate+channel subs; 0x400B/C/D block; consts 0x3EBF4/0x3EC14
+0002DD06,function,FUN_0002dd06,channel_filter_compute_dd06,[I],818.3 listing (large-body decode),sibling of 0x2D8CE: delta_div_clamp_sym+running_avg_saturate; 0x400B4A/C/D; consts 0x3EBE4/0x3EC04
+00018AE4,function,FUN_00018ae4,asic_sensor_poll_18ae4,[I],818.3 listing (large-body decode),asic_qspi_cmd_xfer(0x3C1AC)+fault_report+fault_latched+timer_a_capture_cfg(0x1A0FA); 0x400621-74C + 0x401152/54/0x40118B; IO 0xEFFF28
+0001178C,function,FUN_0001178c,dsc_state_calc_1178c,[I],818.3 listing (large-body decode),abs_sat16+0x181A2+math_helper_181b8; state block 0x400334-0x400476
+00011E28,function,FUN_00011e28,dsc_curve_compute_11e28,[I],818.3 listing (large-body decode),0x181A2+clamp_s16+interp_linear_xy; 0x40043E-464 + channel bank + 0x4017C0; curves 0x3D10C+
+00022820,function,FUN_00022820,drvmode_calc_22820,[I],818.3 listing (large-body decode),clamp_s16_0D0444; driver-mode block 0x4008C2-0x4008FE
+00023C74,function,FUN_00023c74,drvmode_calc_23c74,[I],818.3 listing (large-body decode),no callees; 0x400350 + 0x4008E4-0x40090C + channel bank
+00001FEC,function,FUN_00001fec,channel_calc_1fec,[I],818.3 listing (large-body decode),calls 0x2196; control block 0x401035-0x4010E4 + channel bank
+000016E8,function,FUN_000016e8,channel_calc_16e8,[I],818.3 listing (large-body decode),no callees; control block 0x401035-0x4010FC
+00005DEC,function,FUN_00005dec,channel_305_calc_5dec,[I],818.3 listing (large-body decode),no callees; 0x400305 + control block; const 0x3CED6
+000112B0,function,FUN_000112b0,dsc_iir_calc_112b0,[I],818.3 listing (large-body decode),abs_sat16+iir_blend_q8+0xD4CC/0xD57E; 0x400314-31A + channel bank; curves 0x3D07C+
+00011B5C,function,FUN_00011b5c,dsc_curve_calc_11b5c,[I],818.3 listing (large-body decode),jump table; abs_sat16+interp_linear_xy+iir_blend_q8; 0x400478-486 + coding 0x40100E; curves 0x3CFC6+
+0002FDE0,function,FUN_0002fde0,channel_d94_update_fde0,[I],818.3 listing (large-body decode),status_d14_combine(0x30236)+0x30600; 0x400D08/D14/D94-0x400D9C; const 0x3EC36
+0002E2BE,function,FUN_0002e2be,channel_avg_compute_e2be,[I],818.3 listing (large-body decode),wheel helpers (wheel_edge_count_get+0x1A824)+thr_1038_vs_cal(0x3003C); 0x400C5C-0x400CA0 + 0x400D17; const 0x3EC24
+0002BA5C,function,FUN_0002ba5c,channel_control_entry_ba5c,[I],818.3 listing (large-body decode),calls channel_control_dispatch(0x2BC7A); 0x400644 + 0x400AF6 + channel bank
+0002B1BE,function,FUN_0002b1be,actuator_yaw_fault_b1be,[I],818.3 listing (large-body decode),ecu_in_test_mode+clamp_sym16+math_helper_2b384+fault_report; 0x40097E/986/9AB/9EA; consts 0x3EA98/A0
+00025802,function,FUN_00025802,yaw_rate_fault_25802,[I],818.3 listing (large-body decode),abs_sat16+fault_report+fault_latched; 0x40093E/959/97A + 0x4009AB-0x4009D6 + 0x4009F1 gate
+00019AC4,function,FUN_00019ac4,asic_sensor_dispatch_19ac4,[I],818.3 listing (large-body decode),asic_cmd_issue_69c(0x18A2A)+gear_fault_check+state_6e8_field_not_4+asic_qspi_xfer_c; 0x40069C/70C + 0x400E00
+00019678,function,FUN_00019678,asic_sensor_dispatch_19678,[I],818.3 listing (large-body decode),sibling of 0x19AC4: +wheel_ref_read(0x198BC); TIMER 0x7F8028/32
+00016544,function,FUN_00016544,image_check_16544,[I],818.3 listing (large-body decode),calls fault_report; 0x4005B2 + 0x40119C/0x4011AC + 0x40113C (image/config range check)
+0001858A,function,FUN_0001858a,gpio_fault_monitor_1858a,[I],818.3 listing (large-body decode),clear_status_bits_struct(0x187C2)+fault_report; 0x400626-62A + 0x401152/57
+000187DC,function,FUN_000187dc,digio_fault_dispatch_187dc,[I],818.3 listing (large-body decode),jump table; digio_3f_access(0x16494)+asic_cmd_issue+fault_report+priv; IO 0xEFFF2B/3F
+00013974,function,FUN_00013974,diag_record_dispatch_13974,[I],818.3 listing (large-body decode),jump table; diag subs (0x13724/37F6/3898/391A)+0x148AC; diag buffer 0x400530-580
+00013CA0,function,FUN_00013ca0,diag_record_calc_13ca0,[I],818.3 listing (large-body decode),no callees; diag buffer 0x400531-57E + 0x40090E/916 + channel bank
+00031758,function,FUN_00031758,nvm_seq_dispatch_31758,[I],818.3 listing (large-body decode),uart_flags_get+0x161E4+ecu_in_test_mode+0x3100A; NVM seq state 0x4011B9-0x4011F5; consts 0x3ED24
+00032D12,function,FUN_00032d12,fault_report_32d12,[I],818.3 listing (large-body decode),calls 0x17244+fault_report+cluster_diag_34c70; 0x400E06/E3D/E41 + 0x40113C
+0001BB46,function,FUN_0001bb46,mfg_rx_handler_1bb46,[I],818.3 listing (large-body decode),jump table; mfg_memcpy+mfg_reply_send+mfg_rx_descriptor; mfg buffers 0x4006C2-71E + 0x400DF4-E00; const 0x3DB08
+00031254,function,FUN_00031254,eeprom_block_calc_31254,[I],818.3 listing (large-body decode),no callees; 0x4011BE eeprom buffer; consts 0x3EEA0/0x3F680
+0001568C,function,FUN_0001568c,can_hw_tx_dispatch_1568c,[I],818.3 listing (large-body decode),jump table; can_hw_tx_write(0x3B878); CAN cfg 0xFFFC80
+000154E4,function,FUN_000154e4,can_reg_helper_154e4,[I],818.3 listing (large-body decode),no callees/RAM lrw; small CAN-init register helper (near can_controller_init)
+000181B8,function,FUN_000181b8,math_helper_181b8,[I],818.3 listing (large-body decode),no callees/RAM; pure register math (in the abs_sat/clamp math-helper block)
+0003CB88,function,FUN_0003cb88,timer_channel_config_cb88,[I],"818.3 listing (timer channel config, line-decoded)","FACT (line-decoded): index(r2)+flags(r3) selector configuring TPU/timer channels; switches live bank 0x00FF8032/34/2E vs shadow 0x007F8032/34/2E, bit set/clear per flag. Promoted from batch-8 tentative (was held as fp-over-extended into cal-table region) — real code, not a cal table"
+0003C920,function,FUN_0003c920,timer_channel_config_shadow_c920,[I],"818.3 listing (timer channel config, line-decoded)","FACT (line-decoded): sibling of 0x3CB88; index(r2)+flags(r3) selector over shadow timer bank 0x007F8032/2E, bit set/clear. Promoted from batch-8 tentative (was held as fp-over-extended into cal-table region)"
