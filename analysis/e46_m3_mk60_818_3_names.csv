@@ -5,7 +5,7 @@ address,kind,old_name,new_name,confidence,source,basis
 0000A8E4,function,FUN_0000a8e4,hyd_plant_main,[?],818.3 listing (M-track / vehicle model),large low-address plant that uses 0x400474 as a correction term; official ABS vs yaw-brake role unlabeled
 0000D2A4,function,FUN_0000d2a4,ayc_and_bars_task,[I],818.3 listing (M-track / vehicle model),calls ayc_obs_wrapper and yaw_os_us_bars_wrapper
 0000D2E4,function,FUN_0000d2e4,ayc_obs_wrapper,[C],818.3 listing + fuzzy vs named E9x M3 image,calls the two OS-bar trip filters; fuzzy 4-gram 0.52 vs M3:ayc_obs_wrapper
-0000D98C,function,FUN_0000d98c,yaw_os_bar_trip_filter,[C],818.3 listing (M-track / vehicle model),compares live yaw 0x400922 to OS bar 0x40042A; writes filtered correction 0x400474 and 0x40034B bit 2
+0000D98C,function,FUN_0000d98c,yaw_ref_dynamic_model,[I],818.3 listing (DSC vehicle-model walkthrough),"formerly yaw_os_bar_trip_filter. Dynamic reference-yaw model (writer of the OS reference 0x400474); seeds from r_ref 0x400972 for 17 ticks after 0x40091E, then model states 0x400490/0x40048E with per-dataset coefficients 0x3D54A… and μ 0x40033B. Exact state equations not fully decoded. Twin @0xE070 writes unused copies."
 0000E070,function,FUN_0000e070,yaw_os_bar_trip_filter_twin,[C],818.3 listing (M-track / vehicle model),same compare as yaw_os_bar_trip_filter; writes twin 0x4004C2 / 0x40034C with no external readers
 0000E834,function,FUN_0000e834,yaw_os_us_bars_wrapper,[C],818.3 listing (M-track / vehicle model),calls yaw_os_us_bars_update then yaw_bars_secondary
 0000E844,function,FUN_0000e844,yaw_os_us_bars_update,[C],818.3 listing (M-track / vehicle model),five _is_mdm sites; writes OS/US bars 0x40042A/0x40042E/0x400434/0x400436 including MDM /128 then 0xF028 taper
@@ -99,7 +99,7 @@ address,kind,old_name,new_name,confidence,source,basis
 00036750,function,FUN_00036750,tcs_mdm_slip_term,[C],818.3 listing (M-track / vehicle model),two _is_mdm sites; writes slip term 0x400ED0 and running max 0x400EC2
 00037D9C,function,FUN_00037d9c,tcs_slip_term_tick,[I],818.3 listing (M-track / vehicle model),calls tcs_mdm_slip_term
 00037F60,function,FUN_00037f60,tcs_slip_aggregate,[I],818.3 listing (M-track / vehicle model),writes 0x400EF2/0x400EF4 from flag-indexed TCS leaves
-000383A8,function,FUN_000383a8,dsc_active_153_flag_update,[C],818.3 listing (DSC Active / AYC activation),"sole writer of 0x400EB5 bit 2 (0x153 b0.3 'DSC Active'). If tcs_status_eb6 bit0: set on (bit1 && slip_max-ref < 7/8*X && (<3/4*X || 0x400EE4<13)) or eb6 bit2, else self-latched until eb6 bit0 clears; otherwise = (yaw_ctrl_active_flags & 3) != 0. Was tcs_torque_intervention_flag (fuzzy)"
+000383A8,function,FUN_000383a8,dsc_active_153_flag_update,[C],818.3 listing (DSC Active / AYC activation),"sole writer of 0x400EB5 bit 2 (0x153 b0.3 'DSC Active'). If tcs_status_eb6 bit0: set on (bit1 && slip_max-ref < 7/8*X && (<3/4*X || 0x400EE4<13)) or eb6 bit2, else self-latched until eb6 bit0 clears; otherwise = (dsc_active_flags & 3) != 0. Was tcs_torque_intervention_flag (fuzzy)"
 00038B4C,function,FUN_00038b4c,tcs_traction_entry,[I],818.3 listing (M-track / vehicle model),calls tcs_slip_aggregate and tcs_slip_term_tick
 00038DB0,function,FUN_00038db0,dme_torque_inputs_scale,[I],fuzzy n-gram vs named E9x M3 image,fuzzy 4-gram 0.47 vs M3:dme_torque_inputs_scale; immediately precedes tcs_torque_request_build at 0x38E06
 00038E06,function,FUN_00038e06,tcs_torque_request_build,[C],818.3 listing (M-track / vehicle model),builds 0x400EBC/0x400EBE from TCS RAM including M-track-affected 0x400EC2
@@ -134,7 +134,7 @@ address,kind,old_name,new_name,confidence,source,basis
 0040042E,label,yaw_us_bar,yaw_os_hold_bar,[C],818.3 listing (DSC Active / AYC activation),OS hold / release bar = 698 (2.00 deg/s) x same taper as entry = 0.5 x yaw_os_bar; was yaw_us_bar
 00400434,label,,yaw_bar_tmp_a,[I],818.3 listing (M-track / vehicle model),temporary bar pair written by the MDM curve sites in yaw_os_us_bars_update
 00400436,label,,yaw_bar_tmp_b,[I],818.3 listing (M-track / vehicle model),temporary bar pair written with yaw_bar_tmp_a
-00400474,label,,yaw_os_corr_filtered,[C],818.3 listing (M-track / vehicle model),filtered OS-bar trip output of 0xD98C; consumed by actuator_cmd_from_yaw_corr and hyd_plant_main
+00400474,label,,yaw_ref_dynamic,[C],818.3 listing (DSC vehicle-model walkthrough),"formerly yaw_os_corr_filtered. Dynamic-model OS reference written by yaw_ref_dynamic_model@0xD98C; e = 0x400922 − 0x400474 in dsc_calc_f414. Consumed by actuator_cmd_from_yaw_corr, hyd_plant_main, and yaw_corr_gate_flag."
 004004C2,label,,yaw_os_corr_filtered_twin,[C],818.3 listing (M-track / vehicle model),twin filter output of 0xE070; no external xrefs
 004004E8,label,,wheel_side_setpoint,[I],818.3 listing (M-track / vehicle model),setpoint word written by wheel_side_setpoints
 004004F4,label,,wheel_side_state,[C],818.3 listing (M-track / vehicle model),local state char of mdm_wheel_side_state; no xref outside 0x12E44/0x13106
@@ -151,7 +151,7 @@ address,kind,old_name,new_name,confidence,source,basis
 00400868,label,,driver_mode,[C],818.3 listing (M-track / vehicle model),channel-0 mode word; driver_mode_get(0) returns this
 0040086C,label,,driver_mode_ch1,[I],818.3 listing (M-track / vehicle model),driver_mode_get(1) = 0x400868+4
 00400870,label,,driver_mode_sub,[C],818.3 listing (M-track / vehicle model),channel-0 sub-value array; getter 0x21AF0
-00400922,label,,yaw_vs_bar,[I],818.3 listing (M-track / vehicle model),live yaw term compared against yaw_os_bar in the trip filters
+00400922,label,,yaw_meas_filt,[C],818.3 listing (DSC vehicle-model walkthrough),"formerly yaw_vs_bar. IIR(0x400978, k=204) from yaw_calc_25720; filtered measured yaw used by AYC and the OS error."
 00400934,label,,yaw_bar_trip_term,[I],818.3 listing (M-track / vehicle model),second term tested against 0x96 in the OS-bar trip compare
 00400A72,label,,mdm_threshold_word,[C],818.3 listing (M-track / vehicle model),compared against 0x10BD or 0x85F in mdm_threshold_10BD
 00400AA5,label,,lat_est_limit,[C],818.3 listing (M-track / vehicle model),"lateral-estimator limit: 0xF9 in M-track, else 0x8E"
@@ -167,11 +167,11 @@ address,kind,old_name,new_name,confidence,source,basis
 00400EF4,label,,tcs_agg_b,[I],818.3 listing (M-track / vehicle model),TCS aggregate pair of tcs_agg_a
 00400F02,label,,tcs_slip_target,[C],818.3 listing (M-track / vehicle model),output of tcs_driveslip_total (curve + quarter-term)
 0040100E,label,,is_mdm_flag_base,[C],818.3 listing (M-track / vehicle model),base of the 8-byte block; cached flag is +7
-0040100F,label,,k_ds,[C],818.3 listing (dataset 10 / yaw reference),dataset index = coding byte 1 bits 4:0; column selector for A/B/T3/T4
+0040100F,label,,k_ds,[C],818.3 listing (dataset 10 / yaw reference),"dataset index = coding byte 1 bits 4:0; column selector for A/B/T3/T4. Selects 35+ 14-slot tables, not only T0/A/B/T3/T4 (BAUART; csl = 10)."
 00401015,label,,is_mdm_flag,[C],818.3 listing (M-track / vehicle model),"cached _is_mdm, written each cycle by is_mdm_flag_write"
 00401016,label,,coding_bits_halfword_base,[I],818.3 listing (M-track / vehicle model),coding_bit6_is_set reads +20 from here
 00401035,label,,status_401035,[I],818.3 listing (M-track / vehicle model),"packed status/config; bit 3 skips the MDM /128 OS-bar raise, not the live mode flag"
-00401052,label,,actuator_cmd_byte,[I],818.3 listing (M-track / vehicle model),shared command byte written across 0x4000-0x5600 actuator functions and packed from yaw_os_corr_filtered
+00401052,label,,actuator_cmd_byte,[I],818.3 listing (M-track / vehicle model),shared command byte written across 0x4000-0x5600 actuator functions and packed from yaw_ref_dynamic
 004011DA,label,,diag_mode_status,[C],818.3 listing (M-track / vehicle model),diagnostic status; bit 3 set when mode is on or 4
 0003DCB2,label,LAB_0003dcb2,can_veh_cfg_header,[C],818.3 listing (CAN tables),"16-byte vehicle-bus header: byte 0xE=3 TX records, 0xF=9 RX; records follow at 0x3DCC2"
 0003DCC2,label,LAB_0003dcc2,can_veh_msg_records,[C],818.3 listing (CAN tables),"12 x 12-byte vehicle-bus message records (IDs 0x153,0x1F0,0x1F3,0x316,0x329,0x1F5,0x43F,0x43D,0x235,0x615,0x613,0x610)"
@@ -327,24 +327,24 @@ address,kind,old_name,new_name,confidence,source,basis
 0040063B,label,LAB_0040063b,gpio_input_shadow_b1,[C],818.3 listing (M-track / vehicle model),second port-input byte; bit 6 is channel-1 (pressed when clear); bits 3 and 4 of 0x40063A/63B are validity
 00400729,label,LAB_00400729,can_615_timeout_flag,[C],818.3 listing (CAN layer / vehicle model),bit 7 set on 0x615 timeout or when feature 3 is off (packer); cleared by a valid 0x615 setter. No mode-logic reader
 0040102A,label,LAB_0040102a,coding_word_plus14,[C],818.3 listing (M-track / vehicle model),halfword at 0x401016+0x14: bit 6 = two- vs three-position DSC cycle (0x3B53A); bit 9 = feature 3 (0x3B57C)
-0000FD08,function,FUN_0000fd08,ayc_torque_path_state,[I],818.3 listing (DSC Active / AYC activation),"writes yaw_ctrl_active_flags 0x400932 bit1 (set/clear) using DME TPS/torque, rpm and 0x40035A integrator; second input to DSC Active"
+0000FD08,function,FUN_0000fd08,ayc_torque_path_state,[I],818.3 listing (DSC Active / AYC activation),"writes dsc_active_flags 0x400932 bit1 (set/clear) using DME TPS/torque, rpm and 0x40035A integrator; second input to DSC Active"
 00011498,function,FUN_00011498,yaw_ctrl_inhibit_update,[I],818.3 listing (DSC Active / AYC activation),writes 0x400932 bit7 = 0x400DFA bit5 || _is_off() || 0x400DFA bit4 || 0x400E00 bit2; bit7 vetoes 0x400932 bit0
 00012438,function,FUN_00012438,yaw_ctrl_alt_brake_hold,[?],818.3 listing (DSC Active / AYC activation),alternate setter of 0x400932 bit0 with 0x400508 bit0 (speed window 40..200 km/h); clears only when 0x400350/0x400352 both zero; order vs ayc_yaw_ctrl_activation unproven
 0001222C,function,FUN_0001222c,yaw_ctrl_flag_clear_aux,[?],818.3 listing (DSC Active / AYC activation),conditionally clears 0x400932 bit0 (gated by 0x40045F bit2)
 00400EB5,label,,dsc_active_153_flags,[C],818.3 listing (DSC Active / AYC activation),bit2 -> 0x153 byte0 bit3 (Gauge.S DSC Active); only writer dsc_active_153_flag_update
-00400932,label,,yaw_ctrl_active_flags,[C],818.3 listing (DSC Active / AYC activation),bit0 = (ayc_ctrl_state & 3)!=0 and !bit7; bit1 from ayc_torque_path_state; bit7 inhibit; bits0..1 feed DSC Active
+00400932,label,,dsc_active_flags,[C],818.3 listing (DSC vehicle-model walkthrough),formerly yaw_ctrl_active_flags. bit0 feeds dsc_active_153_flag_update (0x153 b0.3) and is read by valve_control_main / ayc_actuator_compute; bit1 from ayc_torque_path_state; bit7 inhibit. Third setter of bit0 in ayc_yaw_ctrl_activation (steer-residual entry).
 0040045D,label,,ayc_ctrl_state,[C],818.3 listing (DSC Active / AYC activation),"bit0 OS controller active, bit1 US controller active, bit3 moment request flag (ayc_yaw_ctrl_activation)"
 00400458,label,,ayc_os_onoff_counter,[C],818.3 listing (DSC Active / AYC activation),"signed up/down counter: +1/tick above entry bar until entry N, reset 0 on activation, -1/tick below hold bar, release at < -25"
 00400459,label,,ayc_os_aux_counter,[I],818.3 listing (DSC Active / AYC activation),secondary counter; inactive reset when os counter <= it
 0040045A,label,,ayc_us_onoff_counter,[C],818.3 listing (DSC Active / AYC activation),"US controller up/down counter: entry 15/5 ticks (0x3D14C/0x3D14A), release <= -1 (0x3D148)"
 0040034A,label,,ayc_phase_field,[I],818.3 listing (DSC Active / AYC activation),"bits1..2: 1=counting up/entry, 2=ramp-out (below hold), 3=released; also selects set A/B bars"
-00400936,label,,yaw_os_err_ctrl,[I],818.3 listing (DSC Active / AYC activation),OS yaw error magnitude compared with 0x40042A (entry) and 0x40042E (hold) in ayc_yaw_ctrl_activation
+00400936,label,,yaw_os_error_abs,[C],818.3 listing (DSC vehicle-model walkthrough),formerly yaw_os_err_ctrl. |0x400934| (absolute OS error) compared with entry bar 0x40042A and hold 0x40042E in ayc_yaw_ctrl_activation.
 0040042C,label,,yaw_us_entry_bar,[I],818.3 listing (DSC Active / AYC activation),US entry bar (0x3D150 1047 = 3.00 deg/s)
 00400430,label,,yaw_us_hold_bar,[I],818.3 listing (DSC Active / AYC activation),US hold bar (0x3D154 524 = 1.50 deg/s)
 00400954,label,,yaw_err_rate_term,[?],818.3 listing (DSC Active / AYC activation),|x| < 4571 (0x3D178) selects long entry debounce 35/17 vs short 5
-00400938,label,,yaw_ctrl_steer_term,[?],818.3 listing (DSC Active / AYC activation),|x| >= 873 with same sign as 0x400934 selects 17-tick entry instead of 35
+00400938,label,,yaw_err_rate,[C],818.3 listing (DSC vehicle-model walkthrough),"formerly yaw_ctrl_steer_term. IIR(k=217/256) of (0x400934 − 0x400426)·142; error-rate term, multiplied (q14) by coding gains in ayc_yaw_ctrl_activation. Previous [?] steer-term reading was wrong."
 00400344,label,,ayc_entry_slow_flag,[?],818.3 listing (DSC Active / AYC activation),> 0 forces OS entry debounce to 114 ticks
-00400480,label,,ayc_vref_gate,[I],818.3 listing (DSC Active / AYC activation),"speed-like word; < 1081 resets AYC, < 1441 blocks fresh OS entry, > 3000 for US path"
+00400480,label,,dsc_ref_speed,[C],818.3 listing (DSC vehicle-model walkthrough),"formerly ayc_vref_gate. DSC reference speed: 0x401038 when idle, mean of 0x400478/0x40047A when active (dsc_curve_calc_11b5c). AYC gates still apply: <1081 resets, <1441 blocks fresh OS entry."
 00400EBA,label,,tcs_flag_ref_x,[?],818.3 listing (DSC Active / AYC activation),written by dme_torque_inputs_scale; X in 7/8 and 3/4 thresholds of dsc_active_153_flag_update
 00400EC4,label,,tcs_slip_term_ref,[?],818.3 listing (DSC Active / AYC activation),subtracted from tcs_slip_term_max in dsc_active_153_flag_update
 00400EE4,label,,tcs_phase_ticks,[?],818.3 listing (DSC Active / AYC activation),byte counter; < 13 allows TCS-branch set at 3/4 threshold
@@ -461,7 +461,7 @@ address,kind,old_name,new_name,confidence,source,basis
 0002B512,function,FUN_0002b512,fault_af4_speed_gate,[I],818.3 listing (orphan map),[inbound jmpi_table_then_fallthrough ref=0x023B82 jmpi[0x23B98]=0x2B510] drvmode_table_calc_23ae8 jmpi [0x23B98]=0x2B510 @0x23B82; 0x2B510 (yaw_calc_2b510) br 0x2B512; falls through into this body. Catalog entry was already corrected from 0x2B514 (leading lrw). 0x2B514 is not a separate function.; manages status byte 0x400AF4 vs speed 0x401038 and 0x4005AE; calls flag_40063A_probe 0x17074; reports fault code 0x90010 via fcan_fault_report 0x32AD8; entry corrected from 0x0002B514 (leading lrw prologue)
 000342D6,function,FUN_000342d6,pulse_period_fsm_e54,[I],818.3 listing (orphan map),[inbound branch ref=0x033F20 leaf_calc_33f14] br 0x0342D6 at 0x033F20 in leaf_calc_33f14; FSM on 0x400E54+2 modes 0..3; period/ratio math; writes 0x400E58/0x400E5A; fault codes 0x90001/0x90002 via 0x32AD8
 0002B996,function,FUN_0002b996,cal_curve_8e1_apply,[I],818.3 listing (orphan map),[inbound branch ref=0x02BA22 drvmode_control_body_ba18] br 0x02B996 at 0x02BA22 in drvmode_control_body_ba18; reads 0x4008E1 (5+3 bit fields); interp_linear_xy on tables 0x3EBA0/0x3EBAA with x from 0x4008E2; writes delta to 0x4008DE
-00029824,function,FUN_00029824,yaw_ref_iir_blend5,[I],818.3 listing (orphan map),"[inbound bsr ref=0x0295FE] bsr 0x29824 in yaw_set_295d8;  alternate entry into the following body at 0x29826 (fall-through, no ret/jmp); the +2 address is not a separate catalog function; 5x iir_blend_q8 (0x2992E) blending 0x400A0E..A12/yaw_vs_bar 0x400922 into 0x400A20..A26 and 0x40096E; consts 0xE6/0xFA by input bit2; entry corrected from 0x00029826 (leading lrw prologue)"
+00029824,function,FUN_00029824,yaw_ref_iir_blend5,[I],818.3 listing (orphan map),"[inbound bsr ref=0x0295FE] bsr 0x29824 in yaw_set_295d8;  alternate entry into the following body at 0x29826 (fall-through, no ret/jmp); the +2 address is not a separate catalog function; 5x iir_blend_q8 (0x2992E) blending 0x400A0E..A12/yaw_meas_filt 0x400922 into 0x400A20..A26 and 0x40096E; consts 0xE6/0xFA by input bit2; entry corrected from 0x00029826 (leading lrw prologue)"
 0003A964,function,FUN_0003a964,status_pack_f6e,[I],818.3 listing (orphan map),"[inbound jsri_pool ref=0x03A632 pool@0x3A6D0] jsri [0x3A6D0]=0x3A964 in leaf_calc_3a628;  alternate entry into the following body at 0x3A966 (fall-through, no ret/jmp); the +2 address is not a separate catalog function; packs status bits into 0x400F6E from CAN/speed/pedal/MDM gates; mirrors nonzero into can_mdm_status_gate 0x400EB4 bit5; entry corrected from 0x0003A966 (leading lrw prologue)"
 0003AAA4,function,FUN_0003aaa4,status_pack_ecc,[I],818.3 listing (orphan map),"[inbound jsri_pool ref=0x03A634 pool@0x3A6D4] jsri [0x3A6D4]=0x3AAA4 in leaf_calc_3a628;  alternate entry into the following body at 0x3AAA6 (fall-through, no ret/jmp); the +2 address is not a separate catalog function; companion packer into 0x400ECC(+1); uses _is_off 0x209CA; mirrors into 0x400EB4 bit6; entry corrected from 0x0003AAA6 (leading lrw prologue)"
 000056D0,function,FUN_000056d0,channel_status_305,[I],818.3 listing (orphan map),"[inbound bsr ref=0x0057CA] bsr 0x56D0 in channel_305_dispatch;  alternate entry into the following body at 0x56D2 (fall-through, no ret/jmp); the +2 address is not a separate catalog function; reads current_channel 0x400644 and speed 0x401038; writes 0x400305; calls channel helpers 0x5CDE/0x5D46/0x5A7E/0x5DEC; entry corrected from 0x000056D2 (leading lrw prologue)"
@@ -471,7 +471,7 @@ address,kind,old_name,new_name,confidence,source,basis
 00001BD8,function,FUN_00001bd8,setpoint_corr_calc,[I],818.3 listing (orphan map),"[inbound bsr ref=0x001D28] bsr 0x1BD8 in channel_calc_1d24;  alternate entry into the following body at 0x1BDA (fall-through, no ret/jmp); the +2 address is not a separate catalog function; math-only; piecewise thresholds on 0x40103D/0x401048/0x401072/speed 0x401038; returns signed correction in r2; entry corrected from 0x00001BDA (leading lrw prologue)"
 00011528,function,FUN_00011528,channel_yaw_state_update,[I],818.3 listing (orphan map),"[inbound jsri_pool ref=0x010010 pool@0x1036C] jsri [0x1036C]=0x11528 in channel_set_fffc;  alternate entry into the following body at 0x1152A (fall-through, no ret/jmp); the +2 address is not a separate catalog function; no callees; updates 0x400328/0x400349/0x4007CC/0x40090E/0x40093E/0x400970 from current_channel 0x400644 and yaw/status bits; entry corrected from 0x0001152A (leading lrw prologue)"
 00024874,function,FUN_00024874,rate_limit_97e,[I],818.3 listing (orphan map),"[inbound bsr ref=0x0247F2] bsr 0x24874 in leaf_calc_247ec;  alternate entry into the following body at 0x24876 (fall-through, no ret/jmp); the +2 address is not a separate catalog function; gated by 0x4009F1; asymmetric rate-limit on 0x40097E+4/+6 via clamp_sym16 (limit 0x3E80); cal 0x4009E4/E6; timer 0x4009E8; entry corrected from 0x00024876 (leading lrw prologue)"
-00028E7E,function,FUN_00028e7e,ayc_obs_pack_large,[I],818.3 listing (orphan map),[inbound branch ref=0x028E7C code_altentry_28e7c] br 0x028E7E at 0x028E7C in code_altentry_28e7c; largest (~0x694 bytes); abs_sat16 on yaw_vs_bar 0x400922/0x40096E etc + interp_linear_xy; writes 0x4009FC..A05 observation fields
+00028E7E,function,FUN_00028e7e,ayc_obs_pack_large,[I],818.3 listing (orphan map),[inbound branch ref=0x028E7C code_altentry_28e7c] br 0x028E7E at 0x028E7C in code_altentry_28e7c; largest (~0x694 bytes); abs_sat16 on yaw_meas_filt 0x400922/0x40096E etc + interp_linear_xy; writes 0x4009FC..A05 observation fields
 00032AD8,function,FUN_00032ad8,fault_report_latch,[C],818.3 listing (high-yield decode),"central fault setter: gates ecu_mode_ge(3), bounds code<=0x14, latches into fault tables 0x400E08(halfword)/0x400E34(32b), sets new-fault flag 0x400E61 bit5, tail-calls fcan_fault_report; most-called fn (60 inbound)"
 000181A2,function,FUN_000181a2,s32_is_nonnegative,[C],818.3 listing (high-yield decode),"test bit31; returns 1 if >=0 else 0, sexth result"
 000198E4,function,FUN_000198e4,status_field_select_get,[I],818.3 listing (high-yield decode),selector 0..5 -> returns status nibbles from 0x40062A / 0x40070C (gearbox/channel status)
@@ -486,7 +486,7 @@ address,kind,old_name,new_name,confidence,source,basis
 00020702,function,FUN_00020702,circuit_state_check,[I],818.3 listing (high-yield decode),"indexes 0x4007BC+r2 (cmp 0xE), for r2 0/1 masks 0x400DF8 bit4/bit5; returns combined bool"
 0001E202,function,FUN_0001e202,copy_triple_858,[I],818.3 listing (high-yield decode),copies 3 bytes from 0x400858 into caller buffer (r2)[0..2]
 0001818E,function,FUN_0001818e,abs_sat32,[C],818.3 listing (high-yield decode),"32-bit abs with saturation: positive unchanged, INT_MIN -> 0x7FFFFFFF, else negate (companion to abs_sat16 0x1817A)"
-000181AE,function,FUN_000181ae,s32_sign_to_bool_raw,[I],818.3 listing (high-yield decode),returns 1 if r2>=0 else 0 (no sexth; raw variant of s32_is_nonnegative)
+000181AE,function,FUN_000181ae,s32_sign,[C],818.3 listing (DSC vehicle-model walkthrough),"formerly s32_sign_to_bool_raw. Returns ±1 (sign of r2), not 1/0."
 000187C2,function,FUN_000187c2,clear_status_bits_struct,[I],818.3 listing (high-yield decode),"masks bytes (r2+1)/(r2+2) of a 3-byte struct, clearing specific status bits"
 00018A2A,function,FUN_00018a2a,asic_cmd_issue_69c,[I],818.3 listing (high-yield decode),"reads 0x40069C, ORs 0x1E00, calls asic_qspi_xfer_c(0x3C21C), stores to 0x40069D clearing bit5"
 0002E2A4,function,FUN_0002e2a4,ayc_state_clear_c60,[I],818.3 listing (high-yield decode),"zeroes 0x400C80 and 0x400C60..+6 (4 halfwords), clears bit3 of 0x400D18 -- AYC/channel state reset"
@@ -751,7 +751,7 @@ address,kind,old_name,new_name,confidence,source,basis
 00006B1C,function,FUN_00006b1c,control_calc_6b1c,[I],818.3 listing (mfg/CAN/ASIC dispatch decode),no callees; 0x400644 + 0x401100 (callee of 0x6614/0x61C4)
 00005A7E,function,FUN_00005a7e,channel_305_calc_5a7e,[I],818.3 listing (mfg/CAN/ASIC dispatch decode),no callees; 0x400305 + 0x401038/5C
 000026CA,function,FUN_000026ca,control_state_scan_26ca,[I],818.3 listing (mfg/CAN/ASIC dispatch decode),jump table; calls 0x14C0/0x23CE; 0x400644/7E9/85D + channel bank
-00017F98,function,FUN_00017f98,yaw_bar_helper_17f98,[I],818.3 listing (mfg/CAN/ASIC dispatch decode),no callees; 0x4005AC/AE (yaw_vs_bar)
+00017F98,function,FUN_00017f98,yaw_bar_helper_17f98,[I],818.3 listing (mfg/CAN/ASIC dispatch decode),no callees; 0x4005AC/AE (yaw_meas_filt)
 0001709A,function,FUN_0001709a,digio_shadow_calc_1709a,[I],818.3 listing (mfg/CAN/ASIC dispatch decode),no callees; 0x40063A + 0x40069F (DIGIO input shadow)
 00030C2C,function,FUN_00030c2c,eeprom_buf_calc_30c2c,[I],818.3 listing (mfg/CAN/ASIC dispatch decode),no callees; 0x4011BE eeprom buffer; consts 0x3EEA4/0x3F680
 00031720,function,FUN_00031720,nvm_seq_calc_31720,[I],818.3 listing (mfg/CAN/ASIC dispatch decode),no callees; 0x4005BF/5E9 + 0x4011E7
@@ -815,7 +815,7 @@ address,kind,old_name,new_name,confidence,source,basis
 00023B9C,function,FUN_00023b9c,drvmode_eeprom_calc_23b9c,[I],818.3 listing (batch 9 decode),eeprom_block_read; 0x4008E1/986/99B + 0x401046 + channel bank
 0000F276,function,FUN_0000f276,dsc_curve_calc_f276,[I],818.3 listing (batch 9 decode),abs_sat16+0x181A2+clamp_s16+interp_linear_xy; state block 0x400337-0x40049C; curves 0x3D14E+
 0000D824,function,FUN_0000d824,dsc_iir_calc_d824,[I],818.3 listing (batch 9 decode),abs_sat16+clamp_s16+iir_blend_q8; 0x400480/4AE-4B2
-0000D69A,function,FUN_0000d69a,dsc_iir_calc_d69a,[I],818.3 listing (batch 9 decode),abs_sat16+clamp_s16+iir_blend_q8; 0x400470-4AC + coding 0x40100E; consts 0x3D416/432
+0000D69A,function,FUN_0000d69a,inverse_single_track_model,[I],818.3 listing (DSC vehicle-model walkthrough),formerly dsc_iir_calc_d69a. Inverse single-track model (in ayc_obs_wrapper@0xD2E4): 0x400470 = 2·(0x400922·T[0x3D432]/0x400480) + T[0x3D416]·0x400970/128 (steer implied by measured yaw and a_y); 0x4004A6 = |δ 0x400950| − |0x400470|.
 000036B8,function,FUN_000036b8,channel_calc_36b8,[I],818.3 listing (batch 9 decode),abs_sat16; control block 0x401043-0x4010D0
 00004392,function,FUN_00004392,channel_calc_4392,[I],818.3 listing (batch 9 decode),no callees; control block 0x401038-0x4010B8 + channel bank
 00004924,function,FUN_00004924,channel_calc_4924,[I],818.3 listing (batch 9 decode),0x3B50+0x81BE; control block 0x401052/74/0x4010D0
@@ -828,7 +828,7 @@ address,kind,old_name,new_name,confidence,source,basis
 00007952,function,FUN_00007952,channel_curve_calc_7952,[I],818.3 listing (batch 9 decode),0x7934+curve_interp_s16; 0x4007B6/CC + 0x401074/0x401100; consts 0x3CF62/78
 00007F38,function,FUN_00007f38,channel_curve_calc_7f38,[I],818.3 listing (batch 9 decode),0x3250+curve_interp_s16; control block + channel bank; consts 0x3CD2C/0x3CE26/3C
 000018B4,function,FUN_000018b4,channel_calc_18b4,[I],818.3 listing (batch 9 decode),no callees; 0x400644 + 0x4010C4/D0
-0002559C,function,FUN_0002559c,yaw_actuator_calc_2559c,[I],818.3 listing (batch 9 decode),iir_blend_q8+clamp_sym16_091A26; 0x400974-0x4009C8 + 0x4009F1 gate
+0002559C,function,FUN_0002559c,yaw_offset_comp,[C],818.3 listing (DSC vehicle-model walkthrough),"formerly yaw_actuator_calc_2559c. Yaw offset compensation: 0x400978 = clamp(0x400976 − 0x40097A/10, ±31415); this is the 0x1F3 yaw (can_1f3_get_yaw@0x1DA1A)."
 00025442,function,FUN_00025442,yaw_actuator_calc_25442,[I],818.3 listing (batch 9 decode),abs_sat16+clamp_sym16; 0x400974-0x4009C1 + 0x4009F1 gate (sibling of 0x2559C)
 00024D1A,function,FUN_00024d1a,yaw_actuator_fault_24d1a,[I],818.3 listing (batch 9 decode),abs_sat16+iir_blend_q8+0x24E2A+fault_report+fault_latched; 0x400959-0x4009DE + 0x4009F1; consts 0x3E974+
 0001ABF8,function,FUN_0001abf8,asic_fault_monitor_1abf8,[I],818.3 listing (batch 9 decode),fault_report_latch; ASIC status 0x400626-62A + 0x4006E8-708 + 0x401152
@@ -1025,7 +1025,7 @@ address,kind,old_name,new_name,confidence,source,basis
 0002992E,function,FUN_0002992e,tcs_iir_calc_2992e,[I],818.3 listing (batch 13 decode),clamp_s16+iir_blend_q8+0x299C0; 0x401038
 000299D8,function,FUN_000299d8,tcs_calc_299d8,[I],818.3 listing (batch 13 decode),clamp_s16; no RAM
 00024C18,function,FUN_00024c18,yaw_actuator_calc_24c18,[I],818.3 listing (batch 13 decode),abs_sat+interp+iir+rate_limit+clamp_sym16+cluster_sensor_get; 0x400964-97E + 0x4009D8 + 0x4009F1; consts 0x3E9E4+
-00025062,function,FUN_00025062,yaw_actuator_calc_25062,[I],818.3 listing (batch 13 decode),abs_sat+interp+iir+fault_report; 0x40094C-954 + 0x40097E/9AB; consts 0x3E908+
+00025062,function,FUN_00025062,steer_ratio_convert,[C],818.3 listing (DSC vehicle-model walkthrough),"formerly yaw_actuator_calc_25062. Steering-ratio convert: δ = 29360 · clamp(0x40094E, ±clamp[k]) / ratio(|angle|); 4-point x 0x3E914+8k, y 0x3E944+8k, clamp list 0x3E908+2k, k = coding byte 0x401014 (record byte 13 & 7). Writes road-wheel angle 0x400950 and 0x400954 = q8 IIR (k=204) of steer_rate 0x4007AC."
 000251BE,function,FUN_000251be,yaw_sensor_calc_251be,[I],818.3 listing (batch 13 decode),iir+rate_limit+cluster_sensor_get; 0x400976/9AE/9B0; const 0x3EA00
 000247FE,function,FUN_000247fe,yaw_calc_247fe,[I],818.3 listing (batch 13 decode),iir+0x24846+rate_limit; 0x40095C/960 + 0x4009E4/E6
 00025720,function,FUN_00025720,yaw_calc_25720,[I],818.3 listing (batch 13 decode),iir_blend_q8; 0x400922/924/978/9CE
@@ -1177,7 +1177,7 @@ address,kind,old_name,new_name,confidence,source,basis
 000247EC,function,FUN_000247ec,leaf_calc_247ec,[I],818.3 listing (batch 14 tiny-stub sweep),"leaf calc (9 instr) [calls 0x247FE,0x24874,0x249AA,0x249EE]"
 00024C08,function,FUN_00024c08,leaf_calc_24c08,[I],818.3 listing (batch 14 tiny-stub sweep),"leaf calc (8 instr) [calls 0x24C18,0x24C60,0x24D1A]"
 00024F14,function,FUN_00024f14,leaf_calc_24f14,[I],818.3 listing (batch 14 tiny-stub sweep),"leaf calc (8 instr) [calls 0x24F24,0x24F46,0x25062]"
-00024F24,function,FUN_00024f24,yaw_set_24f24,[I],818.3 listing (batch 14 tiny-stub sweep),"setter: writes 0x4007AA,0x40094C,0x4009E0 [calls 0x182C0(iir_blend_q8)]"
+00024F24,function,FUN_00024f24,steer_angle_intake,[C],818.3 listing (DSC vehicle-model walkthrough),formerly yaw_set_24f24. Steering-angle intake: copies steer_angle 0x4007AA (from can_rx_1f5_angle@0x1D2C4) to 0x40094C and a q8 IIR (k=245) into 0x4009E0.
 000251A8,function,FUN_000251a8,leaf_calc_251a8,[I],818.3 listing (batch 14 tiny-stub sweep),"leaf calc (11 instr) [calls 0x251BE,0x25208,0x25442,0x2559C]"
 00025A48,function,FUN_00025a48,leaf_calc_25a48,[I],818.3 listing (batch 14 tiny-stub sweep),"leaf calc (18 instr) [calls 0x25A6C,0x25FD8,0x26258,0x26480]"
 00028E7C,function,FUN_00028e7c,code_altentry_28e7c,[I],818.3 listing (batch 14 tiny-stub sweep),2-byte fall-through / alternate entry point into following function
@@ -1291,3 +1291,9 @@ address,kind,old_name,new_name,confidence,source,basis
 00031FE0,function,FUN_00031fe0,kwp_svc_handler_31fe0,[I],818.3 listing (orphan resolution),"[inbound dispatch_table ref=0x031870 KWP_svc_table@0x3ED28 rec[3]@0x03ED4C] handler ptr in KWP service table; walker nvm_seq_dispatch_31758 loads base 0x3ED28 (lrw@0x031864), jsr r7 @ 0x031870. lrw=0x4011E4 lead-in + subi r0 prologue; sibling of kwp_sid21_mode_status"
 0003211A,function,FUN_0003211a,kwp_svc_handler_3211a,[I],818.3 listing (orphan resolution),"[inbound dispatch_table ref=0x031870 KWP_svc_table@0x3ED28 rec[10]@0x03EDA0] handler ptr in KWP service table; walker nvm_seq_dispatch_31758 loads base 0x3ED28 (lrw@0x031864), jsr r7 @ 0x031870. lrw=0x4011E4 lead-in + subi r0 prologue; sibling of kwp_sid21_mode_status"
 0003233C,function,FUN_0003233c,kwp_svc_handler_3233c,[I],818.3 listing (orphan resolution),"[inbound dispatch_table ref=0x031870 KWP_svc_table@0x3ED28 rec[9]@0x03ED94] handler ptr in KWP service table; walker nvm_seq_dispatch_31758 loads base 0x3ED28 (lrw@0x031864), jsr r7 @ 0x031870. lrw=0x4011E4 lead-in + subi r0 prologue; sibling of kwp_sid21_mode_status"
+0040097A,label,,yaw_offset_learned,[C],818.3 listing (DSC vehicle-model walkthrough),Learned yaw offset; yaw_offset_comp uses 0x40097A/10. Returned by KWP 0x21 local ID 02 (reply bytes include this ×10). No NVM xref found.
+0040097E,label,,steer_offset_learned,[C],818.3 listing (DSC vehicle-model walkthrough),Learned steering offset from steer_offset_learn@0x24F46. Returned by KWP 0x21 local ID 02. No NVM xref found.
+00400950,label,,road_wheel_angle,[C],818.3 listing (DSC vehicle-model walkthrough),Road-wheel angle written by steer_ratio_convert@0x25062; input δ to r_ref_eval and the inverse-model residual.
+00400470,label,,steer_implied_inverse,[C],818.3 listing (DSC vehicle-model walkthrough),"Steer angle implied by measured yaw and a_y, written by inverse_single_track_model@0xD69A."
+004004A6,label,,steer_residual_inverse,[C],818.3 listing (DSC vehicle-model walkthrough),"|δ 0x400950| − |0x400470|; compared in ayc_yaw_ctrl_activation (understeer-side entry, 14.41 < v < 100 km/h)."
+00401014,label,,coding_steer_set,[C],818.3 listing (DSC vehicle-model walkthrough),Coding record byte 13 & 7 (coding_k_ds_unpack@0x3B5D8); selects the steering-ratio curve set k for steer_ratio_convert.

@@ -1,0 +1,32 @@
+addr,width,stock,zcp,stock_dec,zcp_dec,table,consumer,zcp_ref_addr
+0x3E888,2,0026,0025,38,37,"T0 (wheel-speed yaw scale) [base 0x3E874, ds10=base+0x14]",r_ref_eval@0x29606,0x3EEDC
+0x3E8A4,2,0736,0735,1846,1845,"A (wheelbase L) [base 0x3E890, ds10=base+0x14]",r_ref_eval@0x29606; r_ref_sibling@0x29898,0x3EEF8
+0x3E8C0,2,061D,0960,1565,2400,"B (v_ch term) [base 0x3E8AC, ds10=base+0x14]",r_ref_eval@0x29606; r_ref_sibling@0x29898,0x3EF14
+0x3E8DC,2,0736,0735,1846,1845,"T3 (r_est length) [base 0x3E8C8, ds10=base+0x14]",r_est_eval@0x26258,0x3EF30
+0x3E8F8,2,0083,00C9,131,201,"T4 (r_est understeer divisor) [base 0x3E8E4, ds10=base+0x14]",r_est_eval@0x26258,0x3EF4C
+0x3D382,2,1F58,3009,8024,12297,"T36E bar-branch v_ch term (~5.12*B) [base 0x3D36E, ds10=base+0x14]",yaw_os_us_bars_update@0xE844,0x3D842
+0x3D39E,2,50E2,62DA,20706,25306,"T38A [base 0x3D38A, ds10=base+0x14]",wheel_side_state_step@0x13106,0x3D85E
+0x3D3BA,2,2CFF,3706,11519,14086,"T3A6 [base 0x3D3A6, ds10=base+0x14]",wheel_side_state_step@0x13106,0x3D87A
+0x3D3D6,2,0115,0145,277,325,"T3C2 [base 0x3D3C2, ds10=base+0x14]",wheel_side_state_step@0x13106,0x3D896
+0x3D42A,2,070E,049A,1806,1178,"T416 inverse-model understeer term (~2.826e6/B) [base 0x3D416, ds10=base+0x14]",inverse_single_track_model@0xD69A,0x3D8EA
+0x3D49A,2,013A,013C,314,316,"T486 [base 0x3D486, ds10=base+0x14]",dsc_iir_calc_d4cc@0xD4CC,0x3D95A
+0x3D4B6,2,0141,0142,321,322,"T4A2 [base 0x3D4A2, ds10=base+0x14]",dsc_iir_calc_d4cc@0xD4CC,0x3D976
+0x3D55E,2,C620,C764,-14816,-14492,"T54A dynamic ref-yaw model coeff [base 0x3D54A, ds10=base+0x14]",yaw_ref_dynamic_model@0xD98C (+twin@0xE070),0x3DA1E
+0x3D57A,2,18AC,13D4,6316,5076,"T566 dynamic ref-yaw model coeff [base 0x3D566, ds10=base+0x14]",yaw_ref_dynamic_model@0xD98C (+twin@0xE070),0x3DA3A
+0x3D596,2,397F,3AB8,14719,15032,"T582 dynamic ref-yaw model coeff [base 0x3D582, ds10=base+0x14]",yaw_ref_dynamic_model@0xD98C (+twin@0xE070),0x3DA56
+0x3D5B2,2,227C,229C,8828,8860,"T59E dynamic ref-yaw model coeff [base 0x3D59E, ds10=base+0x14]",yaw_ref_dynamic_model@0xD98C (+twin@0xE070),0x3DA72
+0x3D5CE,2,0C06,0B51,3078,2897,"T5BA dynamic ref-yaw model coeff [base 0x3D5BA, ds10=base+0x14]",yaw_ref_dynamic_model@0xD98C (+twin@0xE070),0x3DA8E
+0x3D5EA,2,297F,33A6,10623,13222,"T5D6 dynamic ref-yaw model coeff [base 0x3D5D6, ds10=base+0x14]",yaw_ref_dynamic_model@0xD98C (+twin@0xE070),0x3DAAA
+0x3D606,2,0426,052A,1062,1322,"T5F2 dynamic ref-yaw model coeff [base 0x3D5F2, ds10=base+0x14]",yaw_ref_dynamic_model@0xD98C (+twin@0xE070),0x3DAC6
+0x3D622,2,27DE,2896,10206,10390,"T60E dynamic ref-yaw model coeff [base 0x3D60E, ds10=base+0x14]",yaw_ref_dynamic_model@0xD98C (+twin@0xE070),0x3DAE2
+0x3D63E,2,39DE,3AE2,14814,15074,"T62A dynamic ref-yaw model coeff [base 0x3D62A, ds10=base+0x14]",yaw_ref_dynamic_model@0xD98C (+twin@0xE070),0x3DAFE
+0x3D65A,2,0ABD,0AB3,2749,2739,"T646 dynamic ref-yaw model coeff [base 0x3D646, ds10=base+0x14]",yaw_ref_dynamic_model@0xD98C (+twin@0xE070),0x3DB1A
+0x3D692,2,45BA,45BE,17850,17854,"T67E dynamic ref-yaw model coeff [base 0x3D67E, ds10=base+0x14]",yaw_ref_dynamic_model@0xD98C (+twin@0xE070),0x3DB52
+0x3D6AE,2,2DFB,2E26,11771,11814,"T69A dynamic ref-yaw model coeff [base 0x3D69A, ds10=base+0x14]",yaw_ref_dynamic_model@0xD98C (+twin@0xE070),0x3DB6E
+0x3D6CA,2,03C7,046C,967,1132,"T6B6 dynamic ref-yaw model coeff [base 0x3D6B6, ds10=base+0x14]",yaw_ref_dynamic_model@0xD98C (+twin@0xE070),0x3DB8A
+0x3D6E6,2,F1C7,F133,-3641,-3789,"T6D2 dynamic ref-yaw model coeff [base 0x3D6D2, ds10=base+0x14]",yaw_ref_dynamic_model@0xD98C (+twin@0xE070),0x3DBA6
+0x3D702,2,397F,3AB8,14719,15032,"T6EE dynamic ref-yaw model coeff [base 0x3D6EE, ds10=base+0x14]",yaw_ref_dynamic_model@0xD98C (+twin@0xE070),0x3DBC2
+0x3D79A,2,0000,18EC,0,6380,C74A ds10 low-pass y-curve point 0 (x=2000 -> 20 km/h) [y base 0x3D74A+8*k],yaw_ref_dynamic_model@0xD98C (+twin@0xE070),0x3DC5A
+0x3D79C,2,0000,18EC,0,6380,C74A ds10 low-pass y-curve point 1 (x=4000 -> 40 km/h) [y base 0x3D74A+8*k],yaw_ref_dynamic_model@0xD98C (+twin@0xE070),0x3DC5C
+0x3D79E,2,0000,1369,0,4969,C74A ds10 low-pass y-curve point 2 (x=8000 -> 80 km/h) [y base 0x3D74A+8*k],yaw_ref_dynamic_model@0xD98C (+twin@0xE070),0x3DC5E
+0x3FCE4,4,4527D066,CCE4DB57,1160237158,3437550423,MAIN-RANGE MISR CHECK WORD [0x300-0x3FCE4) after the 30 edits above (valid only for all 30 cells on ZC5),coding image check (0x15BDC),n/a
