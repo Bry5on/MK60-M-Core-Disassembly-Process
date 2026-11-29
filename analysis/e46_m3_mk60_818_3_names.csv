@@ -1070,3 +1070,217 @@ address,kind,old_name,new_name,confidence,source,basis
 000199E4,function,FUN_000199e4,asic_calc_199e4,[I],818.3 listing (batch 13 decode),ORPHAN (zero static inbound): 0x1BA5E; 0x40070C
 00030B90,function,FUN_00030b90,nvm_param_calc_30b90,[I],818.3 listing (batch 13 decode),ORPHAN (zero static inbound): 0x030C2C/C6A; NVM 0x4005C4/0x4011BE; consts 0x3EEA0+
 00014DFE,function,FUN_00014dfe,init_dispatch_14dfe,[I],818.3 listing (batch 13 decode),ORPHAN (zero static inbound): CAUTION fp over-extends (real 0x62); jump table; init subs; RAM 0x400000/100/300 + 0x401800
+00000300,function,FUN_00000300,asic_set_300,[I],818.3 listing (batch 14 tiny-stub sweep),"setter: writes 0x400644,0x401700"
+000016E4,function,FUN_000016e4,call_thunk_16e4,[I],818.3 listing (batch 14 tiny-stub sweep),trampoline -> 0x16E6
+00001BD4,function,FUN_00001bd4,ret_stub_1bd4,[I],818.3 listing (batch 14 tiny-stub sweep),bare return stub (no-op/empty hook)
+00001BD6,function,FUN_00001bd6,ret_stub_1bd6,[I],818.3 listing (batch 14 tiny-stub sweep),bare return stub (no-op/empty hook)
+00002194,function,FUN_00002194,call_thunk_2194,[I],818.3 listing (batch 14 tiny-stub sweep),trampoline -> 0x2196
+000023BA,function,FUN_000023ba,ret_stub_23ba,[I],818.3 listing (batch 14 tiny-stub sweep),bare return stub (no-op/empty hook)
+000023CC,function,FUN_000023cc,ret_stub_23cc,[I],818.3 listing (batch 14 tiny-stub sweep),bare return stub (no-op/empty hook)
+000023CE,function,FUN_000023ce,ret_stub_23ce,[I],818.3 listing (batch 14 tiny-stub sweep),bare return stub (no-op/empty hook)
+000023D0,function,FUN_000023d0,ret_stub_23d0,[I],818.3 listing (batch 14 tiny-stub sweep),bare return stub (no-op/empty hook)
+000023D2,function,FUN_000023d2,ret_stub_23d2,[I],818.3 listing (batch 14 tiny-stub sweep),bare return stub (no-op/empty hook)
+00002930,function,FUN_00002930,leaf_calc_2930,[I],818.3 listing (batch 14 tiny-stub sweep),leaf calc (2 instr)
+00002C80,function,FUN_00002c80,control_set_2c80,[I],818.3 listing (batch 14 tiny-stub sweep),"setter: writes 0x401050,0x401074"
+00002D6C,function,FUN_00002d6c,leaf_calc_2d6c,[I],818.3 listing (batch 14 tiny-stub sweep),leaf calc (20 instr)
+0000324C,function,FUN_0000324c,leaf_calc_324c,[I],818.3 listing (batch 14 tiny-stub sweep),leaf calc (2 instr)
+00003250,function,FUN_00003250,control_set_3250,[I],818.3 listing (batch 14 tiny-stub sweep),setter: writes 0x40105C
+0000331C,function,FUN_0000331c,leaf_calc_331c,[I],818.3 listing (batch 14 tiny-stub sweep),leaf calc (2 instr)
+00003320,function,FUN_00003320,ret_stub_3320,[I],818.3 listing (batch 14 tiny-stub sweep),bare return stub (no-op/empty hook)
+00003322,function,FUN_00003322,ret_stub_3322,[I],818.3 listing (batch 14 tiny-stub sweep),bare return stub (no-op/empty hook)
+00003D10,function,FUN_00003d10,asic_set_3d10,[I],818.3 listing (batch 14 tiny-stub sweep),setter: writes 0x400644
+00003FCA,function,FUN_00003fca,asic_set_3fca,[I],818.3 listing (batch 14 tiny-stub sweep),setter: writes 0x400644
+00004E20,function,FUN_00004e20,leaf_calc_4e20,[I],818.3 listing (batch 14 tiny-stub sweep),leaf calc (2 instr)
+00005AC6,function,FUN_00005ac6,control_set_5ac6,[I],818.3 listing (batch 14 tiny-stub sweep),"setter: writes 0x400644,0x401038,0x40105C"
+00007934,function,FUN_00007934,asic_set_7934,[I],818.3 listing (batch 14 tiny-stub sweep),"setter: writes 0x400644 [const 0x3CEF6,0x3CF12; calls 0x18108(curve_interp_s16)]"
+0000A8E0,function,FUN_0000a8e0,call_thunk_a8e0,[I],818.3 listing (batch 14 tiny-stub sweep),trampoline -> 0xA8E2
+0000D080,function,FUN_0000d080,control_set_d080,[I],818.3 listing (batch 14 tiny-stub sweep),"setter: writes 0x40104F [calls 0x2194,0x2CAC,0x7F38]"
+0000D7FE,function,FUN_0000d7fe,yaw_set_d7fe,[I],818.3 listing (batch 14 tiny-stub sweep),"setter: writes 0x400477,0x400969,0x400970 [calls 0x1817A(abs_sat16)]"
+0000FFFC,function,FUN_0000fffc,channel_set_fffc,[I],818.3 listing (batch 14 tiny-stub sweep),"setter: writes 0x400DFA [calls 0x10020,0x106C4,0x1075C,0x107AC]"
+0001064A,function,FUN_0001064a,channel_get_1064a,[I],818.3 listing (batch 14 tiny-stub sweep),getter: reads 0x400730
+00011B50,function,FUN_00011b50,leaf_calc_11b50,[I],818.3 listing (batch 14 tiny-stub sweep),leaf calc (6 instr) [calls 0x11B5C]
+00011D10,function,FUN_00011d10,dsc_set_11d10,[I],818.3 listing (batch 14 tiny-stub sweep),"setter: writes 0x40033B,0x40033D,0x400480"
+0001361C,function,FUN_0001361c,leaf_calc_1361c,[I],818.3 listing (batch 14 tiny-stub sweep),leaf calc (2 instr)
+00014762,function,FUN_00014762,diag_set_14762,[I],818.3 listing (batch 14 tiny-stub sweep),"setter: writes 0x400530,0x400582 [calls 0x148C0]"
+000148AC,function,FUN_000148ac,diag_set_148ac,[I],818.3 listing (batch 14 tiny-stub sweep),"setter: writes 0x400531,0x4005A0"
+0001545C,function,FUN_0001545c,diag_set_1545c,[I],818.3 listing (batch 14 tiny-stub sweep),"setter: writes 0x4005A4,0x4005AE [calls 0x34568]"
+000154C0,function,FUN_000154c0,leaf_calc_154c0,[I],818.3 listing (batch 14 tiny-stub sweep),leaf calc (18 instr)
+0001554C,function,FUN_0001554c,asic_set_1554c,[I],818.3 listing (batch 14 tiny-stub sweep),setter: writes 0x4006C6
+00015566,function,FUN_00015566,leaf_calc_15566,[I],818.3 listing (batch 14 tiny-stub sweep),leaf calc (6 instr) [calls 0x19F92]
+00015572,function,FUN_00015572,leaf_calc_15572,[I],818.3 listing (batch 14 tiny-stub sweep),leaf calc (7 instr) [calls 0x19E90]
+0001558C,function,FUN_0001558c,leaf_calc_1558c,[I],818.3 listing (batch 14 tiny-stub sweep),leaf calc (2 instr)
+00015680,function,FUN_00015680,can_hw_reg_15680,[I],818.3 listing (batch 14 tiny-stub sweep),CAN reg 0xFFFC80
+00015D5C,function,FUN_00015d5c,leaf_calc_15d5c,[I],818.3 listing (batch 14 tiny-stub sweep),ORPHAN (zero static inbound): leaf calc (6 instr) [calls 0x16744]
+00016246,function,FUN_00016246,ram_set_16246,[I],818.3 listing (batch 14 tiny-stub sweep),"setter: writes 0x40115C,0x40118B"
+0001626C,function,FUN_0001626c,ram_set_1626c,[I],818.3 listing (batch 14 tiny-stub sweep),"setter: writes 0x40118A,0x40118C"
+000164D8,function,FUN_000164d8,leaf_calc_164d8,[I],818.3 listing (batch 14 tiny-stub sweep),"leaf calc (26 instr) [const 0x3C730; calls 0x16494,0x3C730]"
+0001650C,function,FUN_0001650c,digio_io_1650c,[I],818.3 listing (batch 14 tiny-stub sweep),"IO 0xEFFF2B,0xEFFF3F [const 0x3C660; calls 0x3C660]"
+00016744,function,FUN_00016744,leaf_calc_16744,[I],818.3 listing (batch 14 tiny-stub sweep),"leaf calc (11 instr) [const 0x3C6E4; calls 0x32AD8(fault_report_latch),0x3C6E4]"
+0001675A,function,FUN_0001675a,diag_set_1675a,[I],818.3 listing (batch 14 tiny-stub sweep),"setter: writes 0x4005AE [const 0x3C918; calls 0x16D54,0x3C918]"
+00016D54,function,FUN_00016d54,asic_set_16d54,[I],818.3 listing (batch 14 tiny-stub sweep),"setter: writes 0x400300,0x40072A,0x40072B,0x40072C"
+00017004,function,FUN_00017004,asic_get_17004,[I],818.3 listing (batch 14 tiny-stub sweep),getter: reads 0x40062A
+00017026,function,FUN_00017026,asic_get_17026,[I],818.3 listing (batch 14 tiny-stub sweep),getter: reads 0x40062A
+00017148,function,FUN_00017148,asic_set_17148,[I],818.3 listing (batch 14 tiny-stub sweep),setter: writes 0x40069F
+00017228,function,FUN_00017228,asic_set_17228,[I],818.3 listing (batch 14 tiny-stub sweep),"setter: writes 0x40069F,0x40119B"
+00017244,function,FUN_00017244,asic_get_17244,[I],818.3 listing (batch 14 tiny-stub sweep),getter: reads 0x40069F
+0001724E,function,FUN_0001724e,leaf_calc_1724e,[I],818.3 listing (batch 14 tiny-stub sweep),leaf calc (6 instr)
+0001725A,function,FUN_0001725a,leaf_calc_1725a,[I],818.3 listing (batch 14 tiny-stub sweep),leaf calc (9 instr)
+00017E92,function,FUN_00017e92,asic_set_17e92,[I],818.3 listing (batch 14 tiny-stub sweep),"setter: writes 0x400613,0x40063F"
+00017EAA,function,FUN_00017eaa,asic_set_17eaa,[I],818.3 listing (batch 14 tiny-stub sweep),"setter: writes 0x400613,0x40063D"
+00017F6A,function,FUN_00017f6a,asic_set_17f6a,[I],818.3 listing (batch 14 tiny-stub sweep),"setter: writes 0x40063D,0x40063F"
+000184BA,function,FUN_000184ba,asic_get_184ba,[I],818.3 listing (batch 14 tiny-stub sweep),getter: reads 0x4006C2
+00018784,function,FUN_00018784,asic_set_18784,[I],818.3 listing (batch 14 tiny-stub sweep),"setter: writes 0x40069D,0x401152 [calls 0x187C2,0x32AD8(fault_report_latch)]"
+00018AC8,function,FUN_00018ac8,asic_flag_18ac8,[I],818.3 listing (batch 14 tiny-stub sweep),bit predicate on 0x400613 [const 0x3C21C]
+00018F74,function,FUN_00018f74,diag_altentry_18f74,[I],818.3 listing (batch 14 tiny-stub sweep),2-byte fall-through / alternate entry point into following function
+00018FE8,function,FUN_00018fe8,leaf_calc_18fe8,[I],818.3 listing (batch 14 tiny-stub sweep),"leaf calc (8 instr) [calls 0x18F74,0x190C6,0x19446]"
+0001936A,function,FUN_0001936a,asic_set_1936a,[I],818.3 listing (batch 14 tiny-stub sweep),setter: writes 0x40070C
+000195CE,function,FUN_000195ce,asic_set_195ce,[I],818.3 listing (batch 14 tiny-stub sweep),setter: writes 0x40070C
+0001994E,function,FUN_0001994e,asic_set_1994e,[I],818.3 listing (batch 14 tiny-stub sweep),setter: writes 0x40070C
+00019A3C,function,FUN_00019a3c,asic_get_19a3c,[I],818.3 listing (batch 14 tiny-stub sweep),getter: reads 0x40070C
+00019DC0,function,FUN_00019dc0,asic_get_19dc0,[I],818.3 listing (batch 14 tiny-stub sweep),getter: reads 0x40070C
+0001A220,function,FUN_0001a220,ram_set_1a220,[I],818.3 listing (batch 14 tiny-stub sweep),setter: writes 0x40114C
+0001A30C,function,FUN_0001a30c,asic_set_1a30c,[I],818.3 listing (batch 14 tiny-stub sweep),"ORPHAN (zero static inbound): setter: writes 0x4006A2 [const 0x3C31C; calls 0x1BC32,0x3C31C]"
+0001A59A,function,FUN_0001a59a,asic_set_1a59a,[I],818.3 listing (batch 14 tiny-stub sweep),"setter: writes 0x4006A2,0x4006C2"
+0001A608,function,FUN_0001a608,asic_set_1a608,[I],818.3 listing (batch 14 tiny-stub sweep),"setter: writes 0x4005B0,0x400690,0x400694,0x40114C"
+0001A810,function,FUN_0001a810,asic_set_1a810,[I],818.3 listing (batch 14 tiny-stub sweep),setter: writes 0x400668
+0001B7C2,function,FUN_0001b7c2,leaf_calc_1b7c2,[I],818.3 listing (batch 14 tiny-stub sweep),"ORPHAN (zero static inbound): leaf calc (11 instr) [calls 0x1555C,0x15572,0x1B7B0]"
+0001BB1C,function,FUN_0001bb1c,asic_set_1bb1c,[I],818.3 listing (batch 14 tiny-stub sweep),"setter: writes 0x4006E8,0x400700"
+0001BF1C,function,FUN_0001bf1c,leaf_calc_1bf1c,[I],818.3 listing (batch 14 tiny-stub sweep),leaf calc (2 instr)
+0001BF20,function,FUN_0001bf20,diag_set_1bf20,[I],818.3 listing (batch 14 tiny-stub sweep),"setter: writes 0x4005AE [calls 0x3BF10,0x3BF28]"
+0001BF3A,function,FUN_0001bf3a,ret_stub_1bf3a,[I],818.3 listing (batch 14 tiny-stub sweep),bare return stub (no-op/empty hook)
+0001BF3C,function,FUN_0001bf3c,ret_stub_1bf3c,[I],818.3 listing (batch 14 tiny-stub sweep),bare return stub (no-op/empty hook)
+0001BF3E,function,FUN_0001bf3e,ret_stub_1bf3e,[I],818.3 listing (batch 14 tiny-stub sweep),bare return stub (no-op/empty hook)
+0001BF4C,function,FUN_0001bf4c,call_thunk_1bf4c,[I],818.3 listing (batch 14 tiny-stub sweep),trampoline -> 0x1BF4E
+0001BF50,function,FUN_0001bf50,leaf_calc_1bf50,[I],818.3 listing (batch 14 tiny-stub sweep),"leaf calc (7 instr) [calls 0x1BF5E,0x1C894]"
+0001DDD0,function,FUN_0001ddd0,leaf_calc_1ddd0,[I],818.3 listing (batch 14 tiny-stub sweep),leaf calc (2 instr)
+0001DDD4,function,FUN_0001ddd4,leaf_calc_1ddd4,[I],818.3 listing (batch 14 tiny-stub sweep),leaf calc (2 instr)
+0001DDD8,function,FUN_0001ddd8,leaf_calc_1ddd8,[I],818.3 listing (batch 14 tiny-stub sweep),leaf calc (2 instr)
+0001DDDC,function,FUN_0001dddc,channel_set_1dddc,[I],818.3 listing (batch 14 tiny-stub sweep),setter: writes 0x400792 [calls 0x32AD8(fault_report_latch)]
+0001DDF2,function,FUN_0001ddf2,channel_set_1ddf2,[I],818.3 listing (batch 14 tiny-stub sweep),setter: writes 0x400792 [calls 0x32AD8(fault_report_latch)]
+0001E33C,function,FUN_0001e33c,channel_set_1e33c,[I],818.3 listing (batch 14 tiny-stub sweep),setter: writes 0x40085D [calls 0x3B158(coding_feature_get)]
+0001F23E,function,FUN_0001f23e,channel_set_1f23e,[I],818.3 listing (batch 14 tiny-stub sweep),"setter: writes 0x4007D5,0x400851"
+00020A2A,function,FUN_00020a2a,leaf_calc_20a2a,[I],818.3 listing (batch 14 tiny-stub sweep),leaf calc (2 instr)
+00020A2E,function,FUN_00020a2e,leaf_calc_20a2e,[I],818.3 listing (batch 14 tiny-stub sweep),leaf calc (9 instr) [calls 0x21AF0]
+00020A40,function,FUN_00020a40,leaf_calc_20a40,[I],818.3 listing (batch 14 tiny-stub sweep),leaf calc (12 instr) [calls 0x21AF0]
+00020EAA,function,FUN_00020eaa,channel_set_20eaa,[I],818.3 listing (batch 14 tiny-stub sweep),setter: writes 0x4007FE
+00021868,function,FUN_00021868,leaf_calc_21868,[I],818.3 listing (batch 14 tiny-stub sweep),leaf calc (4 instr)
+00021AF8,function,FUN_00021af8,channel_set_21af8,[I],818.3 listing (batch 14 tiny-stub sweep),setter: writes 0x400880
+00021BEA,function,FUN_00021bea,channel_get_21bea,[I],818.3 listing (batch 14 tiny-stub sweep),getter: reads 0x400886
+00021C02,function,FUN_00021c02,channel_set_21c02,[I],818.3 listing (batch 14 tiny-stub sweep),setter: writes 0x400886
+00021C24,function,FUN_00021c24,channel_set_21c24,[I],818.3 listing (batch 14 tiny-stub sweep),setter: writes 0x40088A
+00021CB8,function,FUN_00021cb8,channel_get_21cb8,[I],818.3 listing (batch 14 tiny-stub sweep),getter: reads 0x40088C
+00021D48,function,FUN_00021d48,channel_set_21d48,[I],818.3 listing (batch 14 tiny-stub sweep),setter: writes 0x4008A8
+00021D66,function,FUN_00021d66,leaf_calc_21d66,[I],818.3 listing (batch 14 tiny-stub sweep),leaf calc (10 instr)
+00021D7A,function,FUN_00021d7a,channel_set_21d7a,[I],818.3 listing (batch 14 tiny-stub sweep),setter: writes 0x4008A8 [const 0x3E846]
+000220AE,function,FUN_000220ae,channel_set_220ae,[I],818.3 listing (batch 14 tiny-stub sweep),"setter: writes 0x4008EC,0x4008FA,0x4008FC,0x4008FF"
+00022B22,function,FUN_00022b22,asic_set_22b22,[I],818.3 listing (batch 14 tiny-stub sweep),setter: writes 0x400644 [calls 0x2209C]
+00024184,function,FUN_00024184,leaf_calc_24184,[I],818.3 listing (batch 14 tiny-stub sweep),leaf calc (6 instr) [calls 0x2BA5C]
+000247EC,function,FUN_000247ec,leaf_calc_247ec,[I],818.3 listing (batch 14 tiny-stub sweep),"leaf calc (9 instr) [calls 0x247FE,0x24874,0x249AA,0x249EE]"
+00024C08,function,FUN_00024c08,leaf_calc_24c08,[I],818.3 listing (batch 14 tiny-stub sweep),"leaf calc (8 instr) [calls 0x24C18,0x24C60,0x24D1A]"
+00024F14,function,FUN_00024f14,leaf_calc_24f14,[I],818.3 listing (batch 14 tiny-stub sweep),"leaf calc (8 instr) [calls 0x24F24,0x24F46,0x25062]"
+00024F24,function,FUN_00024f24,yaw_set_24f24,[I],818.3 listing (batch 14 tiny-stub sweep),"setter: writes 0x4007AA,0x40094C,0x4009E0 [calls 0x182C0(iir_blend_q8)]"
+000251A8,function,FUN_000251a8,leaf_calc_251a8,[I],818.3 listing (batch 14 tiny-stub sweep),"leaf calc (11 instr) [calls 0x251BE,0x25208,0x25442,0x2559C]"
+00025A48,function,FUN_00025a48,leaf_calc_25a48,[I],818.3 listing (batch 14 tiny-stub sweep),"leaf calc (18 instr) [calls 0x25A6C,0x25FD8,0x26258,0x26480]"
+00028E7C,function,FUN_00028e7c,code_altentry_28e7c,[I],818.3 listing (batch 14 tiny-stub sweep),2-byte fall-through / alternate entry point into following function
+000295D8,function,FUN_000295d8,yaw_set_295d8,[I],818.3 listing (batch 14 tiny-stub sweep),"setter: writes 0x400968,0x4009DE [calls 0x29606,0x29824]"
+0002991C,function,FUN_0002991c,leaf_calc_2991c,[I],818.3 listing (batch 14 tiny-stub sweep),leaf calc (9 instr)
+000299A8,function,FUN_000299a8,control_set_299a8,[I],818.3 listing (batch 14 tiny-stub sweep),"setter: writes 0x401038 [calls 0x181E4(clamp_s16),0x299C0]"
+000299C0,function,FUN_000299c0,leaf_calc_299c0,[I],818.3 listing (batch 14 tiny-stub sweep),leaf calc (12 instr) [calls 0x2991C]
+0002AEE8,function,FUN_0002aee8,tcs_set_2aee8,[I],818.3 listing (batch 14 tiny-stub sweep),"setter: writes 0x400AE6,0x400AE7,0x400AE8,0x400AEA"
+0002AF88,function,FUN_0002af88,leaf_calc_2af88,[I],818.3 listing (batch 14 tiny-stub sweep),"leaf calc (7 instr) [calls 0x2AF96,0x2B1BE]"
+0002B510,function,FUN_0002b510,yaw_calc_2b510,[I],818.3 listing (batch 14 tiny-stub sweep),leaf calc (2 instr)
+0002B8F8,function,FUN_0002b8f8,leaf_calc_2b8f8,[I],818.3 listing (batch 14 tiny-stub sweep),"leaf calc (24 instr) [calls 0x2B906,0x2B916,0x2B926]"
+0002BC34,function,FUN_0002bc34,channel_set_2bc34,[I],818.3 listing (batch 14 tiny-stub sweep),"setter: writes 0x400D17 [calls 0x2BC4C,0x2BC7A]"
+0002BC4C,function,FUN_0002bc4c,channel_set_2bc4c,[I],818.3 listing (batch 14 tiny-stub sweep),"setter: writes 0x400CA8,0x400D17,0x400D26 [calls 0x2E2A4]"
+0002CB7C,function,FUN_0002cb7c,call_thunk_2cb7c,[I],818.3 listing (batch 14 tiny-stub sweep),trampoline -> 0x2CBB2
+0002CBB4,function,FUN_0002cbb4,channel_set_2cbb4,[I],818.3 listing (batch 14 tiny-stub sweep),setter: writes 0x400D17 [calls 0x2CC8E]
+0002CBCE,function,FUN_0002cbce,leaf_calc_2cbce,[I],818.3 listing (batch 14 tiny-stub sweep),leaf calc (10 instr) [calls 0x161E4]
+0002D138,function,FUN_0002d138,channel_set_2d138,[I],818.3 listing (batch 14 tiny-stub sweep),"setter: writes 0x400D17 [calls 0x2CC34,0x2D162,0x3B158(coding_feature_get)]"
+0002D428,function,FUN_0002d428,leaf_calc_2d428,[I],818.3 listing (batch 14 tiny-stub sweep),"ORPHAN (zero static inbound): leaf calc (7 instr) [calls 0x2CC8E,0x2D2CC]"
+0002D574,function,FUN_0002d574,channel_set_2d574,[I],818.3 listing (batch 14 tiny-stub sweep),setter: writes 0x400CA8
+0002D57E,function,FUN_0002d57e,channel_set_2d57e,[I],818.3 listing (batch 14 tiny-stub sweep),"setter: writes 0x400CA8,0x400D17"
+0002D600,function,FUN_0002d600,leaf_calc_2d600,[I],818.3 listing (batch 14 tiny-stub sweep),leaf calc (2 instr)
+0002D604,function,FUN_0002d604,channel_set_2d604,[I],818.3 listing (batch 14 tiny-stub sweep),ORPHAN (zero static inbound): setter: writes 0x400CBE [calls 0x2D600]
+0002D624,function,FUN_0002d624,leaf_calc_2d624,[I],818.3 listing (batch 14 tiny-stub sweep),leaf calc (2 instr)
+0002D6C4,function,FUN_0002d6c4,channel_set_2d6c4,[I],818.3 listing (batch 14 tiny-stub sweep),setter: writes 0x400CA8 [calls 0x2CC8E]
+0002D6EA,function,FUN_0002d6ea,channel_get_2d6ea,[I],818.3 listing (batch 14 tiny-stub sweep),getter: reads 0x400CA8
+0002EA28,function,FUN_0002ea28,leaf_calc_2ea28,[I],818.3 listing (batch 14 tiny-stub sweep),leaf calc (4 instr)
+0002FA48,function,FUN_0002fa48,channel_set_2fa48,[I],818.3 listing (batch 14 tiny-stub sweep),"setter: writes 0x400D26,0x400D80"
+0002FA54,function,FUN_0002fa54,channel_set_2fa54,[I],818.3 listing (batch 14 tiny-stub sweep),setter: writes 0x400B18
+000300B4,function,FUN_000300b4,channel_set_300b4,[I],818.3 listing (batch 14 tiny-stub sweep),setter: writes 0x400D08
+000300CC,function,FUN_000300cc,channel_set_300cc,[I],818.3 listing (batch 14 tiny-stub sweep),setter: writes 0x400D08
+0003011A,function,FUN_0003011a,channel_set_3011a,[I],818.3 listing (batch 14 tiny-stub sweep),setter: writes 0x400D08
+00030154,function,FUN_00030154,channel_set_30154,[I],818.3 listing (batch 14 tiny-stub sweep),setter: writes 0x400D08
+0003016C,function,FUN_0003016c,channel_set_3016c,[I],818.3 listing (batch 14 tiny-stub sweep),setter: writes 0x400D08
+00030600,function,FUN_00030600,channel_flag_30600,[I],818.3 listing (batch 14 tiny-stub sweep),"bit predicate on 0x400D38,0x400DFE"
+00030618,function,FUN_00030618,leaf_calc_30618,[I],818.3 listing (batch 14 tiny-stub sweep),leaf calc (2 instr)
+00030AE4,function,FUN_00030ae4,diag_set_30ae4,[I],818.3 listing (batch 14 tiny-stub sweep),"setter: writes 0x4005BE,0x4011BB"
+00030B5E,function,FUN_00030b5e,nvm_set_30b5e,[I],818.3 listing (batch 14 tiny-stub sweep),"setter: writes 0x4011B9 [calls 0x15556,0x15572,0x32662]"
+00030CB0,function,FUN_00030cb0,nvm_set_30cb0,[I],818.3 listing (batch 14 tiny-stub sweep),"ORPHAN (zero static inbound): setter: writes 0x4011BE [const 0x3EC68; calls 0x15F5E(nvm_commit_write),0x32A86]"
+00030D86,function,FUN_00030d86,nvm_set_30d86,[I],818.3 listing (batch 14 tiny-stub sweep),"setter: writes 0x4011E4 [const 0x3EC70; calls 0x1626C,0x19F04]"
+00030E1C,function,FUN_00030e1c,leaf_calc_30e1c,[I],818.3 listing (batch 14 tiny-stub sweep),leaf calc (17 instr) [const 0x3EC80; calls 0x30CE4]
+00030F5C,function,FUN_00030f5c,diag_get_30f5c,[I],818.3 listing (batch 14 tiny-stub sweep),getter: reads 0x4005AC [const 0x3DB18]
+0003100A,function,FUN_0003100a,ram_flag_3100a,[I],818.3 listing (batch 14 tiny-stub sweep),"bit predicate on 0x40113C,0x4011BB"
+00031022,function,FUN_00031022,diag_flag_31022,[I],818.3 listing (batch 14 tiny-stub sweep),"bit predicate on 0x4005BE,0x4011BD"
+0003108C,function,FUN_0003108c,leaf_calc_3108c,[I],818.3 listing (batch 14 tiny-stub sweep),"leaf calc (7 instr) [calls 0x3109A,0x3119C]"
+00031276,function,FUN_00031276,nvm_get_31276,[I],818.3 listing (batch 14 tiny-stub sweep),getter: reads 0x4011BE
+00031292,function,FUN_00031292,leaf_calc_31292,[I],818.3 listing (batch 14 tiny-stub sweep),"leaf calc (13 instr) [const 0x3EEA0,0x3F680]"
+000312AC,function,FUN_000312ac,nvm_get_312ac,[I],818.3 listing (batch 14 tiny-stub sweep),getter: reads 0x4011BE
+00031474,function,FUN_00031474,code_altentry_31474,[I],818.3 listing (batch 14 tiny-stub sweep),2-byte fall-through / alternate entry point into following function
+0003150C,function,FUN_0003150c,leaf_calc_3150c,[I],818.3 listing (batch 14 tiny-stub sweep),"leaf calc (8 instr) [calls 0x3151C,0x31594,0x31666]"
+000328E4,function,FUN_000328e4,faultmem_calc_328e4,[I],818.3 listing (batch 14 tiny-stub sweep),leaf calc (5 instr)
+00032968,function,FUN_00032968,faultmem_set_32968,[I],818.3 listing (batch 14 tiny-stub sweep),"setter: writes 0x400E61,0x400E62 [calls 0x1BB46]"
+00032FC8,function,FUN_00032fc8,leaf_calc_32fc8,[I],818.3 listing (batch 14 tiny-stub sweep),"leaf calc (7 instr) [calls 0x32FD6,0x33140]"
+00033F14,function,FUN_00033f14,leaf_calc_33f14,[I],818.3 listing (batch 14 tiny-stub sweep),"leaf calc (7 instr) [calls 0x33F22,0x34050]"
+000344F4,function,FUN_000344f4,diag_set_344f4,[I],818.3 listing (batch 14 tiny-stub sweep),"setter: writes 0x4005AE,0x400E82"
+00034552,function,FUN_00034552,leaf_calc_34552,[I],818.3 listing (batch 14 tiny-stub sweep),leaf calc (5 instr)
+0003456A,function,FUN_0003456a,ret_stub_3456a,[I],818.3 listing (batch 14 tiny-stub sweep),bare return stub (no-op/empty hook)
+0003456C,function,FUN_0003456c,call_thunk_3456c,[I],818.3 listing (batch 14 tiny-stub sweep),trampoline -> 0x3456E
+00034AE8,function,FUN_00034ae8,leaf_calc_34ae8,[I],818.3 listing (batch 14 tiny-stub sweep),leaf calc (14 instr) [const 0x3F6CA]
+00034B04,function,FUN_00034b04,leaf_calc_34b04,[I],818.3 listing (batch 14 tiny-stub sweep),leaf calc (22 instr) [const 0x3F6CA]
+00034B30,function,FUN_00034b30,leaf_calc_34b30,[I],818.3 listing (batch 14 tiny-stub sweep),leaf calc (28 instr) [const 0x3F6CA]
+00034F68,function,FUN_00034f68,leaf_calc_34f68,[I],818.3 listing (batch 14 tiny-stub sweep),leaf calc (18 instr) [const 0x3F6CD]
+00035A28,function,FUN_00035a28,asic_set_35a28,[I],818.3 listing (batch 14 tiny-stub sweep),"setter: writes 0x400644,0x400F06"
+00035CBE,function,FUN_00035cbe,coding_set_35cbe,[I],818.3 listing (batch 14 tiny-stub sweep),"setter: writes 0x400644,0x400F04,0x400F56,0x400F5A"
+00036002,function,FUN_00036002,coding_set_36002,[I],818.3 listing (batch 14 tiny-stub sweep),"setter: writes 0x400644,0x400F04,0x400F56,0x400F5A"
+0003622C,function,FUN_0003622c,diag_set_3622c,[I],818.3 listing (batch 14 tiny-stub sweep),"setter: writes 0x4005AC,0x400EC6,0x400F45,0x4017C0"
+000372DC,function,FUN_000372dc,faultmem_set_372dc,[I],818.3 listing (batch 14 tiny-stub sweep),setter: writes 0x400ECA
+00038F68,function,FUN_00038f68,leaf_calc_38f68,[I],818.3 listing (batch 14 tiny-stub sweep),"leaf calc (8 instr) [calls 0x38F78,0x38FF8,0x39054]"
+00039164,function,FUN_00039164,leaf_calc_39164,[I],818.3 listing (batch 14 tiny-stub sweep),leaf calc (6 instr) [calls 0x39170]
+00039298,function,FUN_00039298,call_thunk_39298,[I],818.3 listing (batch 14 tiny-stub sweep),trampoline -> 0x3929A
+0003929C,function,FUN_0003929c,leaf_calc_3929c,[I],818.3 listing (batch 14 tiny-stub sweep),leaf calc (6 instr) [calls 0x392B0]
+0003974E,function,FUN_0003974e,coding_set_3974e,[I],818.3 listing (batch 14 tiny-stub sweep),setter: writes 0x400F6C
+00039778,function,FUN_00039778,coding_get_39778,[I],818.3 listing (batch 14 tiny-stub sweep),getter: reads 0x400F68
+0003A1A0,function,FUN_0003a1a0,channel_set_3a1a0,[I],818.3 listing (batch 14 tiny-stub sweep),"setter: writes 0x400734,0x400F8A"
+0003A628,function,FUN_0003a628,leaf_calc_3a628,[I],818.3 listing (batch 14 tiny-stub sweep),"leaf calc (13 instr) [calls 0x3A642,0x3A644,0x3A780,0x3A964]"
+0003A642,function,FUN_0003a642,code_altentry_3a642,[I],818.3 listing (batch 14 tiny-stub sweep),2-byte fall-through / alternate entry point into following function
+0003A710,function,FUN_0003a710,yaw_set_3a710,[I],818.3 listing (batch 14 tiny-stub sweep),"setter: writes 0x400931,0x400ECE"
+0003ABBC,function,FUN_0003abbc,faultmem_set_3abbc,[I],818.3 listing (batch 14 tiny-stub sweep),"setter: writes 0x400EB4,0x400F40"
+0003ABD4,function,FUN_0003abd4,faultmem_set_3abd4,[I],818.3 listing (batch 14 tiny-stub sweep),"setter: writes 0x400EB4,0x400F6E"
+0003ABEE,function,FUN_0003abee,faultmem_set_3abee,[I],818.3 listing (batch 14 tiny-stub sweep),"setter: writes 0x400EB4,0x400ECC"
+0003ACFC,function,FUN_0003acfc,faultmem_set_3acfc,[I],818.3 listing (batch 14 tiny-stub sweep),"setter: writes 0x400EB4,0x400F02 [calls 0x35248]"
+0003B0B8,function,FUN_0003b0b8,leaf_calc_3b0b8,[I],818.3 listing (batch 14 tiny-stub sweep),leaf calc (6 instr) [calls 0x3B3F8]
+0003B0CC,function,FUN_0003b0cc,coding_get_3b0cc,[I],818.3 listing (batch 14 tiny-stub sweep),getter: reads 0x400FF6
+0003B132,function,FUN_0003b132,ram_get_3b132,[I],818.3 listing (batch 14 tiny-stub sweep),getter: reads 0x40100E
+0003B212,function,FUN_0003b212,leaf_calc_3b212,[I],818.3 listing (batch 14 tiny-stub sweep),leaf calc (2 instr)
+0003B4D8,function,FUN_0003b4d8,ram_get_3b4d8,[I],818.3 listing (batch 14 tiny-stub sweep),getter: reads 0x401016
+0003B4E0,function,FUN_0003b4e0,ram_flag_3b4e0,[I],818.3 listing (batch 14 tiny-stub sweep),bit predicate on 0x401016
+0003B4F0,function,FUN_0003b4f0,ram_flag_3b4f0,[I],818.3 listing (batch 14 tiny-stub sweep),bit predicate on 0x401016
+0003B526,function,FUN_0003b526,ram_flag_3b526,[I],818.3 listing (batch 14 tiny-stub sweep),bit predicate on 0x401016
+0003B6F4,function,FUN_0003b6f4,leaf_calc_3b6f4,[I],818.3 listing (batch 14 tiny-stub sweep),"leaf calc (19 instr) [calls 0x32AD8(fault_report_latch),0x3B0D4,0x3B0F6,0x3B2EE]"
+0003BB98,function,FUN_0003bb98,leaf_calc_3bb98,[I],818.3 listing (batch 14 tiny-stub sweep),leaf calc (10 instr)
+0003BF84,function,FUN_0003bf84,leaf_calc_3bf84,[I],818.3 listing (batch 14 tiny-stub sweep),leaf calc (3 instr)
+0003BF8A,function,FUN_0003bf8a,leaf_calc_3bf8a,[I],818.3 listing (batch 14 tiny-stub sweep),leaf calc (3 instr) [calls 0x3BF8E]
+0003C008,function,FUN_0003c008,can_hw_reg_3c008,[I],818.3 listing (batch 14 tiny-stub sweep),CAN reg 0xFFFA0A
+0003C020,function,FUN_0003c020,can_hw_reg_3c020,[I],818.3 listing (batch 14 tiny-stub sweep),CAN reg 0xFFFA0A
+0003C118,function,FUN_0003c118,leaf_calc_3c118,[I],818.3 listing (batch 14 tiny-stub sweep),ORPHAN (zero static inbound): leaf calc (2 instr)
+0003C278,function,FUN_0003c278,leaf_calc_3c278,[I],818.3 listing (batch 14 tiny-stub sweep),leaf calc (6 instr)
+0003C660,function,FUN_0003c660,call_thunk_3c660,[I],818.3 listing (batch 14 tiny-stub sweep),trampoline -> 0x3C672
+0003C884,function,FUN_0003c884,timer_reg_3c884,[I],818.3 listing (batch 14 tiny-stub sweep),"TIMER reg 0xFF8010,0xFF8024"
+0003CB5C,function,FUN_0003cb5c,leaf_calc_3cb5c,[I],818.3 listing (batch 14 tiny-stub sweep),leaf calc (2 instr)
+0003CB60,function,FUN_0003cb60,leaf_calc_3cb60,[I],818.3 listing (batch 14 tiny-stub sweep),leaf calc (20 instr) [calls 0x3CB86]
+0000A568,function,FUN_0000a568,channel_field_calc_a568,[I],818.3 listing (A5xx–A8xx field-calc correction),"CORRECTION of batch11 CAUTION (line-decoded, real 0x58): per-channel output-struct field writer; writes r2+0xA setpoint (-100/-400/-1000) minus delta of 0x4010E4 fields, gated on 0x400644 bit5/4 + 0x401043"
+0000A5C0,function,FUN_0000a5c0,channel_field_calc_a5c0,[I],818.3 listing (A5xx–A8xx field-calc correction),"CORRECTION of batch11 CAUTION (line-decoded, real 0x62): writes r2+0xC field, clamps to 22 when 0x400644 bit7, zeroes on 0x401035 bit3 gates, adds r2+0x0"
+0000A62C,function,FUN_0000a62c,channel_field_calc_a62c,[I],818.3 listing (A5xx–A8xx field-calc correction),"CORRECTION of batch10 CAUTION (line-decoded): writes r2+0x16 field (-126/-80 via rsub of 0x40103D), gated on 0x401035 bit3 + 0x400644 bit7 + 0x401038 limit"
+0000A720,function,FUN_0000a720,channel_field_calc_a720,[I],818.3 listing (A5xx–A8xx field-calc correction),CORRECTION of batch10 CAUTION (line-decoded): writes r2+0x10 field; multi-flag gate across 0x401074/105C/1035/1038(limit 3000) + per-channel struct bytes
+0000A822,function,FUN_0000a822,channel_field_calc_a822,[I],818.3 listing (A5xx–A8xx field-calc correction),"CORRECTION of batch10 CAUTION (line-decoded): writes r2+0x0 and r2+0x2 (diff of 0x4010E4 fields, doubling); gated on 0x40105C bit5 + 0x40107C + 0x4010B8 channel-bank byte"
