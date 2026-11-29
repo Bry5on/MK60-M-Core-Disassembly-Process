@@ -92,3 +92,14 @@ A later high-yield pass (`e46_m3_mk60_818_3_high_yield_batch2.md`) found two mor
 | 0x01DD3A | `fault_a0010_latch_748` | [I] | `fault_report_latch(0xA0010)`, then `0x400748` bits 0–2 |
 
 No `bsr`/`jsri` and no static pointer word to either address was found in this pass. They are in the name catalog; they remain unreached by static edges.
+
+
+## Follow-up (2026-11-29, batches 3–7)
+
+A later decode pass (`e46_m3_mk60_818_3_decode_batches_3_7.md`) found one more body with no static inbound:
+
+| Addr | Name | Conf | Role |
+|---|---|---|---|
+| 0x03929A | `noop_ret_stub_3929a` | [C] | bare `jmp r15` (no-op stub) |
+
+No `bsr`/`jsri` and no static pointer word to this address was found in this pass. It is in the name catalog; it remains unreached by static edges.

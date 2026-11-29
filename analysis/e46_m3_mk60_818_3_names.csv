@@ -522,3 +522,240 @@ address,kind,old_name,new_name,confidence,source,basis
 000205B0,function,FUN_000205b0,valve_setpoint_calc_828,[I],818.3 listing (high-yield decode),"per-channel valve setpoint: if pump_circuit_active, cmp 0x400828[idx] vs 0x400846, select 0x400830[idx]/table 0x3E33C(k_ds); clamp vs 0x400824[idx]"
 00019958,function,FUN_00019958,gear_state_validate_70c,[I],818.3 listing (high-yield decode),gear/state validation for selector 0..0xF over 0x40070C gearbox-status halfwords; updates status; calls state_6e8_field_not_4 + 0x198BC
 0001A230,function,FUN_0001a230,fault_bits_spread_6b4,[I],818.3 listing (high-yield decode),spreads bit mask (r2) across 0x4006B4[] halfword array over signed index range from r2/r3 (both directions)
+00008278,function,FUN_00008278,channel_control_aggregate,[I],818.3 listing (AYC/control body decode),top orchestrator: calls ~15 subs + curve_interp_s16 + pedal_at_most; drives channel bank 0x401700 + control block 0x401034-0x4010D8 + 0x4005B2; const 0x3CEC0
+0000032C,function,FUN_0000032c,control_state_update_main,[I],818.3 listing (AYC/control body decode),calls 0x351C/0x9AB6; R/W control block 0x401034-0x401130 + 0x400302/0x4005AE-BA + channel bank 0x401700 (twin of 0x660)
+00000660,function,FUN_00000660,control_state_update_alt,[I],818.3 listing (AYC/control body decode),near-twin of 0x32C: calls 0x351C/0x9AB6; same control-block + 0x401700 touch set (second variant/axle)
+00006B64,function,FUN_00006b64,slip_ref_compute,[I],818.3 listing (AYC/control body decode),abs_sat16; 0x400300/0x4005AC + control block 0x401034-0x4010D8 + channel bank; const 0x3CD18
+00006614,function,FUN_00006614,channel_calc_6614,[I],818.3 listing (AYC/control body decode),calls 0x6B1C/0x8158; 0x400300 + control block 0x401035-0x401106
+0000961A,function,FUN_0000961a,channel_state_calc_961a,[I],818.3 listing (AYC/control body decode),no callees; control block 0x401035-0x4010E4 + 0x400918/0x400931 + channel bank
+00009C42,function,FUN_00009c42,channel_state_calc_9c42,[I],818.3 listing (AYC/control body decode),no callees; 0x4005AC/BA + control block 0x401035-0x4010D8 + channel bank
+00001028,function,FUN_00001028,control_block_init,[I],818.3 listing (AYC/control body decode),calls 0xFE8/0x23D0-D4/0x24BC/0x2570/0x324C; inits control block + 0x400AF6/0x400DFA/0x400E00 + 0x401740/0x4017C0
+00005018,function,FUN_00005018,yaw_calc_5018,[I],818.3 listing (AYC/control body decode),calls 0x81BE; 0x401048/0x401052 + control block; const 0x3CE7E
+00004AAC,function,FUN_00004aac,control_calc_4aac,[I],818.3 listing (AYC/control body decode),no callees; 0x400918 + 0x401048/0x401052 + 0x401106
+0000451A,function,FUN_0000451a,actuator_control_dispatch,[I],818.3 listing (AYC/control body decode),"calls 10 subs incl actuator_cmd_from_yaw_corr(0x4E30),0x4924,0x5018,0x5394; control block 0x401038-0x4010FC"
+000092F2,function,FUN_000092f2,control_calc_92f2,[I],818.3 listing (AYC/control body decode),no callees; 0x400E00 + control block 0x401038-0x4010E4
+00005764,function,FUN_00005764,channel_305_dispatch,[I],818.3 listing (AYC/control body decode),"calls 8 subs incl channel_status_305(0x56D2),0x5AFE,0x61C4; 0x400305 + control block"
+000074F4,function,FUN_000074f4,curve_lookup_4tbl,[I],818.3 listing (AYC/control body decode),curve_interp_s16 x multiple; 4 curve tables 0x3CEF6/0x3CF12/0x3CF2E/0x3CF4C; 0x4007CC + control block
+00001D24,function,FUN_00001d24,channel_calc_1d24,[I],818.3 listing (AYC/control body decode),calls 0x1BD8/0x2196; control block 0x401035-0x4010E4 + channel bank
+00002958,function,FUN_00002958,channel_state_calc_2958,[I],818.3 listing (AYC/control body decode),no callees; control block 0x401035-0x4010B8 + 0x400918 + channel bank
+00009094,function,FUN_00009094,channel_calc_9094,[I],818.3 listing (AYC/control body decode),abs_sat16; 0x400300/0x400920/0x400931 + control block + channel bank
+0000A110,function,FUN_0000a110,curve_apply_a110,[I],818.3 listing (AYC/control body decode),curve_interp_s16; const 0x3CEC0 (same table as 0x8278); control block 0x401035-0x4010E4
+000061C4,function,FUN_000061c4,channel_305_calc_61c4,[I],818.3 listing (AYC/control body decode),calls 0x63EA/0x6B1C/0x8158; 0x400300/0x400305 + control block + 0x401100/0x401102
+00004006,function,FUN_00004006,control_calc_4006,[I],818.3 listing (AYC/control body decode),no callees; control block 0x401038-0x401100 + 0x401740 + channel bank
+000019CC,function,FUN_000019cc,channel_state_calc_19cc,[I],818.3 listing (AYC/control body decode),no callees; 0x40093A/0x40093E/0x400931/0x400932 + control block + channel bank
+0000A368,function,FUN_0000a368,channel_curve_proc,[I],818.3 listing (AYC/control body decode),curve_interp_s16 + abs_sat16; 5 curve tables 0x3CDA2/B8/CE/E4/FA; 0x400474 + control block (fp over-extends past end)
+00005FE8,function,FUN_00005fe8,channel_305_calc_5fe8,[I],818.3 listing (AYC/control body decode),no callees; 0x400300/0x400305 + control block; const 0x3CD82
+00007D68,function,FUN_00007d68,curve_apply_7d68,[I],818.3 listing (AYC/control body decode),calls 0x3250 + curve_interp_s16; consts 0x3CD2C/0x3CE26/0x3CE3C; 0x4007E8 + control block
+000038CA,function,FUN_000038ca,channel_calc_38ca,[I],818.3 listing (AYC/control body decode),calls 0x2198/0x36B8/0x385C; control block 0x401036-0x4010D0 + channel bank
+00003B50,function,FUN_00003b50,control_calc_3b50,[I],818.3 listing (AYC/control body decode),no callees; 0x401038 + 0x401106 (2 inbound)
+0000273C,function,FUN_0000273c,control_state_dispatch_273c,[I],818.3 listing (AYC/control body decode),calls control_state_update_main(0x32C)+0x140C/0x2660/0x26CA/0x2C08; control block + channel bank + 0x4007E9
+00002D94,function,FUN_00002d94,channel_calc_2d94,[I],818.3 listing (AYC/control body decode),calls 0x2D6C; 0x400303/0x400304 + 0x40103C-0x40103D + 0x40109E-0x4010A2 + channel bank
+00005394,function,FUN_00005394,yaw_calc_5394,[I],818.3 listing (AYC/control body decode),calls 0x54BE; 0x401048/0x401052 + control block 0x4010BA-0x401106
+00002ECC,function,FUN_00002ecc,channel_calc_2ecc,[I],818.3 listing (AYC/control body decode),no callees; 0x400304 + 0x40103C-0x40103E + 0x40109E + channel bank
+0000351C,function,FUN_0000351c,channel_helper_351c,[I],818.3 listing (AYC/control body decode),no callees; control block 0x401035-0x401082 + channel bank (shared helper of 0x32C/0x660)
+00009AB6,function,FUN_00009ab6,channel_helper_9ab6,[I],818.3 listing (AYC/control body decode),calls 0x9A68; 0x4005AC/B0 + control block + channel bank (shared helper of 0x32C/0x660)
+0002A68C,function,FUN_0002a68c,ayc_actuator_compute,[I],818.3 listing (AYC/control body decode),jump table; interp_linear_xy+abs_sat16+clamp_sym16+fault_report_latch+fault_latched(0x32B48); AYC curves 0x3EA84/8A/90/94; writes 0x400AD4-0x400AF2 actuator block
+0002A1EC,function,FUN_0002a1ec,ayc_actuator_compute_alt,[I],818.3 listing (AYC/control body decode),near-twin of 0x2A68C (same callees+curves+0x400AD4-AF2) + calls 0x28B76; 0x40113C CAN status (second variant)
+00028226,function,FUN_00028226,yaw_ref_blend_compute,[I],818.3 listing (AYC/control body decode),iir_blend_q8+clamp_s16+abs_sat16+driver_mode_is_on+_is_off+fault_report_latch; yaw refs 0x400A2A-0x400A4E + 0x400A84-0x400A96
+00025A6C,function,FUN_00025a6c,yaw_state_update_5a6c,[I],818.3 listing (AYC/control body decode),abs_sat16+abs_sat32(0x181AE)+mdm(0x28C3A/0x28C62); yaw refs 0x400A0E-0x400A14 + 0x400AC0 block + channel bank
+0002C3D4,function,FUN_0002c3d4,channel_struct_process,[I],818.3 listing (AYC/control body decode),calls delta_div_clamp_sym + 9 channel subs; channel struct 0x400B04-0x400B3E + 0x400D17-0x400D88; consts 0x3EBC4/0x3EC14
+00024198,function,FUN_00024198,channel_setpoint_calc_4198,[I],818.3 listing (AYC/control body decode),calls condition_select_query(0x215FC)+0x24680; 0x4008D6/D8 + 0x401030/35/38 + channel bank; consts 0x3EAF4/0x3EAF6
+00026480,function,FUN_00026480,yaw_calc_6480,[I],818.3 listing (AYC/control body decode),abs_sat16; yaw block 0x400A32-0x400A38 + 0x400A9F-0x400AA3 + 0x400957-0x400968
+000287D0,function,FUN_000287d0,yaw_ref_blend_87d0,[I],818.3 listing (AYC/control body decode),iir_blend_q8+clamp_s16+interp_linear_xy+driver_mode_is_on+_is_off+fault_report_latch; 0x400A06-0x400A0C + 0x400A74/76; consts 0x3E900/0x3E904
+0002BC7A,function,FUN_0002bc7a,channel_control_dispatch,[I],818.3 listing (AYC/control body decode),"jump table; top channel/pressure dispatcher calling ~20 subs (0x2C3D4,0x2CDA0,0x2D436,ayc_state_clear_c60,etc)+condition_select_query; channel struct 0x400B06-0x400B4A + 0x400D block"
+00029B8E,function,FUN_00029b8e,sensor_fault_monitor_9b8e,[I],818.3 listing (AYC/control body decode),jump table; fault_report_latch+cluster_sensor_get+0x34C0A/0x34C70; 0x4009AB/B0/C4 + 0x400AC6-0x400ACC + fault block 0x400E00-06
+0002699A,function,FUN_0002699a,sensor_calc_699a,[I],818.3 listing (AYC/control body decode),abs_sat16+cluster_sensor_get; 0x400A5A-0x400A6E sensor block + 0x400AAC/0x400ABF
+0002CDA0,function,FUN_0002cda0,channel_mode_update_cda0,[I],818.3 listing (AYC/control body decode),calls condition_select_query+0x2D068+ayc_scale_calc_5b2(0x2E9A8)+ayc_state_clear_c60; 0x400B/C/D blocks + channel bank
+00029EFC,function,FUN_00029efc,sensor_fault_monitor_9efc,[I],818.3 listing (AYC/control body decode),jump table; sibling of 0x29B8E: abs_sat16+fault_report_latch+cluster_sensor_get+0x34C0A; 0x400ACE-0x400AD2 + fault block
+00025FD8,function,FUN_00025fd8,yaw_state_update_5fd8,[I],818.3 listing (AYC/control body decode),abs_sat16+clamp_s16+mdm(0x28C3A/0x28C62); yaw block 0x400A0E-0x400A38 + 0x400A52
+0002C908,function,FUN_0002c908,channel_struct_calc_c908,[I],818.3 listing (AYC/control body decode),calls 0x2CBB2/0x2CC8E; channel struct 0x400B0E-0x400B40 + 0x400D17-0x400D38; consts 0x3EBCE/0x3EBF4
+00027FDA,function,FUN_00027fda,yaw_fault_gate_7fda,[I],818.3 listing (AYC/control body decode),abs_sat16+driver_mode_is_on+_is_off+0x28B76+fault_report_latch; yaw block 0x400A20-0x400A48
+00025208,function,FUN_00025208,yaw_rate_process_5208,[I],818.3 listing (AYC/control body decode),abs_sat16+clamp_sym16 x2; large yaw block 0x400972-0x4009CC + gate 0x4009F1 + channel bank
+0002AF96,function,FUN_0002af96,actuator_output_af96,[I],818.3 listing (AYC/control body decode),ecu_in_test_mode+clamp_sym16+0x2B384+fault_latched; 0x40097E/0x400986 + 0x4009DA-0x4009EC + channel bank
+0002B628,function,FUN_0002b628,fault_af6_process_b628,[I],818.3 listing (AYC/control body decode),calls 0x2B906/0x2B916/0x2B926; 0x4005AC-BA + fault block 0x400AF6-0x400AFD + channel bank
+00033140,function,FUN_00033140,fault_manager_main,[I],818.3 listing (diag/TCS/coding decode),large fault state machine: coding_1157_bit6_not+ecu_in_test_mode+fault_report_latch+0x33B14; fault/diag block 0x400DF4-0x400E43 + 0x400530 + channel bank + 0x40113C CAN
+00033640,function,FUN_00033640,fault_manager_alt,[I],818.3 listing (diag/TCS/coding decode),variant of 0x33140 (coding_1157_bit6_not+0x33B14); same fault block 0x400DF6-0x400E32
+00035294,function,FUN_00035294,tcs_control_main,[I],818.3 listing (diag/TCS/coding decode),curve_interp_s16+0x354B6+tcs_entry_gate(0x355B4); TCS block 0x400EC6 + 0x400F04-0x400FB2; consts 0x3F9CC/E2/F8
+000392B0,function,FUN_000392b0,tcs_slip_dispatch,[I],818.3 listing (diag/TCS/coding decode),calls 10 TCS subs (0x395E8..0x3A050); 0x400738 + status 0x400F60-0x400F86 + 0x400EB4/B6 + channel bank
+000399BC,function,FUN_000399bc,tcs_status_build,[I],818.3 listing (diag/TCS/coding decode),no callees; 0x400738/73D/73E + status block 0x400F60-0x400F86 + channel bank
+00038768,function,FUN_00038768,dsc_output_build,[I],818.3 listing (diag/TCS/coding decode),no callees; 0x400736 + big TCS/DSC output block 0x400EB6-0x400FE2 + 0x40103C
+00036534,function,FUN_00036534,tcs_output_calc,[I],818.3 listing (diag/TCS/coding decode),no callees; 0x400EC6-0x400F04 + 0x400F90-0x400FCC + channel bank
+00038022,function,FUN_00038022,dsc_coding_apply,[I],818.3 listing (diag/TCS/coding decode),no callees; 0x400922/936/950 + 0x400EB6-0x400FDC + coding image 0x40100E; consts 0x3FCB0/B4
+0003A780,function,FUN_0003a780,dsc_lamp_gate,[I],818.3 listing (diag/TCS/coding decode),pedal_at_most+_is_off; 0x40073D/73E + 0x400E00 + 0x400EB4-0x400F40
+000374DE,function,FUN_000374de,tcs_calc_374de,[I],818.3 listing (diag/TCS/coding decode),no callees; TCS block 0x400EC2-0x400EE2 + 0x400F96/FBE/FCC
+00033CAC,function,FUN_00033cac,fault_monitor_33cac,[I],818.3 listing (diag/TCS/coding decode),ecu_in_test_mode+fault_af6_process_b628(0x2B628)+0x2B83E+fault_report_latch; 0x400E5C/E60 + 0x40113C + channel bank
+00034050,function,FUN_00034050,diag_fault_dispatch,[I],818.3 listing (diag/TCS/coding decode),io_status_select_dispatch(0x16F5E)+fault_report_latch+fault_set_e43(0x3401A); 0x400E43-0x400E52; const 0x3F684
+0003401A,function,FUN_0003401a,fault_set_e43,[I],818.3 listing (diag/TCS/coding decode),fault_report_latch then sets 0x400E43
+00034C0A,function,FUN_00034c0a,cluster_diag_pack,[I],818.3 listing (diag/TCS/coding decode),no callees; cluster/sensor diag block 0x400EA9-0x400EB0
+00034C70,function,FUN_00034c70,cluster_diag_34c70,[I],818.3 listing (diag/TCS/coding decode),no callees; 0x400EAE/0x400EB0 (sibling of 0x34C0A)
+00030292,function,FUN_00030292,channel_status_aggregate,[I],818.3 listing (diag/TCS/coding decode),calls 0x400D14 selector family (0x030058/092/0F8/132)+0x30618+avg; 0x400CAC-CB2 + 0x400D08/38 + 0x400D9E-DDA
+0003061C,function,FUN_0003061c,channel_status_scan,[I],818.3 listing (diag/TCS/coding decode),calls many 0x400D14 selectors + 0x30600 + avg; 0x400CA8 + 0x400D17-D24 + 0x400D9E-DEE; consts 0x3EBD6/D8
+00030236,function,FUN_00030236,status_d14_combine,[I],818.3 listing (diag/TCS/coding decode),calls status_d14 selectors (0x030058/0300F8)+0x30600; writes 0x400DEE
+0002D2CC,function,FUN_0002d2cc,channel_struct_calc_d2cc,[I],818.3 listing (diag/TCS/coding decode),calls 0x2D3BA/3E4/436; 0x400B4A + 0x400C40/4C + 0x400CA8 + 0x400D17
+0002C048,function,FUN_0002c048,channel_struct_calc_c048,[I],818.3 listing (diag/TCS/coding decode),no callees; 0x400B11/B44 + 0x400CA8 + 0x400D1B-D30 + 0x401038; const 0x3EBCE
+0002CC8E,function,FUN_0002cc8e,channel_nvm_commit,[I],818.3 listing (diag/TCS/coding decode),calls nvm_commit_write(0x15F5E)+0x2C048; 0x400CA8; const 0x3EBB4 -- persists channel record to EEPROM
+0002FC58,function,FUN_0002fc58,channel_d84_update,[I],818.3 listing (diag/TCS/coding decode),no callees; 0x400D30-0x400D92 block
+0002CD06,function,FUN_0002cd06,channel_b18_calc,[I],818.3 listing (diag/TCS/coding decode),no callees; 0x400B18
+00028B76,function,FUN_00028b76,mdm_yaw_monitor,[I],818.3 listing (diag/TCS/coding decode),abs_sat16+driver_mode_is_on+_is_off+_is_mdm(0x209FE)+fault_report_latch; 0x400A72-A82 + 0x400AA6-AB1 + 0x400EB6
+0001F742,function,FUN_0001f742,valve_pressure_calc,[I],818.3 listing (diag/TCS/coding decode),interp_linear_xy+iir_blend_q8+status_field_select_get(0x198E4)+pump_circuit_active; valve block 0x400824-848 + 0x40100E; consts 0x3E186-0x3E3E4
+0001FA10,function,FUN_0001fa10,valve_control_dispatch,[I],818.3 listing (diag/TCS/coding decode),calls 7 subs incl valve_setpoint_calc(0x205B0)+circuit_state_check(0x20702); 0x4007C4 + 0x400824/834; const 0x3E0A8
+0002046E,function,FUN_0002046e,outlet_valve_calc,[I],818.3 listing (diag/TCS/coding decode),interp_linear_xy+outlet_valve_level(0x20686); 0x4007C0-DC + 0x400807 + 0x40100E; consts 0x3E1C6-0x3E486
+0001F4F2,function,FUN_0001f4f2,inlet_valve_calc,[I],818.3 listing (diag/TCS/coding decode),circuit_state_check(0x20702); 0x4007C0-846 + 0x40100E; consts 0x3E3CC/D8
+00003A98,function,FUN_00003a98,channel_cmd_curve,[I],818.3 listing (diag/TCS/coding decode),curve_interp_s16; 0x400918 + 0x401038/3D; const 0x3CE98 (the curve used by channel_cmd_adjust)
+000081BE,function,FUN_000081be,brake_calc_81be,[I],818.3 listing (diag/TCS/coding decode),calls 0x7934/0x7AA8; 0x4007CC + 0x401048/74 (sibling of 0x8158)
+00008158,function,FUN_00008158,brake_calc_8158,[I],818.3 listing (diag/TCS/coding decode),calls 0x7934/0x7AA8; 0x4007CC + 0x401048/74/0x4010B8/0x401106 (sibling of 0x81BE)
+00016E8C,function,FUN_00016e8c,io_gpio_poll_dispatch,[I],818.3 listing (diag/TCS/coding decode),jump table; gpio_input_shadow_copy+ecu_mode_ge+qspi_xfer+priv_raise/drop; 0x40062A/63A/69C + 0x40070C; IO 0xEFFF28/2A/2B; const 0x3DA80
+0001954A,function,FUN_0001954a,io_gear_status_read,[I],818.3 listing (diag/TCS/coding decode),no callees; 0x40063A + 0x40069C + 0x40070C + 0x40113C
+00016494,function,FUN_00016494,digio_3f_access,[I],818.3 listing (diag/TCS/coding decode),calls 0x1650C + 0x3C660; IO 0xEFFF2B/0xEFFF3F
+0001A824,function,FUN_0001a824,wheel_speed_calc_1a824,[I],818.3 listing (diag/TCS/coding decode),no callees; wheel RAM 0x400624/626/668
+000136AC,function,FUN_000136ac,diag_buffer_build,[I],818.3 listing (diag/TCS/coding decode),calls 0x148C0; mfg/diag buffer 0x400530-0x40059E + 0x40090E; const 0x3E0A8
+0001960A,function,FUN_0001960a,gear_fault_check,[I],818.3 listing (diag/TCS/coding decode),fault_report_latch; 0x40070C gearbox status
+00031202,function,FUN_00031202,eeprom_block_process,[I],818.3 listing (diag/TCS/coding decode),calls 0x312AC/0x312CA; 0x4011BE eeprom buffer; consts 0x3EEA0/0x3F680
+000312CA,function,FUN_000312ca,eeprom_buf_calc,[I],818.3 listing (diag/TCS/coding decode),no callees; 0x4011BE eeprom buffer
+0003B3B8,function,FUN_0003b3b8,coding_ref_check_3b3b8,[I],818.3 listing (diag/TCS/coding decode),no callees; coding image 0x40100E; const 0x3FCC3
+00030840,function,FUN_00030840,avg_wrapper_30840,[I],818.3 listing (diag/TCS/coding decode),calls running_avg_saturate(0x2FFDC); register-only args
+0002EA30,function,FUN_0002ea30,ayc_math_helper_2ea30,[I],818.3 listing (diag/TCS/coding decode),no callees; pure register math (called by ayc_scale_calc_5b2)
+00020B60,function,FUN_00020b60,task_dispatch_main,[I],818.3 listing (task/valve dispatch decode),"jump-table top task scheduler: fans to ~37 subs incl ayc_and_bars_task(0xD2A4),driver_mode_button_sm(0x218BA),tcs_traction_entry(0x38B4C),dme_torque_inputs_scale(0x38DB0),coding_feature_get(0x3B158); valve block 0x4007xx + 0x400F00 + channel bank"
+00020ED4,function,FUN_00020ed4,task_dispatch_alt,[I],818.3 listing (task/valve dispatch decode),jump-table task scheduler; near-identical sub-list to task_dispatch_main (second phase/mode); 0x400EB4 + 0x400F00 + 0x400932
+0001E400,function,FUN_0001e400,valve_control_main,[I],818.3 listing (task/valve dispatch decode),valve top dispatcher: calls status_field_select_get+valve_pressure_main(0x1EA04)+valve_subdispatch(0x1F25C)+0x1E66E/1E73A/1EF52/1F0CE+cluster_fault_any(0x33C44); valve block 0x4007CC-0x400852 + curves 0x3E0A8-0x3E0D8
+0001F25C,function,FUN_0001f25c,valve_subdispatch,[I],818.3 listing (task/valve dispatch decode),"jump-table over 9 valve calc helpers (0x1F4F2,0x1F5A2,0x1F742,0x1F834,0x1FA10,0x2007C,0x2046E,0x20544,0x20756); valve block + channel bank; curves 0x3E0A8-0x3E0DC"
+0001E66E,function,FUN_0001e66e,valve_state_calc_e66e,[I],818.3 listing (task/valve dispatch decode),calls valve_subdispatch(0x1F25C); valve block 0x4007CC-0x400852 + 0x400508/530; curves 0x3E0C6-0x3E0D8
+0001EA04,function,FUN_0001ea04,valve_pressure_main_ea04,[I],818.3 listing (task/valve dispatch decode),abs_sat16+interp_linear_xy+valve_flow(0x205F8); 14 valve curves 0x3E0A8-0x3E486; valve block 0x4007C0-0x400851 + 0x40100E
+0001ED24,function,FUN_0001ed24,valve_pressure_calc_ed24,[I],818.3 listing (task/valve dispatch decode),calls inlet_valve_level(0x20624); valve block 0x4007CC-0x400853 + 0x40090E/916; curves 0x3E0A8/B8/266
+0001EF52,function,FUN_0001ef52,valve_calc_ef52,[I],818.3 listing (task/valve dispatch decode),no callees; valve block 0x4007CC-0x400852 + 0x400F00; curve 0x3E0A8
+0001F0CE,function,FUN_0001f0ce,valve_calc_f0ce,[I],818.3 listing (task/valve dispatch decode),no callees; valve block 0x4007CC-0x400851 + 0x40090E; curve 0x3E0A8
+0001E73A,function,FUN_0001e73a,valve_state_calc_e73a,[I],818.3 listing (task/valve dispatch decode),no callees; valve block 0x4007CC-0x400851 + 0x400508/819/81C + 0x40090E/916; curves 0x3E0A8/26A
+0001F834,function,FUN_0001f834,valve_pressure_calc_f834,[I],818.3 listing (task/valve dispatch decode),interp_linear_xy+status_field_select_get+pump_circuit_active; valve block 0x400824-848 + 0x40100E (sibling of valve_pressure_calc 0x1F742)
+0001F5A2,function,FUN_0001f5a2,valve_inlet_calc_f5a2,[I],818.3 listing (task/valve dispatch decode),inlet_valve_level(0x20624)+0x206DC+circuit_state_check; valve block 0x4007C0-846; curves 0x3E0A8/3E3EA-0x3E462
+0002007C,function,FUN_0002007c,valve_inlet_calc_2007c,[I],818.3 listing (task/valve dispatch decode),inlet_valve_level+circuit_state_check; 0x400801/830 + 0x40100E; curves 0x3E0A8/282/288
+00020544,function,FUN_00020544,valve_setpoint_calc_20544,[I],818.3 listing (task/valve dispatch decode),interp_linear_xy+valve_setpoint_calc(0x205B0); 0x400824/828/834 + 0x40100E; curves 0x3E30C/324
+000206DC,function,FUN_000206dc,valve_flow_helper_206dc,[I],818.3 listing (task/valve dispatch decode),no callees; 0x4007BA/BC + 0x400846 + 0x400DF8 + 0x40100E; curve 0x3E3E4
+0001FD44,function,FUN_0001fd44,valve_flow_calc_fd44,[I],818.3 listing (task/valve dispatch decode),interp+valve_flow+inlet_valve_level+0x206DC; valve block 0x4007C0-834; curves 0x3E0A8-0x3E3AA
+0002026A,function,FUN_0002026a,valve_io_calc_2026a,[I],818.3 listing (task/valve dispatch decode),interp+inlet_valve_level+outlet_valve_level+circuit_state_check; valve block + 0x400969/970; curves 0x3E0EA-0x3E486
+00020756,function,FUN_00020756,valve_flow_calc_20756,[I],818.3 listing (task/valve dispatch decode),interp_linear_xy+valve_flow; valve block 0x4007C4-842; curves 0x3E15C-0x3E486
+0001FB04,function,FUN_0001fb04,valve_flow_calc_fb04,[I],818.3 listing (task/valve dispatch decode),0x1FC84+valve_flow+inlet_valve_level+circuit_state_check; 0x4007BC-846 + 0x40100E; curves 0x3E15C/168/174
+00020A64,function,FUN_00020a64,valve_calc_20a64,[I],818.3 listing (task/valve dispatch decode),status_field_select_get+valve_pressure_main(0x1EA04)+task_dispatch_main(0x20B60); valve block 0x4007CC-0x400853
+0002019C,function,FUN_0002019c,valve_setpoint_calc_2019c,[I],818.3 listing (task/valve dispatch decode),interp+valve_setpoint_calc(0x205B0)+valve_flow+outlet_valve_level; 0x400824/828 + 0x40100E; curves 0x3E17A-0x3E486
+0001FFC0,function,FUN_0001ffc0,valve_inlet_calc_ffc0,[I],818.3 listing (task/valve dispatch decode),0x020102+inlet_valve_level; 0x400801/834 + 0x40100E; curves 0x3E0A8/168/282/288
+00020102,function,FUN_00020102,valve_inlet_calc_20102,[I],818.3 listing (task/valve dispatch decode),inlet_valve_level+0x206DC; 0x4007CC + 0x40100E; curves 0x3E0DE/168
+0001E212,function,FUN_0001e212,valve_fault_calc_e212,[I],818.3 listing (task/valve dispatch decode),status_field_select_get+0x30AE4; 0x400855-85B + 0x400F60 + 0x40113C + 0x400EB6
+00036FDC,function,FUN_00036fdc,tcs_slip_main_36fdc,[I],818.3 listing (task/valve dispatch decode),calls tcs_output_calc(0x36534)+0x374DE+0x3722C/3755A/3760C/37AE4; slip 0x40072E/747/748 + TCS block 0x400EB6-0x400FD6
+00037364,function,FUN_00037364,tcs_slip_calc_37364,[I],818.3 listing (task/valve dispatch decode),calls 0x374DE/3755A/3760C; slip 0x40072E/747/748 + TCS block 0x400EC0-0x400FD1
+00037700,function,FUN_00037700,tcs_mode_dispatch_37700,[I],818.3 listing (task/valve dispatch decode),jump table; pedal_at_most + 6 subs (0x36D9C/372F0/37364/376D8/3787C/379B0); TCS block 0x400EB6-0x400EE6
+0003787C,function,FUN_0003787c,tcs_slip_main_3787c,[I],818.3 listing (task/valve dispatch decode),calls 0x374DE/0x37CA2; slip 0x40072E-734/747/748 + TCS block + coding 0x40100E; curves 0x3FC4C/50
+000379B0,function,FUN_000379b0,tcs_slip_main_379b0,[I],818.3 listing (task/valve dispatch decode),sibling of 0x3787C: 0x374DE/0x37CA2; same slip+TCS+coding signature; curves 0x3FC4C/50
+00037B50,function,FUN_00037b50,tcs_slip_filter_37b50,[I],818.3 listing (task/valve dispatch decode),calls 0x374DE/0x37CA2; slip 0x40072E-734 + TCS block 0x400EB6-0x400EE6
+000385A0,function,FUN_000385a0,tcs_torque_calc_385a0,[I],818.3 listing (task/valve dispatch decode),curve_interp_s16+0x3AF66; 0x400730 + TCS block 0x400EC2-0x400EFC; curves 0x3FB3C/58
+00036C18,function,FUN_00036c18,tcs_wheel_calc_36c18,[I],818.3 listing (task/valve dispatch decode),curve_interp_s16; TCS block 0x400EB8-0x400FD6; curve 0x3FBA0
+000368F4,function,FUN_000368f4,tcs_wheel_main_368f4,[I],818.3 listing (task/valve dispatch decode),curve_interp_s16+0x36A74; TCS block 0x400EB6-0x400FD8; curve 0x3FBA0
+00038264,function,FUN_00038264,tcs_coding_curve_38264,[I],818.3 listing (task/valve dispatch decode),curve_interp_s16; 0x400EB5/B6/BA + coding 0x40100E; curves 0x3FBBC/C00/C44/C48
+00037E20,function,FUN_00037e20,tcs_torque_dispatch_37e20,[I],818.3 listing (task/valve dispatch decode),calls 8 subs incl tcs_coding_curve(0x38264); TCS block + coding; curve 0x3FC54
+00036E9C,function,FUN_00036e9c,tcs_slip_gate_36e9c,[I],818.3 listing (task/valve dispatch decode),_is_off; 0x400732/747/748 + TCS block 0x400EB6-0x400EF4
+00036032,function,FUN_00036032,tcs_input_dispatch_36032,[I],818.3 listing (task/valve dispatch decode),calls 6 subs (0x35DD8..0x36198); 0x4007EA + 0x400F04-0x400F5A
+000397B0,function,FUN_000397b0,dsc_status_calc_397b0,[I],818.3 listing (task/valve dispatch decode),curve_interp_s16; 0x400350 + DSC status 0x400F60-0x400F7F + channel bank; curves 0x3FB74/8A
+00039F00,function,FUN_00039f00,dsc_status_build_39f00,[I],818.3 listing (task/valve dispatch decode),no callees; 0x400730/734 + DSC status 0x400F60-0x400F8A + channel bank
+0003A050,function,FUN_0003a050,dsc_status_calc_3a050,[I],818.3 listing (task/valve dispatch decode),no callees; sibling of 0x39F00: 0x400730/734 + 0x400F62-0x400F8A + channel bank
+00039CC6,function,FUN_00039cc6,dsc_entry_gate_39cc6,[I],818.3 listing (task/valve dispatch decode),_is_off; 0x400506-50E + 0x400F60/72/88
+0003AD9C,function,FUN_0003ad9c,dsc_slip_integrate_3ad9c,[I],818.3 listing (task/valve dispatch decode),no callees; 0x400736/738 + 0x4007C0 + TCS block 0x400EB6-0x400FF0
+0003A4EC,function,FUN_0003a4ec,dsc_output_dispatch_3a4ec,[I],818.3 listing (task/valve dispatch decode),calls 0x3A31C/3F6/450/492; 0x400350 + 0x400732/734 + 0x400F9A-F9F + channel bank
+00039170,function,FUN_00039170,dsc_flag_update_39170,[I],818.3 listing (task/valve dispatch decode),calls 0x3929A; 0x40092C/2D + 0x400F92-0x400FD5 + channel bank
+00039054,function,FUN_00039054,dsc_output_calc_39054,[I],818.3 listing (task/valve dispatch decode),no callees; 0x400744/745/748 + 0x400F90/94 + 0x400FC4/C6/FE4
+00038C98,function,FUN_00038c98,dsc_state_build_38c98,[I],818.3 listing (task/valve dispatch decode),no callees; 0x40035A + 0x400730-73B + TCS/DSC block 0x400EB6-0x400F8E
+0003AC18,function,FUN_0003ac18,dsc_lamp_output_3ac18,[I],818.3 listing (task/valve dispatch decode),calls 0x35248; 0x400E00 + 0x400EB4-0x400F04 + DSC mask 0x400F00/02
+000395E8,function,FUN_000395e8,tcs_sub_395e8,[I],818.3 listing (task/valve dispatch decode),calls 0x396CE/0x39E90; 0x400350 + 0x40092D/932 + channel bank
+000371A8,function,FUN_000371a8,tcs_slip_head_371a8,[I],818.3 listing (TCS/DSC/drvmode decode),calls tcs_slip_wheel(0x3722C)+0x374DE/3755A/3760C; slip inputs 0x40072E/747/748 + TCS array 0x400EC0-0x400EE6 (slip-control head)
+0003722C,function,FUN_0003722c,tcs_slip_wheel_3722c,[I],818.3 listing (TCS/DSC/drvmode decode),calls 0x374DE/3755A/3760C; slip 0x40072E/747/748 + TCS array 0x400EC0-0x400EE6
+000372F0,function,FUN_000372f0,tcs_slip_calc_372f0,[I],818.3 listing (TCS/DSC/drvmode decode),calls 0x374DE/3755A/3760C; slip + TCS array (sibling of 0x3722C)
+00037AE4,function,FUN_00037ae4,tcs_slip_filter_37ae4,[I],818.3 listing (TCS/DSC/drvmode decode),calls 0x374DE/0x37CA2; 0x40072E/732/734/747/748 + TCS array
+00037CA2,function,FUN_00037ca2,tcs_wheel_update_37ca2,[I],818.3 listing (TCS/DSC/drvmode decode),no callees; TCS per-wheel array 0x400EC0-0x400EE4 + 0x400FD6
+0003755A,function,FUN_0003755a,tcs_wheel_calc_3755a,[I],818.3 listing (TCS/DSC/drvmode decode),no callees; TCS array 0x400EC2-0x400EE2 + 0x400F96/FBE/FCC
+0003760C,function,FUN_0003760c,tcs_wheel_calc_3760c,[I],818.3 listing (TCS/DSC/drvmode decode),no callees; TCS array 0x400EC2-0x400EE2 + 0x400FCC
+0003AF66,function,FUN_0003af66,tcs_wheel_calc_af66,[I],818.3 listing (TCS/DSC/drvmode decode),no callees; TCS array 0x400EB6-0x400EF4 + 0x400FAA/FCA/FD5
+0003AF08,function,FUN_0003af08,tcs_wheel_calc_af08,[I],818.3 listing (TCS/DSC/drvmode decode),no callees; 0x4007C0 + TCS array 0x400EB6-0x400EF4 (sibling of 0xAF66)
+000376D8,function,FUN_000376d8,tcs_torque_wrap_376d8,[I],818.3 listing (TCS/DSC/drvmode decode),calls tcs_torque_dispatch(0x37E20); 0x400ECA/EDE
+000396CE,function,FUN_000396ce,tcs_status_calc_396ce,[I],818.3 listing (TCS/DSC/drvmode decode),no callees; 0x400F68/6C + channel bank
+00039E90,function,FUN_00039e90,tcs_sub_39e90,[I],818.3 listing (TCS/DSC/drvmode decode),no callees; 0x400350 + 0x400F90 + 0x401038
+0003A31C,function,FUN_0003a31c,dsc_output_calc_a31c,[I],818.3 listing (TCS/DSC/drvmode decode),0x400350 + 0x400732/734 + DSC output 0x400F9A-0x400FA1 + channel bank (sibling of 0x3A3F6)
+0003A3F6,function,FUN_0003a3f6,dsc_output_calc_a3f6,[I],818.3 listing (TCS/DSC/drvmode decode),0x400350 + 0x400732/734 + DSC output 0x400F9A-0x400F9F + channel bank
+00038514,function,FUN_00038514,dsc_output_calc_38514,[I],818.3 listing (TCS/DSC/drvmode decode),no callees; 0x400EB6 + 0x400F9A/9C + channel bank
+00038F78,function,FUN_00038f78,dsc_output_calc_38f78,[I],818.3 listing (TCS/DSC/drvmode decode),no callees; 0x400744/745/748 + 0x400FC0-0x400FC6/FE4; const 0x3F9B8
+00038FF8,function,FUN_00038ff8,dsc_output_calc_38ff8,[I],818.3 listing (TCS/DSC/drvmode decode),sibling of 0x38F78: 0x400744/745/748 + 0x400FC0-C6/FE4; const 0x3F9B8
+0003AD38,function,FUN_0003ad38,dsc_output_calc_ad38,[I],818.3 listing (TCS/DSC/drvmode decode),no callees; 0x400644 + 0x400F04/F2C + channel bank
+0003842C,function,FUN_0003842c,dsc_torque_out_3842c,[I],818.3 listing (TCS/DSC/drvmode decode),no callees; 0x40073D + 0x400EC6/EF8/EFA + 0x400F02 + 0x401038
+0003A644,function,FUN_0003a644,dsc_lamp_calc_a644,[I],818.3 listing (TCS/DSC/drvmode decode),no callees; 0x400644/648/64C + 0x400E00 + 0x400F3C-0x400F4E + channel bank
+0003AB5C,function,FUN_0003ab5c,dsc_lamp_output_ab5c,[I],818.3 listing (TCS/DSC/drvmode decode),calls 0x35248; 0x400E00 + DSC mask 0x400F00/02 + 0x400F6E (sibling of dsc_lamp_output 0x3AC18)
+0003AD18,function,FUN_0003ad18,dsc_output_wrap_ad18,[I],818.3 listing (TCS/DSC/drvmode decode),calls drvmode_bar_calc(0x2157C)+0x356E4+dsc_output_calc(0x3AD38); 0x400EB4 + 0x400F02
+00038BCC,function,FUN_00038bcc,dsc_state_dispatch_38bcc,[I],818.3 listing (TCS/DSC/drvmode decode),calls dsc_state_build(0x38C98)+0x38D7C; 0x40035A + 0x400730-73B + DSC status 0x400F60-0x400F8E
+00038D7C,function,FUN_00038d7c,dsc_state_build_38d7c,[I],818.3 listing (TCS/DSC/drvmode decode),0x40035A + 0x400730-73B + DSC status 0x400F60/72/8C/8E (sibling of 0x38C98)
+00021074,function,FUN_00021074,drvmode_valve_dispatch_21074,[I],818.3 listing (TCS/DSC/drvmode decode),calls valve_pressure_calc_ed24(0x1ED24); 0x400530 + valve block 0x4007D5-853 + 0x400E00/02 + channel bank
+0002115A,function,FUN_0002115a,drvmode_valve_gate_2115a,[I],818.3 listing (TCS/DSC/drvmode decode),no callees; 0x400530 + valve block 0x4007D5-852 + 0x400F00 + channel bank
+00022210,function,FUN_00022210,drvmode_state_update_22210,[I],818.3 listing (TCS/DSC/drvmode decode),abs_sat16+condition_select_query(0x215FC); driver-mode block 0x4008C2-0x400908 + 0x400A12/14 + channel bank
+0002210A,function,FUN_0002210a,drvmode_calc_2210a,[I],818.3 listing (TCS/DSC/drvmode decode),no callees; driver-mode 0x4008F0/F4/FC + channel bank
+00021434,function,FUN_00021434,drvmode_lamp_update_21434,[I],818.3 listing (TCS/DSC/drvmode decode),calls diag_buffer_build(0x136AC)+clamp_s16; 0x400350 + 0x400F00/F2C + channel bank
+000214FC,function,FUN_000214fc,drvmode_bar_dispatch_214fc,[I],818.3 listing (TCS/DSC/drvmode decode),jump table; calls fault_bits_spread_6b4(0x1A230); 0x400EB4 + DSC mask 0x400F00 + channel bank
+0002157C,function,FUN_0002157c,drvmode_bar_calc_2157c,[I],818.3 listing (TCS/DSC/drvmode decode),no callees; 0x400EB4 + DSC mask 0x400F00 + channel bank
+00021718,function,FUN_00021718,drvmode_calc_21718,[I],818.3 listing (TCS/DSC/drvmode decode),no callees; driver-mode 0x400815/819/820/821
+00021C34,function,FUN_00021c34,drvmode_fault_21c34,[I],818.3 listing (TCS/DSC/drvmode decode),calls fault_report_latch; driver-mode 0x40088A/8C
+00021D0C,function,FUN_00021d0c,drvmode_calc_21d0c,[I],818.3 listing (TCS/DSC/drvmode decode),no callees; 0x4008A8/B0; const 0x3E846
+00021D96,function,FUN_00021d96,drvmode_calc_21d96,[I],818.3 listing (TCS/DSC/drvmode decode),calls 0x21D66/0x21D7A; 0x4008A8/B0/B2; const 0x3E844
+00021ECE,function,FUN_00021ece,drvmode_calc_21ece,[I],818.3 listing (TCS/DSC/drvmode decode),no callees; 0x4008A8/B0/B2
+00021B02,function,FUN_00021b02,drvmode_calc_21b02,[I],818.3 listing (TCS/DSC/drvmode decode),no callees; 0x400868/870
+00022064,function,FUN_00022064,drvmode_calc_22064,[I],818.3 listing (TCS/DSC/drvmode decode),calls 0x2209A; driver-mode 0x4008B4-0x4008C0 + 0x4008EC-0x4008FF
+0003B216,function,FUN_0003b216,coding_validate_b216,[I],818.3 listing (TCS/DSC/drvmode decode),calls fault_report_latch+coding_invalid_flags_set(0x3B0D4)+0x3B212; coding seal 0x400FF8 + image 0x40100E + bits 0x401016
+0003B268,function,FUN_0003b268,coding_check_b268,[I],818.3 listing (TCS/DSC/drvmode decode),no callees; coding seal 0x400FF8 + image 0x40100E + bits 0x401016
+0003B5AA,function,FUN_0003b5aa,coding_apply_b5aa,[I],818.3 listing (TCS/DSC/drvmode decode),jump table; calls coding_invalid_flags_set+coding_ref_check(0x3B3B8); coding image 0x40100E + bits 0x401016
+0003B684,function,FUN_0003b684,coding_bit_get_b684,[I],818.3 listing (TCS/DSC/drvmode decode),jump-table coding-bit getter over 0x401016
+0003B6BE,function,FUN_0003b6be,coding_bit_get_b6be,[I],818.3 listing (TCS/DSC/drvmode decode),jump-table coding-bit getter over 0x401016
+0003B65A,function,FUN_0003b65a,coding_bit_get_b65a,[I],818.3 listing (TCS/DSC/drvmode decode),jump-table coding-bit getter over 0x401016
+0003B550,function,FUN_0003b550,coding_bit_get_b550,[I],818.3 listing (TCS/DSC/drvmode decode),coding-bit getter over 0x401016
+0003B502,function,FUN_0003b502,coding_bit_get_b502,[I],818.3 listing (TCS/DSC/drvmode decode),coding-bit getter over 0x401016
+0003BD80,function,FUN_0003bd80,can_hw_helper_bd80,[I],818.3 listing (TCS/DSC/drvmode decode),calls 0x3BDE2; CAN-hw helper (no RAM lrw; register/mailbox region)
+0003B820,function,FUN_0003b820,can_hw_helper_b820,[I],818.3 listing (TCS/DSC/drvmode decode),calls 0x3B876/0x3B8C6; CAN-hw helper
+0001AD30,function,FUN_0001ad30,mfg_command_dispatch_main,[I],818.3 listing (mfg/CAN/ASIC dispatch decode),jump-table mfg/KWP command dispatcher: fans to testmode_7B_wrapper+uart_flags_get+all mfg_* helpers (hex/memcpy/reply/banner/rx_service)+vehicle_status_dispatch(0x1DF88)+nvm(0x161E4); cmd table 0x3DB24; buffers 0x4005BE-5E9/0x4006E8
+0001BFE0,function,FUN_0001bfe0,can_veh_task_dispatch,[I],818.3 listing (mfg/CAN/ASIC dispatch decode),jump table; CAN vehicle-net task scheduler: can_controller_init+can_veh_net_task+can_veh_tx_scheduler+can_veh_rx_poll+can_153_torque_request_pack; 0x40074D + 0x40113C
+0001DF88,function,FUN_0001df88,vehicle_status_dispatch,[I],818.3 listing (mfg/CAN/ASIC dispatch decode),jump table; status_field_select_get+0x30AE4; 0x400530 + 0x400855-85B + 0x400F00/F60 + 0x40113C (called by task dispatchers + valve + mfg)
+000189C4,function,FUN_000189c4,asic_io_dispatch,[I],818.3 listing (mfg/CAN/ASIC dispatch decode),jump table; ASIC/DIGIO dispatcher: many 0x18xxx subs + asic_qspi_xfer_c(0x3C21C) + priv raise/drop + ecu_mode_ge; 0x40069C-9F + 0x40113C/119B; IO 0xEFFF2B/3F
+0001A9B6,function,FUN_0001a9b6,asic_selftest_a9b6,[I],818.3 listing (mfg/CAN/ASIC dispatch decode),asic_qspi_cmd_xfer_elevated(0x3C1AC)+0x3C278+watchdog_reg_read(0x3C780)+priv+ecu_mode_ge; 0x400624-629 + 0x40069D + 0x401152; IO 0xEFFF29/3D (ASIC/sensor self-test)
+0001A64C,function,FUN_0001a64c,wheel_speed_proc_a64c,[I],818.3 listing (mfg/CAN/ASIC dispatch decode),calls 0x16544+ecu_mode_ge+0x238D0; wheel RAM 0x400624/626/668/680-698 + channel bank; TIMER 0x7F8032/0xFF8032
+00019F04,function,FUN_00019f04,wheel_capture_setup_9f04,[I],818.3 listing (mfg/CAN/ASIC dispatch decode),calls 0x1A0C8 + qspi helpers 0x3C008-0x3C0F4; 0x4006CC/D6/DA; TIMER 0xFF8010/32/34/38
+0001A0FA,function,FUN_0001a0fa,timer_a_capture_cfg_a0fa,[I],818.3 listing (mfg/CAN/ASIC dispatch decode),calls qspi_mode_clear_drain(0x3C0F4); TIMER 0xFF8032/34
+0001A0C8,function,FUN_0001a0c8,timer_a_capture_read_a0c8,[I],818.3 listing (mfg/CAN/ASIC dispatch decode),0x4006D2/D4/DA; TIMER 0xFF8010/20 (input-capture read)
+000198BC,function,FUN_000198bc,wheel_ref_read_198bc,[I],818.3 listing (mfg/CAN/ASIC dispatch decode),0x40062A/70C; TIMER 0x7F8028/2A/32 (timer-B wheel-ref read)
+0001A5AE,function,FUN_0001a5ae,wheel_plausibility_fault_a5ae,[I],818.3 listing (mfg/CAN/ASIC dispatch decode),calls fault_report_latch; 0x400690/694 + 0x40114C; const 0x3DAF0
+0001A884,function,FUN_0001a884,wheel_speed_calc_a884,[I],818.3 listing (mfg/CAN/ASIC dispatch decode),no callees; wheel RAM 0x400624/626
+000238D0,function,FUN_000238d0,channel_644_calc_238d0,[I],818.3 listing (mfg/CAN/ASIC dispatch decode),no callees; 0x400644
+00016770,function,FUN_00016770,eeprom_init_16770,[I],818.3 listing (mfg/CAN/ASIC dispatch decode),calls eeprom_wrsr+eeprom_rdsr+0x167A2/0x16C4E+priv_drop; 0x400000/300/626 (EEPROM status-register init)
+00015BAC,function,FUN_00015bac,can_init_helper_15bac,[I],818.3 listing (mfg/CAN/ASIC dispatch decode),no callees; 0x401140; const 0x3DA0C
+00015656,function,FUN_00015656,can_hw_mailbox_cfg_15656,[I],818.3 listing (mfg/CAN/ASIC dispatch decode),jump table; can_hw_helper_bd80+can_hw_mailbox_status; CAN cfg 0xFFFC80
+000148C0,function,FUN_000148c0,diag_record_build_148c0,[I],818.3 listing (mfg/CAN/ASIC dispatch decode),_is_off+coding_bit6_is_set+coding_bit10_get(0x3B592); mfg/diag buffer 0x400531-59E + 0x40090E
+00028C3A,function,FUN_00028c3a,mdm_state_eval_a,[I],818.3 listing (mfg/CAN/ASIC dispatch decode),driver_mode_is_on+_is_off+_is_mdm; MDM block 0x400A78-82 + 0x400AA6-B1
+00028C62,function,FUN_00028c62,mdm_state_eval_b,[I],818.3 listing (mfg/CAN/ASIC dispatch decode),sibling of 0x28C3A: driver_mode_is_on+_is_off+_is_mdm; same MDM block
+00033B14,function,FUN_00033b14,fault_coding_eval_33b14,[I],818.3 listing (mfg/CAN/ASIC dispatch decode),coding_1157_bit6_not+vehicle_status_dispatch(0x1DF88)+coding_feature_get; 0x400DF6/E08/E3A/E3E (called by fault_manager)
+00035248,function,FUN_00035248,tcs_channel_dispatch_35248,[I],818.3 listing (mfg/CAN/ASIC dispatch decode),tcs_target_to_channel+tcs_driveslip_total+tcs_control_main(0x35294)+dsc_torque_out(0x3842C); channel bank
+000356E4,function,FUN_000356e4,tcs_channel_sub_356e4,[I],818.3 listing (mfg/CAN/ASIC dispatch decode),calls 0x35726/828/A40; 0x400644 + channel bank
+0002D436,function,FUN_0002d436,channel_d17_calc_d436,[I],818.3 listing (mfg/CAN/ASIC dispatch decode),val_794_times10(0x1DE8A)+flag_79d_bit7_get(0x1DE94); 0x400CA8/CB8/D17
+0002D6F4,function,FUN_0002d6f4,channel_d17_calc_d6f4,[I],818.3 listing (mfg/CAN/ASIC dispatch decode),calls 0x2D5A6/0x2D6EA; 0x4005AE + 0x400CA8/D17
+0002D3BA,function,FUN_0002d3ba,channel_d17_calc_d3ba,[I],818.3 listing (mfg/CAN/ASIC dispatch decode),no callees; 0x400CA8/D17
+0002D3E4,function,FUN_0002d3e4,channel_dxx_calc_d3e4,[I],818.3 listing (mfg/CAN/ASIC dispatch decode),no callees; 0x400CA8 + 0x400D9E/DB2/DC6/DDA
+0002D8A8,function,FUN_0002d8a8,channel_b4a_calc_d8a8,[I],818.3 listing (mfg/CAN/ASIC dispatch decode),no callees; 0x400B4A/0x400C23
+0002C29A,function,FUN_0002c29a,channel_struct_calc_c29a,[I],818.3 listing (mfg/CAN/ASIC dispatch decode),no callees; 0x400B14-B20 + 0x400CB8/BE + 0x400D17-D26; consts 0x3EBE4-0x3EC14
+0002C2F4,function,FUN_0002c2f4,channel_struct_calc_c2f4,[I],818.3 listing (mfg/CAN/ASIC dispatch decode),sibling of 0x2C29A; 0x400B14-B20 + 0x400D17-D26; consts 0x3EBE4/0x3EC04
+0002C108,function,FUN_0002c108,channel_struct_calc_c108,[I],818.3 listing (mfg/CAN/ASIC dispatch decode),no callees; 0x400B11/B44 + 0x400D1B-D30 + 0x401038; const 0x3EBCE (sibling of 0x2C048)
+0002C34E,function,FUN_0002c34e,channel_struct_calc_c34e,[I],818.3 listing (mfg/CAN/ASIC dispatch decode),no callees; 0x400B14-B20 + 0x400D17-D26
+0002FA5C,function,FUN_0002fa5c,channel_bar_calc_fa5c,[I],818.3 listing (mfg/CAN/ASIC dispatch decode),no callees; 0x400B16-B3E + 0x400D17-D86; consts 0x3EBC4-0x3EC14
+0002FBCA,function,FUN_0002fbca,channel_d30_calc_fbca,[I],818.3 listing (mfg/CAN/ASIC dispatch decode),no callees; 0x400D30; consts 0x3EBC6/CA/D4
+0002FD54,function,FUN_0002fd54,channel_d8a_calc_fd54,[I],818.3 listing (mfg/CAN/ASIC dispatch decode),no callees; 0x400B44 + 0x400D30-D92
+0002B83E,function,FUN_0002b83e,fault_afd_process_b83e,[I],818.3 listing (mfg/CAN/ASIC dispatch decode),calls 0x2B906/916/926; 0x400644/648/64C + 0x400AFD (sibling of fault_af6_process 0x2B628)
+0002B384,function,FUN_0002b384,math_helper_2b384,[I],818.3 listing (mfg/CAN/ASIC dispatch decode),no callees; pure register math (called by actuator_output_af96)
+00007AA8,function,FUN_00007aa8,curve_apply_7aa8,[I],818.3 listing (mfg/CAN/ASIC dispatch decode),curve_interp_s16; 0x400644; curves 0x3CF62/78 (callee of brake_calc 0x81BE/0x8158)
+00006B1C,function,FUN_00006b1c,control_calc_6b1c,[I],818.3 listing (mfg/CAN/ASIC dispatch decode),no callees; 0x400644 + 0x401100 (callee of 0x6614/0x61C4)
+00005A7E,function,FUN_00005a7e,channel_305_calc_5a7e,[I],818.3 listing (mfg/CAN/ASIC dispatch decode),no callees; 0x400305 + 0x401038/5C
+000026CA,function,FUN_000026ca,control_state_scan_26ca,[I],818.3 listing (mfg/CAN/ASIC dispatch decode),jump table; calls 0x14C0/0x23CE; 0x400644/7E9/85D + channel bank
+00017F98,function,FUN_00017f98,yaw_bar_helper_17f98,[I],818.3 listing (mfg/CAN/ASIC dispatch decode),no callees; 0x4005AC/AE (yaw_vs_bar)
+0001709A,function,FUN_0001709a,digio_shadow_calc_1709a,[I],818.3 listing (mfg/CAN/ASIC dispatch decode),no callees; 0x40063A + 0x40069F (DIGIO input shadow)
+00030C2C,function,FUN_00030c2c,eeprom_buf_calc_30c2c,[I],818.3 listing (mfg/CAN/ASIC dispatch decode),no callees; 0x4011BE eeprom buffer; consts 0x3EEA4/0x3F680
+00031720,function,FUN_00031720,nvm_seq_calc_31720,[I],818.3 listing (mfg/CAN/ASIC dispatch decode),no callees; 0x4005BF/5E9 + 0x4011E7
+00024846,function,FUN_00024846,ayc_status_read_24846,[I],818.3 listing (mfg/CAN/ASIC dispatch decode),calls io_status_select_dispatch(0x16F5E); 0x4009AB
+0003450C,function,FUN_0003450c,fcan_diag_calc_3450c,[I],818.3 listing (mfg/CAN/ASIC dispatch decode),calls 0x344DC/4F4/356E; 0x400E80/82
+000344DC,function,FUN_000344dc,fcan_diag_calc_344dc,[I],818.3 listing (mfg/CAN/ASIC dispatch decode),no callees; 0x4005AE + 0x400E80/82 (sibling of 0x3450C)
+0003929A,function,FUN_0003929a,noop_ret_stub_3929a,[C],818.3 listing (mfg/CAN/ASIC dispatch decode),single jmp r15 (ret) -- no-op stub; ZERO static inbound (orphan-class)
