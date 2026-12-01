@@ -243,4 +243,166 @@ A ±10% learned factor moves the reference by about as much as the whole ZCP set
 - [e46_m3_mk60_818_3_zcp_dsc_sensitivity.csv](e46_m3_mk60_818_3_zcp_dsc_sensitivity.csv): one row per cell.
 - [e46_m3_mk60_818_3_zcp_dsc_sensitivity_onset_vs_speed.svg](e46_m3_mk60_818_3_zcp_dsc_sensitivity_onset_vs_speed.svg): OS entry yaw vs DSC-view speed, stock vs ZCP.
 - [e46_m3_mk60_818_3_zcp_dsc_sensitivity_ranking.svg](e46_m3_mk60_818_3_zcp_dsc_sensitivity_ranking.svg): per-cell ranking, plus the T416 steer residual vs its 655 margin.
+- [e46_mk60_zcp_edit_list_vs_nonm.csv](e46_mk60_zcp_edit_list_vs_nonm.csv): the same cells, with the 820.3 (non-M) same-index column and the effect notes.
+- [e46_mk60_dataset_slot_by_image.md](e46_mk60_dataset_slot_by_image.md): dataset slot versus coding name, by image.
 - The emulator and raw run data are not included.
+
+## Comparison with E46 MK60 820.3 (non-M), and the sign of each cell
+
+v4 — 2026-12-01. Companion CSV: [e46_mk60_zcp_edit_list_vs_nonm.csv](e46_mk60_zcp_edit_list_vs_nonm.csv). Slot map: [e46_mk60_dataset_slot_by_image.md](e46_mk60_dataset_slot_by_image.md). Earlier CSV/addition versions and the 2026-11-29 edit list are unchanged.
+
+All speeds below are MK60 DSC-view speed. **FACT** means read from a dump or from the 818.3 code / its emulated arithmetic. **INFERENCE** is labelled where it appears.
+
+### Dumps used (FACT)
+
+| Image | Ident string in the calibration tail | Role in this table |
+|---|---|---|
+| E46 MK60 818.3 (M3) | `AUPY2681.ZC5` | Stock M3 dataset-10 (BAUART_MK60 = csl (value 10)) values (the original “stock” column) |
+| E46 MK60 817.3 (M3 ZCP) | `AWPY3381.ZC4` | ZCP dataset-10 (BAUART_MK60 = csl (value 10)) values |
+| E46 MK60 820.3 (non-M) | `APPY2782.KC8` | Non-M values, from homologous tables |
+
+A fourth 818.3 M3 image, ident `AUPY3482.9C3`, has the **same 30 dataset-10 (BAUART_MK60 = csl (value 10)) values** as `AUPY2681.ZC5`, with those cells shifted **−0x60** (B is at `0x3E860` rather than `0x3E8C0`). It is a later 818.3 M3 software level, not a non-M image.
+
+**Not on hand for this comparison:** the E46 MK60 811.3 (non-M) image identified in earlier notes as `ASPY1681.XC3`, and any MK60 dump labelled as ZHP. No ZHP-specific values are reported.
+
+### Does dataset 10 (BAUART_MK60 = csl (value 10)) mean M3 and ZCP / CSL?
+
+**Yes, for M3 and CSL coding. ZCP uses that same index; it is not a different slot.**
+
+- **FACT.** On 818.3, `k_ds` is packed coding record `0xA3` byte 1, bits 4:0 (`0x40100F`). The keyword is `BAUART` / `BAUART_MK60`.
+- **FACT.** The E46 `MK60.C06` daten (the M3 coding index) lists only three `BAUART` werts: **10** (`coupe_s`), 11 (`coupe`), 12 (`cabrio`).
+- **FACT.** The example M3 C06 traces, and a saved “stock M3 rack” C06 file, all read BAUART_MK60 = csl (value 10). That is the C06 data-10 slot (BAUART_MK60 = csl (value 10)). **[I]** only that the pack name `coupe_s` and the trace name `csl` are the same slot; either way the packed value is 10.
+- **FACT.** ZCP is a firmware column, not a different `k_ds`. The same wert (BAUART_MK60 = csl (value 10)) selects dataset 10 (BAUART_MK60 = csl (value 10)) on both images: stock 818.3 has `B = 1565` there, 817.3 ZCP has `B = 2400`. Coding BAUART_MK60 = csl (value 10) on an 818.3 flash does not install the ZCP numbers.
+
+**Non-M:** the 820.3 image has a slot that is the same index 10 (same slot, BAUART_MK60 not read) (and 15 slots in these tables). A live non-M module’s coded `k_ds` was not read. A 2022 wagon C04 trace (a different coding index, not this 820.3 unit) shows `BAUART_MK60 = touring_s`, not `csl`. In the same daten pack, C03/C04/C05 list `coupe_m` as data **8**, not 10. That is not evidence that index 10 is absent from the 820.3 flash, or that it cannot be selected; it is only evidence that typical non-M daten werts, and one wagon trace, are not the C06 data-10 / `csl` slot.
+
+Body-style coding (`BAUART`) and steering-ratio coding (`LENKWINKELKENNLINIE_2`) are different settings. The steering-ratio werts (`wert_02` = non-M set 2, `wert_04` = CSL/ZCP set 4, `wert_05` = M3 standard set 5) select a steering-ratio *set*, not the A / B slot. The 820.3 non-M image has only steering sets 1–3 (set 2 is the non-M map). That does not tell us which A / B slot a real non-M car uses. See [e46_mk60_dataset_slot_by_image.md](e46_mk60_dataset_slot_by_image.md).
+
+### How the 820.3 cells were matched (FACT)
+
+The 818.3 / 817.3 tables are **14** signed 16-bit slots (indices 0–13), with dataset 10 (BAUART_MK60 = csl (value 10)) at `base+0x14`. That is the M3 slot (`k_ds` = 10 (BAUART_MK60 = csl (value 10)), `BAUART_MK60` = `csl` / `coupe_s` on the example C06 car).
+
+The 820.3 homologous tables are **15** signed 16-bit slots (indices 0–14), packed on a 0x1E stride in the same clusters. Each table was found by a unique match of the first four slot values against the 818.3 column, then confirmed by packing with its neighbours. Two arithmetic checks on dataset 10 (BAUART_MK60 = csl (value 10)) agree with the same physical roles as on 818.3:
+
+- T416[10] = 1297 and `round(2826000 / B[10])` = `round(2826000 / 2179)` = 1297
+- T36E[10] = 11146, versus `5.12 × 2179` = 11156.48 (10 counts, the same ~5.12·B relation seen on 818.3)
+
+The non-M column is the **same slot, BAUART_MK60 not read** (`base+0x14`), for a same-index comparison — not a claim that index 10 cannot be selected.
+
+Slots 0–3 and 5–9 of most of these tables, including B, are identical between 818.3 (M3) and 820.3 (non-M). Slots 4 and 10–13 differ, and 820.3 has an extra slot 14.
+
+The three C74A y-points (`0x3D79A` / `0x3D79C` / `0x3D79E`, x = 2000 / 4000 / 8000) have **no homologous 4-knot curve** with those x-values in the 820.3 calibration tail (byte search). They are marked not comparable.
+
+The effect column is from the **E46 MK60 818.3 (M3)** disassembly and isolated-function emulation, with the road-wheel angle at `0x400950` held fixed (the steering-ratio path `steer_ratio_convert` @0x25062 is not varied). Whether 820.3 uses each homologous table in identical formulas was not re-traced; the value match and the T416 / T36E relations above are the evidence of the same calibration roles.
+
+### Headline numbers (FACT, dataset 10 (BAUART_MK60 = csl (value 10)) on M3/ZCP; same slot, BAUART_MK60 not read on 820.3)
+
+`v_ch = √(32·A·B)/100` km/h is the closed-form unit used in the earlier 818.3 write-up of `r_ref_eval` @0x29606.
+
+| Cell | 818.3 addr | M3 stock | ZCP | 820.3 addr | non-M (same slot, BAUART_MK60 not read) | non-M − M3 | Notes |
+|---|---|---|---|---|---|---|---|
+| T0 | 0x3E888 | 38 | 37 | 0x3E7B8 | 38 | 0 | 820.3 table base 0x3E7A4 |
+| A | 0x3E8A4 | 1846 | 1845 | 0x3E7D6 | 1842 | -4 | 820.3 table base 0x3E7C2 |
+| B | 0x3E8C0 | 1565 | 2400 | 0x3E7F4 | 2179 | 614 | 820.3 table base 0x3E7E0 |
+| T3 | 0x3E8DC | 1846 | 1845 | 0x3E812 | 1842 | -4 | 820.3 table base 0x3E7FE |
+| T4 | 0x3E8F8 | 131 | 201 | 0x3E830 | 182 | 51 | 820.3 table base 0x3E81C |
+| T36E | 0x3D382 | 8024 | 12297 | 0x3D44C | 11146 | 3122 | 820.3 table base 0x3D438 |
+| T38A | 0x3D39E | 20706 | 25306 | 0x3D47A | 18712 | -1994 | 820.3 table base 0x3D466 |
+| T3A6 | 0x3D3BA | 11519 | 14086 | 0x3D498 | 10434 | -1085 | 820.3 table base 0x3D484 |
+| T3C2 | 0x3D3D6 | 277 | 325 | 0x3D4B6 | 359 | 82 | 820.3 table base 0x3D4A2 |
+| T416 | 0x3D42A | 1806 | 1178 | 0x3D510 | 1297 | -509 | 820.3 table base 0x3D4FC |
+| T486 | 0x3D49A | 314 | 316 | 0x3D588 | 302 | -12 | 820.3 table base 0x3D574 |
+| T4A2 | 0x3D4B6 | 321 | 322 | 0x3D5A6 | 304 | -17 | 820.3 table base 0x3D592 |
+| T54A | 0x3D55E | -14816 | -14492 | 0x3D65A | -14870 | -54 | 820.3 table base 0x3D646 |
+| T566 | 0x3D57A | 6316 | 5076 | 0x3D678 | 6982 | 666 | 820.3 table base 0x3D664 |
+| T582 | 0x3D596 | 14719 | 15032 | 0x3D696 | 14600 | -119 | 820.3 table base 0x3D682 |
+| T59E | 0x3D5B2 | 8828 | 8860 | 0x3D6B4 | 8785 | -43 | 820.3 table base 0x3D6A0 |
+| T5BA | 0x3D5CE | 3078 | 2897 | 0x3D6D2 | 4409 | 1331 | 820.3 table base 0x3D6BE |
+| T5D6 | 0x3D5EA | 10623 | 13222 | 0x3D6F0 | 9612 | -1011 | 820.3 table base 0x3D6DC |
+| T5F2 | 0x3D606 | 1062 | 1322 | 0x3D70E | 961 | -101 | 820.3 table base 0x3D6FA |
+| T60E | 0x3D622 | 10206 | 10390 | 0x3D72C | 10196 | -10 | 820.3 table base 0x3D718 |
+| T62A | 0x3D63E | 14814 | 15074 | 0x3D74A | 10465 | -4349 | 820.3 table base 0x3D736 |
+| T646 | 0x3D65A | 2749 | 2739 | 0x3D768 | 2332 | -417 | 820.3 table base 0x3D754 |
+| T67E | 0x3D692 | 17850 | 17854 | 0x3D7A4 | 17854 | 4 | 820.3 table base 0x3D790 |
+| T69A | 0x3D6AE | 11771 | 11814 | 0x3D7C2 | 11713 | -58 | 820.3 table base 0x3D7AE |
+| T6B6 | 0x3D6CA | 967 | 1132 | 0x3D7E0 | 1253 | 286 | 820.3 table base 0x3D7CC |
+| T6D2 | 0x3D6E6 | -3641 | -3789 | 0x3D7FE | -3053 | 588 | 820.3 table base 0x3D7EA |
+| T6EE | 0x3D702 | 14719 | 15032 | 0x3D81C | 14600 | -119 | 820.3 table base 0x3D808 |
+| C74A p0 | 0x3D79A | 0 | 6380 | — | not comparable | — | no homologous 4-knot y-curve with x=2000/4000/8000/20000 was found in the 820.3 dump (FACT, byte search of the calibration tail) |
+| C74A p1 | 0x3D79C | 0 | 6380 | — | not comparable | — | no homologous 4-knot y-curve with x=2000/4000/8000/20000 was found in the 820.3 dump (FACT, byte search of the calibration tail) |
+| C74A p2 | 0x3D79E | 0 | 4969 | — | not comparable | — | no homologous 4-knot y-curve with x=2000/4000/8000/20000 was found in the 820.3 dump (FACT, byte search of the calibration tail) |
+| check word | 0x3FCE4 | 1160237158 | 3437550423 | — | not comparable | — | different image, different storage; integrity only |
+
+Characteristic speed from A and B at index 10 (BAUART_MK60 = csl (value 10) on M3/ZCP; same slot, BAUART_MK60 not read on 820.3): M3 stock `v_ch` = 96.15 km/h; ZCP = 119.04 km/h; 820.3 non-M = 113.33 km/h (FACT arithmetic; km/h scaling as in the 818.3 r_ref write-up).
+
+**What stands out**
+
+- **B** (the `v_ch` term): M3 1565, ZCP 2400, non-M (same slot, BAUART_MK60 not read) **2179**. Same-index non-M sits between stock M3 and ZCP, closer to ZCP than to stock M3 (+614 vs the ZCP’s +835). T4, T36E and T416 move with B on all three images (T4 131 / 201 / 182; T416 1806 / 1178 / 1297).
+- **T5D6**, the dominant dynamic-reference gain on 818.3, does **not** follow that pattern: M3 10623, ZCP 13222, non-M (same slot, BAUART_MK60 not read) **9612** (below stock M3, not between M3 and ZCP).
+- **T62A** is also far from both M3 and ZCP at index 10 (BAUART_MK60 = csl (value 10) on M3/ZCP; same slot, BAUART_MK60 not read on 820.3) (14814 / 15074 / **10465**).
+- **A** and **T3** barely move (1846 / 1845 / 1842).
+- On B, and on most other tables, the shared slots 0–3 and 5–9 are the same numbers as stock M3; the 820.3 difference is concentrated in slots 4 and 10–14. A non-M car whose coded `k_ds` landed in a shared slot would therefore not show the index-10 B=2179 figure.
+
+### B, T5D6, T416 and T36E — full columns (FACT)
+
+Index 10 (BAUART_MK60 = csl (value 10) on M3/ZCP; same slot, BAUART_MK60 not read on 820.3) is marked with `*`. 818.3 / 817.3 stop at index 13; 820.3 has index 14.
+
+**B**
+
+| idx | 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10* | 11 | 12 | 13 | 14 |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| M3 818.3 `0x3E8AC` | 1591 | 1726 | 1591 | 1993 | 2053 | 1343 | 1548 | 1973 | 1548 | 1655 | **1565** | 1557 | 1673 | 1833 | — |
+| ZCP 817.3 `0x3EF00` | 1591 | 1726 | 1591 | 1993 | 2053 | 1343 | 1548 | 1973 | 1548 | 1655 | **2400** | 1557 | 1673 | 1833 | — |
+| non-M 820.3 `0x3E7E0` | 1591 | 1726 | 1591 | 1993 | 1712 | 1343 | 1548 | 1973 | 1548 | 1655 | **2179** | 2302 | 2608 | 2427 | 1411 |
+
+**T5D6** (820.3 base `0x3D6DC`)
+
+| idx | 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10* | 11 | 12 | 13 | 14 |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| M3 | 8641 | 8602 | 8641 | 8864 | 10509 | 9434 | 9037 | 9572 | 9037 | 8962 | **10623** | 12999 | 13091 | 12233 | — |
+| ZCP | 8641 | 8602 | 8641 | 8864 | 10509 | 9434 | 9037 | 9572 | 9037 | 8962 | **13222** | 12999 | 13091 | 12233 | — |
+| non-M | 8641 | 8602 | 8641 | 8864 | 13140 | 9434 | 9037 | 9572 | 9037 | 8962 | **9612** | 10592 | 11253 | 9598 | 8632 |
+
+**T416** and **T36E** at index 10 (BAUART_MK60 = csl (value 10) on M3/ZCP; same slot, BAUART_MK60 not read on 820.3): M3 1806 / 8024, ZCP 1178 / 12297, non-M 1297 / 11146 (full columns for T416 and T36E follow the same pattern: shared slots 0–3 and 5–9 match stock M3; index 10 (BAUART_MK60 = csl (value 10) on M3/ZCP; same slot, BAUART_MK60 not read on 820.3) differs).
+
+### Sign of an increase, steering ratio held fixed
+
+Road-wheel angle is held fixed. The **effect** column is one plain sentence a driver or tuner can read. Addresses, function names, and the 17-tick / dynamic-vs-static caveat are in the CSV `effect_detail` column, not here. Runs were at 0.3 / 0.6 / 0.9 g.
+
+| Cell | If the cell increases (steering held fixed) |
+|---|---|
+| T0 | Higher = a slightly larger yaw estimate from the wheel-speed sensors; no evidenced effect on when DSC intervenes. |
+| A | Higher = the yaw model expects less rotation (lower reference yaw), so oversteer looks later and understeer earlier in that model. The ZCP change is only one count (1846→1845), so the practical effect is tiny. |
+| B | Higher = the yaw model expects more rotation (higher reference yaw), so oversteer intervention comes later and understeer earlier in that model; the gap vs stock is large by about 0.6 g and grows with speed. |
+| T3 | Higher = a lower second yaw estimate (the length term); no evidenced effect on when DSC intervenes. |
+| T4 | Higher = that second yaw estimate takes less account of lateral g; no evidenced effect on when DSC intervenes. |
+| T36E | Higher = DSC steps in earlier when the car is already sliding sideways at a rising rate. |
+| T38A | No evidenced direct effect on when DSC intervenes (feeds a learned left/right factor that may or may not get stored). |
+| T3A6 | No evidenced direct effect on when DSC intervenes (feeds that same learned left/right factor; direction depends on steering sign). |
+| T3C2 | No evidenced direct effect on when DSC intervenes (feeds that same learned left/right factor; higher would raise the estimate if it were stored). |
+| T416 | Higher = the separate steer-residual trigger fires later / harder (14.41–100 km/h, seen at 0.3–0.9 g). |
+| T486 | Higher = a slightly different front wheel-speed yaw estimate; no evidenced effect on when DSC intervenes. |
+| T4A2 | Higher = a slightly different rear wheel-speed yaw estimate; no evidenced effect on when DSC intervenes. |
+| T54A | Higher = later oversteer / earlier understeer intervention (0.3–0.9 g steady), by raising the live yaw reference. |
+| T566 | Higher = earlier oversteer intervention at about 0.9 g; no evidenced steady effect at 0.3–0.6 g. |
+| T582 | Higher = earlier oversteer / later understeer intervention (0.3–0.9 g steady), by lowering the live yaw reference. |
+| T59E | Direction of any intervention effect is not evidenced (small, and the sign is not consistent). |
+| T5BA | Direction of any intervention effect is not evidenced (no change in any test run). |
+| T5D6 | Higher = later oversteer / earlier understeer intervention (0.3–0.9 g steady), by raising the live yaw reference. This is the main lever. One sign flip at 180 km/h, 0.9 g. |
+| T5F2 | No evidenced effect on steady intervention; in transients, higher values raised the live yaw reference (later oversteer in those transients). |
+| T60E | No evidenced effect on steady intervention; in transients, higher values raised the live yaw reference (later oversteer in those transients). |
+| T62A | Higher = earlier oversteer / later understeer intervention in almost every 0.3–0.9 g steady point (one exception at 140 km/h, 0.6 g). |
+| T646 | Higher = later oversteer / earlier understeer intervention in almost every 0.3–0.9 g steady point (one exception at 140 km/h, 0.6 g). |
+| T67E | Direction of any intervention effect is not evidenced (no change in any test run). |
+| T69A | Direction of any intervention effect is not evidenced (small, and the sign is not consistent). |
+| T6B6 | Direction of any intervention effect is not evidenced (no change in any test run). |
+| T6D2 | Higher = later oversteer / earlier understeer intervention in almost every 0.3–0.9 g steady point (one exception at 180 km/h, 0.6 g). Generally works against T5D6 at high speed. |
+| T6EE | Direction of any intervention effect is not evidenced (no change in any test run). |
+| C74A p0 | No evidenced effect on steady intervention; large transient-only effect at 20 km/h. |
+| C74A p1 | No evidenced effect on steady intervention; in 40–60 km/h transients, higher values lowered the live yaw reference (earlier oversteer during turn-in [I]). |
+| C74A p2 | No evidenced effect on steady intervention; in 80–100 km/h transients, higher values lowered the live yaw reference (earlier oversteer during turn-in [I]). |
+| Check word | No effect on intervention (checksum only). |
+
+A note on A and B, because v2 was misleading: both **do** change the yaw model (higher B raises the reference yaw; higher A lowers it). That is the shift used in the earlier intervention-gap vs stock work, which was large by about 0.6 g. Isolated emulation also found that A and B only *seed* the live dynamic reference for 17 ticks, so they do not by themselves hold the steady live threshold. Those two facts are not in conflict. v2 led with only the second and looked like a contradiction. Detail is in `effect_detail`.
+
+The plain effect line, the technical detail, and the 820.3 addresses are in [e46_mk60_zcp_edit_list_vs_nonm.csv](e46_mk60_zcp_edit_list_vs_nonm.csv). No onset-versus-speed chart is included for the non-M image: 820.3 was not emulated, and 818.3 addresses do not apply to that build.
