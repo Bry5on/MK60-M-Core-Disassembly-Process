@@ -1,6 +1,6 @@
 # E46 MK60 flash programmability and the SGFM flash module
 
-Hand-written note (2026-11-21; updated 2026-11-29). Companion to `e46_m3_mk60_kline_access_and_flash.md`,
+Hand-written note (2026-11-21; updated 2026-12-02). Companion to `e46_m3_mk60_kline_access_and_flash.md`,
 `e46_m3_mk60_image_check_word.md`, `e46_m3_non_zcp_mk60_image.md`, `nonm_mk60_image.md` and
 `zcp_mk60_image.md`. Addresses are from the 818.3 non-ZCP image unless a twin is named. This is a
 description of what the three E46 application images contain and do not contain; it is not a
@@ -196,9 +196,118 @@ OnCE), heavy top-edge valve lands, and crystal pads.
 **Pod:** M·CORE OnCE is a JTAG TAP. Suitable pods are NXP/Motorola **MMC14EBDI02**
 or Lauterbach TRACE32 M·CORE — not P&E Micro. Once pads are buzzed, the first
 read-only goals are IDCODE and the SGFM security/status words (no erase/program).
+The catalog sequence for that IDCODE check is the subsection below; it stays on
+the top-level TAP and does not enable OnCE.
 
 No K-line / mfg-exec work has driven TCK/TMS/TDI/TDO/TRST, so there is still no
 hardware confirmation of which pad is which.
+
+**MCU marking caveat (board photos 2026-11-29):** The 81x.3 family is not one MCU
+die. Confirmed markings: non-M 811.3 = `SC550038MFU33`; 813.3 = `SC550037MFU33`.
+The 818.3 (M3) MCU part number is **not yet confirmed from a clear photo** — do not
+cite an earlier bad OCR. Companion ASIC (`990-9377.1D` family) and power FET
+(`F1404S`) match between 813.3 and 818.3. At photo resolution the board layout (two
+large QFPs, crystal by the MCU, connector filter strip) looks the same, so this hunt
+order applies to both; small DNP pads are not yet resolved.
+
+**DNP / photo targets still needed — still [open]:** To find an unstuffed OnCE or
+spare serial footprint, shoot both boards in the same orientation (connector along
+the top), then crop:
+1. the **connector filter strip**
+2. the area around the **MCU crystal / left pin row**
+
+Empty 0603/0805 spots are easy to invent from rotated or debris-lit shots, so those
+two crops are the gate before claiming a DNP debug header.
+
+**MMC2114 package pin numbers (reference only) [C]:** From MMC2114/D Rev.1
+Table 3-1 (same manual already cited for the 14-pin connector). These are the
+public MMC2114 LQFP pin numbers — **not** a verified map of the Temic/ATE
+`SC5500xx` package on the MK60 board. Use them only as an orientation hint for
+which MCU edge to buzz first; continuity from the MCU ball/pin to the via is still
+required.
+
+| Signal | 144-pin LQFP | 100-pin LQFP |
+|--------|--------------|--------------|
+| TCLK | 130 | 92 |
+| TDI | 133 | 93 |
+| TDO | 135 | 94 |
+| TMS | 138 | 95 |
+| TRST | 142 | 98 |
+| DE | 143 | 99 |
+| RESET (system) | 118 | 83 |
+
+On the 144-pin part the OnCE pins are **interleaved with address lines** (not a
+contiguous block). On the 100-pin part they cluster at 92–99 with DE/TRST at the
+end. Either way the datasheet places this group on the package edge toward Pin 1 /
+the crystal side on typical layouts — matching the left-edge hunt order above.
+
+**First read-only TAP checks (catalog MMC2114 reference) [C]:** This subsection
+is MMC2114/D Rev.1 (April 2002) only — Section 22 and Appendix A.4.2, same
+manual as the connector and Table 3-1. The board MCU is the Temic/ATE
+`SC5500xx` family already noted above (the 818.3 marking is still unconfirmed
+from a clear photo). That is a custom mask, separate from a catalog MMC2114.
+A live IDCODE value and any enable quirk on this board can differ from the
+catalog text. Continuity from the MCU pin to the via is still required before
+any TAP attach.
+
+After a top-level TAP reset, IDCODE is the default instruction in the
+instruction register (§22.5.2, pp. 568–569). Table 22-1 encodes it as IR `0001`.
+The instruction selects the 32-bit IDCODE register as the shift path between
+TDI and TDO. The register follows IEEE 1149.1: on the rising edge of TCLK
+after capture-DR, the least significant bit is captured as 1, so the first
+bit shifted out is 1. (Bypass, IR `1111`, captures 0 in that same position.)
+
+Figure 22-3 (p. 571) names the fields. The manual text does not give one fixed
+32-bit hex IDCODE word, so this note does not record one:
+
+| Bits | Field (Fig 22-3 / §22.6) |
+|------|--------------------------|
+| 31–28 | Version number (part revision number): the lower four bits of the PRN in the chip configuration module |
+| 27–22 | Design center: Motorola Microcontroller Division |
+| 21–12 | Device number (part identification number). Bits 19–12 match the PIN in the chip configuration module |
+| 11–1 | Reduced JEDEC ID for Motorola (JEDEC publication 106-A; IEEE 1149.1 chapter 11) |
+| 0 | Distinguishes this register as the JTAG IDCODE register rather than Bypass |
+
+§22.2 (p. 561) describes two TAPs. At power-up only the top-level TAP is
+visible: boundary-scan register, IDCODE register, and bypass. The low-level
+OnCE TAP (CPU and debugger registers) is enabled in either of two ways:
+
+1. Assert DE (logic 0) for two TCLK cycles while TRST is negated, with the
+   top-level TAP in test-logic-reset (§22.2). §22.3.6 (p. 565) says the same
+   input held low for at least two TCLK rising edges, with POR/TRST not
+   asserted, and notes that using DE to enable OnCE outside reset can also
+   be seen as a debug request.
+2. Shift `ENABLE_MCU_ONCE` (IR `0011` / `0x3`, Table 22-1) into the top-level
+   instruction register and pass through update-IR (§22.2). A.4.2 also says
+   to return to run-test/idle after update-IR.
+
+While OnCE is enabled, the top-level TAP connects OnCE TDO to the TDO pin and
+stays in run-test/idle until TRST is asserted (§22.5.4, pp. 569–570). §22.2
+also says the top-level TAP stays disabled until TRST (logic 0) or a power
+cycle. The catalog read-only check is a TAP reset, then the default IDCODE
+shift. That check does not assert DE and does not shift `ENABLE_MCU_ONCE`.
+
+Appendix A.4.2 (pp. 651–652): when FLASH security is enabled, OnCE access is
+blocked in such a way that JTAG boundary scan stays usable. The same appendix
+says the top-level TAP active at boot provides boundary scan and access to
+the ID register. A.4.2 names boundary scan as the feature that stays usable
+with security enabled; it does not give a separate secured-part IDCODE
+result. None of this is a measurement from this board. If security is already
+enabled, the documented lockout recovery is a complete on-chip FLASH erase,
+including the configuration field, before security clears on the next reset
+or power-up.
+That erase destroys the array. It stays off the next-step list. (Section 7
+already records the same mechanism as destructive.)
+
+**Next hardware steps, in this order:**
+
+1. DNP crops if available: connector filter strip, and the MCU crystal / left
+   pin row.
+2. Power-off continuity in the hunt order above. The Table 3-1 pins are only
+   an edge hint for where to buzz first.
+3. Read-only IDCODE only after those pads are buzzed. No erase, no program,
+   and no write probe. SGFM security/status words stay a later read, and only
+   after OnCE is actually reached.
 
 ## Open questions
 - [x] SS4 elevate (`0x10A1`) on the 818.3 spare, 2026-11-26. The following elevated halfword
