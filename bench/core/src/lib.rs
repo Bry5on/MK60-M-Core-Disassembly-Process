@@ -8,6 +8,7 @@
 pub mod bridge;
 pub mod ftdi;
 pub mod kwp;
+pub mod masm;
 pub mod mk60can;
 pub mod ops;
 pub mod proto;

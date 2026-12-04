@@ -52,6 +52,24 @@ struct Cli {
     cmd: Cmd,
 }
 
+/// `mfg-loop --data` selector; maps 1:1 to `ops::LoopData` so the CLI shares the GUI's consumer + fault
+/// policy (save stops on a fault to keep the dump contiguous; sweep/none skip faults).
+#[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum DataMode {
+    Save,
+    Sweep,
+    None,
+}
+impl DataMode {
+    fn to_loop_data(self) -> ops::LoopData {
+        match self {
+            DataMode::Save => ops::LoopData::SaveBin,
+            DataMode::Sweep => ops::LoopData::Sweep,
+            DataMode::None => ops::LoopData::None,
+        }
+    }
+}
+
 #[derive(Subcommand)]
 enum Cmd {
     /// Ping the dongle, print firmware/board info
@@ -123,6 +141,29 @@ enum Cmd {
     /// run.
     #[command(name = "mfg-end-session")]
     MfgEndSession,
+    /// mfg raw: enter the session, optionally raise to level 3 (--raise), then send ONE arbitrary framed
+    /// mfg command and print the tagged reply. BYTES = class + sub + params as hex (the tool appends len +
+    /// checksum), e.g. `mfg-raw "A0 31"` = class 0xA0 sub '1' (session info). For empirically probing the
+    /// protocol. Read-only unless the payload writes; a command that hangs the module needs a KL30 cycle.
+    #[command(name = "mfg-raw")]
+    MfgRaw {
+        /// Payload as hex bytes: class, sub, params. e.g. "A0 31" (0xA0 '1'); sub/params are usually ASCII ('1' = 0x31).
+        bytes: String,
+        /// Raise to level 3 (A3 '3' "16") before sending - needed for level-gated classes (0xA4/0xA5/0xA6).
+        #[arg(long)]
+        raise: bool,
+        #[arg(long, default_value_t = 500)]
+        off_ms: u64,
+        #[arg(long, default_value_t = 10000)]
+        threshold_mv: u16,
+        #[arg(long, default_value_t = 40)]
+        first_delay: u64,
+        #[arg(long, default_value_t = 4)]
+        attempts: u64,
+        /// Keep the mfg session live for reuse (skip the next knock); power down with `mfg-end-session`.
+        #[arg(long)]
+        keep_alive: bool,
+    },
     /// mfg mmio-sweep: read a RANGE of MMIO addresses (--start..=--end, stride --step) as --width reads in
     /// ONE reused session - one ignition knock for the whole range. One compact line per address + a mapped
     /// summary. Stops on a hang (KL30 to recover, resume from the next address). Hunts the flash controller.
@@ -185,6 +226,100 @@ enum Cmd {
         #[arg(long)]
         auto_ign: bool,
     },
+    /// mfg exec-routine: upload and run an ARBITRARY M-CORE routine via the 0xA6 K/L/K/O exec path. By default
+    /// (mailbox setup on) the host discovers the routine's mailbox, passes its address in r5, fills the derived
+    /// data-buffer bounds, runs it, and reads the mailbox back (STATUS/COUNT/PSR + COUNT data bytes). The
+    /// routine is M-CORE assembly (--asm) or raw hex (--routine) and MUST end in `jmp r15` (00 CF). Pass
+    /// --no-mailbox-setup to run it raw (no setup, no read-back - inspect memory yourself). Arbitrary code at
+    /// the 'O' handler's privilege - a bad routine can HANG the module (KL30 power cycle to recover).
+    #[command(name = "mfg-exec-routine")]
+    MfgExecRoutine {
+        /// Routine as M-CORE assembly: statements separated by newline or `;`, `#` starts a comment.
+        /// Assembled locally; single line is fine, e.g. --asm "mfcr r1, ss4; bgeni r5, 0x16; jmp r15".
+        #[arg(long)]
+        asm: Option<String>,
+        /// Routine as M-CORE assembly read from a file. Exactly one of --asm / --asm-file / --routine required.
+        #[arg(long)]
+        asm_file: Option<String>,
+        /// Routine as raw machine code: space-separated hex bytes, big-endian M-CORE (e.g. "10 A1 ... 00 CF").
+        #[arg(long)]
+        routine: Option<String>,
+        /// Run the routine RAW: skip mailbox setup (no r5=MBOX, no derived data buffer, no read-back) - you
+        /// inspect memory yourself. Default off (mailbox setup on).
+        #[arg(long)]
+        no_mailbox_setup: bool,
+        /// Mailbox args: comma-separated 0x-hex words -> arg0..arg3 (MBOX+0x00..0x0F), read by the routine
+        /// from (r5,0)/(r5,4)/(r5,8)/(r5,12). 0-4 words; ignored with --no-mailbox-setup.
+        #[arg(long)]
+        args: Option<String>,
+        #[arg(long, default_value_t = 500)]
+        off_ms: u64,
+        #[arg(long, default_value_t = 10000)]
+        threshold_mv: u16,
+        #[arg(long, default_value_t = 40)]
+        first_delay: u64,
+        #[arg(long, default_value_t = 4)]
+        attempts: u64,
+        /// Keep the mfg session live and reuse it (skip the ignition knock when a session is already up).
+        #[arg(long)]
+        keep_alive: bool,
+        /// Log the full per-frame K/L/K/O staging transcript (each frame + reply) instead of the one-line
+        /// summary. For debugging a stage failure; off by default.
+        #[arg(long)]
+        verbose: bool,
+    },
+    /// mfg-loop: re-exec a SELF-ADVANCING routine (arg0 = cursor, arg1 = end) over a range via the 0xA6 exec
+    /// loop, draining each pass with the shared consumer for --data. save = collect and write --out (STOPS
+    /// on a fault to keep the dump contiguous); sweep = log addr=value per 16-bit sample (SKIPS faults);
+    /// none = per-pass status only (skips faults). A hang stops + reports where to resume. Same mailbox
+    /// contract and shared logic as the GUI Loop mode.
+    #[command(name = "mfg-loop")]
+    MfgLoop {
+        /// Routine as M-CORE assembly (newline/';'-separated, '#' = comment).
+        #[arg(long)]
+        asm: Option<String>,
+        /// Routine as M-CORE assembly read from a file. Exactly one of --asm / --asm-file / --routine.
+        #[arg(long)]
+        asm_file: Option<String>,
+        /// Routine as raw hex bytes, big-endian M-CORE.
+        #[arg(long)]
+        routine: Option<String>,
+        /// Mailbox args: comma-separated 0x-hex words -> arg0..arg3. arg0 = initial cursor, arg1 = end
+        /// (inclusive), arg2 = stride (sweep), arg3 = extra (e.g. SS0 gate). Needs at least arg0 and arg1.
+        #[arg(long)]
+        args: Option<String>,
+        /// What to do with each pass's data buffer.
+        #[arg(long, value_enum, default_value_t = DataMode::Save)]
+        data: DataMode,
+        /// Output file for `--data save`.
+        #[arg(long, default_value = "loopdata.bin")]
+        out: String,
+        #[arg(long, default_value_t = 500)]
+        off_ms: u64,
+        #[arg(long, default_value_t = 10000)]
+        threshold_mv: u16,
+        #[arg(long, default_value_t = 40)]
+        first_delay: u64,
+        #[arg(long, default_value_t = 4)]
+        attempts: u64,
+        /// Keep the mfg session live and reuse it (skip the ignition knock when a session is already up).
+        #[arg(long)]
+        keep_alive: bool,
+    },
+    /// Assemble M-CORE assembly to hex bytes (offline; no device). The local assembler behind
+    /// `mfg-exec-routine --asm`; also the primitive the masm-bless Ghidra harness uses.
+    #[command(name = "masm")]
+    Masm {
+        /// Assembly source (statements separated by newline or ';', '#' = comment).
+        #[arg(long)]
+        asm: Option<String>,
+        /// Assembly source read from a file.
+        #[arg(long)]
+        asm_file: Option<String>,
+        /// Also write the raw bytes to this file.
+        #[arg(long)]
+        out: Option<String>,
+    },
 }
 
 fn parse_hex32(s: &str) -> Result<u32, std::num::ParseIntError> {
@@ -195,6 +330,21 @@ fn parse_hex16(s: &str) -> Result<u16, std::num::ParseIntError> {
 }
 fn main() -> Result<()> {
     let cli = Cli::parse();
+    // Offline commands that need no device.
+    if let Cmd::Masm { asm, asm_file, out } = &cli.cmd {
+        let src = match (asm, asm_file) {
+            (Some(a), None) => a.clone(),
+            (None, Some(p)) => std::fs::read_to_string(p)?,
+            (Some(_), Some(_)) => anyhow::bail!("pass --asm OR --asm-file, not both"),
+            (None, None) => anyhow::bail!("pass --asm \"<assembly>\" or --asm-file <path>"),
+        };
+        let code = e46_mk60_tool_core::masm::assemble(&src).map_err(|e| anyhow::anyhow!("assembly error: {e}"))?;
+        println!("{}", code.iter().map(|b| format!("{b:02X}")).collect::<Vec<_>>().join(" "));
+        if let Some(p) = out {
+            std::fs::write(p, &code)?;
+        }
+        return Ok(());
+    }
     let mut br = Bridge::open_kind(cli.port.as_deref(), cli.baud, cli.link.into())?;
     let cable = cli.link == Link::Kdcan; // cable mfg ops auto-respond to the ignition edge by default
     // External-ignition-edge entry: the cable always edge-triggers; the Gauge.S does so only with --on-car
@@ -246,6 +396,11 @@ fn main() -> Result<()> {
         Cmd::MfgEndSession => {
             ops::mfg_end_session(&mut br, &mut log)?
         }
+        Cmd::MfgRaw { bytes, raise, off_ms, threshold_mv, first_delay, attempts, keep_alive } => {
+            ops::set_keep_session_alive(keep_alive);
+            let payload = ops::parse_hex_bytes(&bytes).map_err(anyhow::Error::msg)?;
+            ops::mfg_raw(&mut br, off_ms, threshold_mv, first_delay, attempts, b'0', 4800, 1, ext_edge, &payload, raise, &mut log)?
+        }
         Cmd::MfgMmioSweep { start, end, step, width, fast, off_ms, threshold_mv, first_delay, attempts } => {
             ops::mfg_mmio_sweep(&mut br, off_ms, threshold_mv, first_delay, attempts, b'0', 4800, 1, ext_edge, start, end, step, width, fast, &mut log)?
         }
@@ -260,7 +415,54 @@ fn main() -> Result<()> {
             std::fs::write(&out, &data)?;
             log(Event::Log(format!("wrote {} bytes to {out}", data.len())));
         }
+        Cmd::MfgExecRoutine { asm, asm_file, routine, no_mailbox_setup, args, off_ms, threshold_mv, first_delay, attempts, keep_alive, verbose } => {
+            let asm_src = match asm_file {
+                Some(ref p) => Some(std::fs::read_to_string(p)?),
+                None => asm,
+            };
+            let code = match (asm_src, routine) {
+                (Some(a), None) => e46_mk60_tool_core::masm::assemble(&a)
+                    .map_err(|e| anyhow::anyhow!("assembly error: {e}"))?,
+                (None, Some(r)) => ops::parse_hex_bytes(&e46_mk60_tool_core::masm::strip_comments(&r)).map_err(anyhow::Error::msg)?,
+                (Some(_), Some(_)) => anyhow::bail!("pass --asm/--asm-file OR --routine, not both"),
+                (None, None) => anyhow::bail!("pass --asm \"<assembly>\", --asm-file <path>, or --routine \"<hex>\""),
+            };
+            let arg_words = match args {
+                Some(ref s) => ops::parse_arg_words(s).map_err(|e| anyhow::anyhow!("--args: {e}"))?,
+                None => Vec::new(),
+            };
+            ops::set_keep_session_alive(keep_alive);
+            ops::mfg_exec_routine(&mut br, off_ms, threshold_mv, first_delay, attempts, b'0', 4800, 1, ext_edge, &code, no_mailbox_setup, &arg_words, verbose, &mut log)?
+        }
+        Cmd::MfgLoop { asm, asm_file, routine, args, data, out, off_ms, threshold_mv, first_delay, attempts, keep_alive } => {
+            let asm_src = match asm_file {
+                Some(ref p) => Some(std::fs::read_to_string(p)?),
+                None => asm,
+            };
+            let code = match (asm_src, routine) {
+                (Some(a), None) => e46_mk60_tool_core::masm::assemble(&a).map_err(|e| anyhow::anyhow!("assembly error: {e}"))?,
+                (None, Some(r)) => ops::parse_hex_bytes(&e46_mk60_tool_core::masm::strip_comments(&r)).map_err(anyhow::Error::msg)?,
+                (Some(_), Some(_)) => anyhow::bail!("pass --asm/--asm-file OR --routine, not both"),
+                (None, None) => anyhow::bail!("pass --asm \"<assembly>\", --asm-file <path>, or --routine \"<hex>\""),
+            };
+            let arg_words = match args {
+                Some(ref s) => ops::parse_arg_words(s).map_err(|e| anyhow::anyhow!("--args: {e}"))?,
+                None => Vec::new(),
+            };
+            ops::set_keep_session_alive(keep_alive);
+            // Shared with the GUI: one entry point owns the save/sweep/none consumer + its fault policy.
+            let bytes = ops::mfg_loop_run(&mut br, off_ms, threshold_mv, first_delay, attempts, b'0', 4800, 1, ext_edge, &code, &arg_words, data.to_loop_data(), &mut log)?;
+            if matches!(data, DataMode::Save) {
+                if bytes.is_empty() {
+                    log(Event::Log("dump produced no data - nothing to save.".into()));
+                } else {
+                    std::fs::write(&out, &bytes)?;
+                    log(Event::Log(format!("wrote {} bytes to {out}", bytes.len())));
+                }
+            }
+        }
         Cmd::DumpNvm => ops::dump_nvm(&mut br, &mut log)?,
+        Cmd::Masm { .. } => unreachable!("masm is handled offline before the bridge opens"),
     }
     Ok(())
 }

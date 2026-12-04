@@ -16,6 +16,7 @@ mod flash;
 
 use eframe::egui;
 use e46_mk60_tool_core::bridge::{Bridge, Info, LinkKind};
+use e46_mk60_tool_core::masm;
 use e46_mk60_tool_core::ops::{self, Event};
 use serialport::SerialPortType;
 use std::collections::BTreeMap;
@@ -59,6 +60,8 @@ enum Action {
     AdcRead,
     MfgMmioRead,
     MfgMmioSweep,
+    MfgExecRoutine,
+    MfgLoopExec,
     MfgEndSession,
     MfgDump,
     DumpNvm,
@@ -91,6 +94,10 @@ enum Msg {
     /// The keepalive session worker exited (channel closed or bus error); carries any error.
     KeepaliveEnded(Result<(), String>),
 }
+
+/// The Loop Data selector. Reuses the core `LoopData` so the GUI and CLI share one enum and one
+/// consumer+fault-policy implementation (`ops::mfg_loop_run`) - no duplicated logic.
+use e46_mk60_tool_core::ops::LoopData as LoopSink;
 
 #[derive(Default)]
 struct CanRow {
@@ -191,6 +198,12 @@ struct App {
     mmio_sweep_end: String,   // mfg mmio-sweep: last address (hex, inclusive)
     mmio_sweep_step: String,  // mfg mmio-sweep: address stride (hex; blank = width)
     mmio_sweep_fast: bool,    // mfg mmio-sweep: fast 0xA4 byte read (no exec stub), byte-width only
+    exec_routine: String,     // mfg exec-routine: routine source - M-CORE assembly or raw hex (auto-detected)
+    exec_no_mailbox: bool,    // mfg exec: skip mailbox setup (no r5=MBOX, no data buffer, no read-back) - raw exec
+    exec_verbose: bool,       // mfg exec (single): log the full per-frame K/L/K/O staging transcript
+    exec_loop: bool,          // mfg exec: Loop mode - re-exec a self-advancing routine until DONE
+    exec_loop_sink: LoopSink, // loop consumer: what to do with each pass's data buffer
+    exec_args: String,        // mfg exec Loop: hex arg words - LO, HI (START/END auto-derived; optional 3rd/4th override)
     scan_ms: String, // duration (ms) for Sniff + Wake-decode
     nvm_restore_base: String, // base address for "Restore NVM from file"
     truncated_dump: bool, // Dump Binary: stop at the data top (skip the erased 0xFF tail) instead of the full window
@@ -261,6 +274,59 @@ impl Default for App {
             mmio_sweep_end: "0x00EF8F00".into(),
             mmio_sweep_step: "0x100".into(),
             mmio_sweep_fast: false,
+            // default routine = a mailbox routine scaffold. mfg exec (mailbox setup on) prepends `r5 = MBOX`,
+            // so this runs with r5 = the mailbox: it elevates via the SS4 gate, loads the args, sets up the
+            // STATUS/COUNT outputs, leaves the main logic as a `<Fill me in>` placeholder, then de-elevates.
+            exec_routine: "# ---- Mailbox address computed by host, stored in r5. ----\n\
+                           \n\
+                           # ---- Elevate via the mfcr-ss4 gate and check for supervisor mode, retrying if necessary. ----\n\
+                           movi   r14, 3            # Retry count\n\
+                           elevate:\n\
+                           mfcr   r1, ss4           # user fault -> vec-5 gate (0x10A1) -> EPSR.S set, stepped over; r1 := 1\n\
+                           mfcr   r1, psr           # read PSR (supervisor now, if the gate fired)\n\
+                           st.w   r1, (r5, 0x14)    # PSR -> MBOX+0x14 (top byte 0x80 => S=1 => elevated)\n\
+                           btsti  r1, 0x1f          # C = PSR bit 31 (S)\n\
+                           bt     elevated\n\
+                           subi   r14, 1\n\
+                           cmpnei r14, 0            # C = (tries remaining != 0)\n\
+                           bt     elevate\n\
+                           br     ret               # not elevated -> PSR reported, STATUS left 0, skip dump\n\
+                           \n\
+                           # ---- Load range args (arg0=LO, arg1=HI) and derive the data buffer. arg2/arg3 unused. ----\n\
+                           elevated:\n\
+                           ld.w   r3, (r5, 0)       # arg0 (loop mode: cursor = LO)\n\
+                           ld.w   r4, (r5, 4)       # arg1 (loop mode: HI, inclusive)\n\
+                           mov    r6, r5            # dst = START = MBOX + 0x18 (data buffer base)\n\
+                           addi   r6, 0x18\n\
+                           mov    r11, r6           # end = END = START + 0x400 (1 KB data buffer ceiling)\n\
+                           movi   r1, 1\n\
+                           lsli   r1, 10\n\
+                           addu   r11, r1\n\
+                           \n\
+                           # ---- Set up counters and status outputs. ----\n\
+                           mov    r10, r5\n\
+                           addi   r10, 16           # r10 = MBOX+0x10 (STATUS/COUNT; st.b disp max 15)\n\
+                           movi   r8, 0             # n = 0\n\
+                           bmaski r9, 8             # CAP = 255  (N=8 -> legal)\n\
+                           movi   r12, 0x55\n\
+                           st.b   r12, (r10, 0)     # STATUS = 0x55\n\
+                           \n\
+                           # ---- Main logic here. ----\n\
+                           <Fill me in>\n\
+                           \n\
+                           # ---- Drop back to user mode, then return. ----\n\
+                           drop:\n\
+                           mfcr   r1, psr\n\
+                           bclri  r1, 0x1f          # clear S (bit 31) -> USER\n\
+                           mtcr   r1, psr\n\
+                           ret:\n\
+                           jmp    r15"
+                .into(),
+            exec_no_mailbox: false,
+            exec_verbose: false,
+            exec_loop: false,
+            exec_loop_sink: LoopSink::SaveBin,
+            exec_args: "0x00000000, 0x000000FF".into(),
             scan_ms: "3000".into(),
             nvm_restore_base: "0x000".into(),
             truncated_dump: false,
@@ -616,9 +682,14 @@ impl App {
             return;
         }
         self.log(format!("Dump complete. {} bytes read.", data.len()));
+        // Title + default name follow the action that produced the bytes (still set until Msg::Done).
+        let (title, name) = match self.current {
+            Some(Action::MfgLoopExec) => ("Save loop data", "loopdata.bin"),
+            _ => ("Save CCP dump", "dump.bin"),
+        };
         match rfd::FileDialog::new()
-            .set_title("Save CCP dump")
-            .set_file_name("dump.bin")
+            .set_title(title)
+            .set_file_name(name)
             .add_filter("binary", &["bin"])
             .save_file()
         {
@@ -645,6 +716,7 @@ impl App {
                     r.data = data;
                     r.count += 1;
                 }
+                Msg::Event(Event::Ign(b)) => self.ign = Some(b),
                 Msg::Status(s) => {
                     // Background poll result - update the live monitors. Don't log (it would spam).
                     self.status_inflight = false;
@@ -985,6 +1057,39 @@ fn confirm_cancel_job() -> bool {
 fn parse_hex(s: &str) -> Option<u32> {
     let t = s.trim().trim_start_matches("0x").trim_start_matches("0X");
     u32::from_str_radix(t, 16).ok()
+}
+
+/// Parse the mailbox args box into `u32`s (arg0..arg3), shared by single-exec and loop mode. STRICT -
+/// every token MUST start with `0x`/`0X` (a bare `FF` is rejected) and be valid hex, and there are at
+/// most 4 (the header holds arg0..arg3). Empty is allowed (single-exec may take no args). Loop mode
+/// needs arg0 (cursor) + arg1 (inclusive end); that minimum is enforced in `ops::mfg_loop_exec`.
+/// Delegates to the core parser so the GUI and CLI agree. Errors are logged instead of running, so a
+/// mistyped args box can't silently dump the wrong range.
+fn parse_hex_args(s: &str) -> Result<Vec<u32>, String> {
+    ops::parse_arg_words(s)
+}
+
+/// True when `s` looks like raw hex bytes rather than assembly: after dropping whitespace and any `0x`
+/// prefixes, every character is a hex digit and the count is non-zero and even. Assembly contains
+/// non-hex letters (mnemonics, `r`, `,`, `;`), so it routes to the assembler instead.
+fn looks_like_hex(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    let mut n = 0usize;
+    let mut i = 0;
+    while i < bytes.len() {
+        let c = bytes[i];
+        if c.is_ascii_whitespace() {
+            i += 1;
+        } else if c == b'0' && i + 1 < bytes.len() && (bytes[i + 1] | 0x20) == b'x' {
+            i += 2; // skip a 0x / 0X prefix
+        } else if c.is_ascii_hexdigit() {
+            n += 1;
+            i += 1;
+        } else {
+            return false;
+        }
+    }
+    n != 0 && n % 2 == 0
 }
 
 /// Parse a dumps filename for a restore base + expected length.
@@ -1691,6 +1796,136 @@ impl eframe::App for App {
                     });
                 }
             });
+            ui.add_space(8.0);
+            ui.separator();
+            ui.add_space(4.0);
+            ui.label(egui::RichText::new("mfg exec").weak().small());
+            // The args box holds comma-separated 0x-hex words -> mailbox arg0..arg3 (MBOX+0x00..0x0F),
+            // written in BOTH modes (single-exec and loop). The routine derives its own data buffer, so
+            // all four slots are free user args. In loop mode the routine OWNS arg0 (the cursor) and
+            // advances it in place each exec; the host just re-execs and drains until COUNT = 0. The
+            // mailbox is discovered at runtime (no fixed address).
+            ui.horizontal(|ui| {
+                ui.add_enabled(idle_k, egui::Checkbox::new(&mut self.exec_loop, "Loop"))
+                    .on_hover_text("Re-exec a self-advancing routine until it flags DONE: the host writes the args once (arg0 = initial cursor, arg1 = end), then loops { exec, drain this pass's data } - the routine owns and advances its own cursor; the host never rewrites it. Loop is a LOOPER, not a dumper: what happens to each pass's data is the Data selector's job. Unchecked = a single exec (one window) that reads the whole mailbox back.");
+                ui.add_enabled(idle_k, egui::TextEdit::singleline(&mut self.exec_args).desired_width(230.0).font(egui::TextStyle::Monospace))
+                    .on_hover_text("Mailbox args, comma-separated 0x-hex words -> arg0..arg3 at MBOX+0x00..0x0F, read by the routine from (r5,0)/(r5,4)/(r5,8)/(r5,12). Used in BOTH modes. Single-exec: all four are plain inputs (0-4 words; empty = none). Loop mode: arg0 = initial cursor (the routine advances it in place), arg1 = end address, arg2/arg3 = optional extras (e.g. a step). The data buffer (START/END) is derived in-routine (START = MBOX+0x18), so you never type it. At most 4 words; every arg must be 0xXXXX or the run is refused.");
+                if self.exec_loop {
+                    ui.add_enabled_ui(idle_k, |ui| {
+                        egui::ComboBox::from_id_source("exec_loop_sink")
+                            .selected_text(match self.exec_loop_sink {
+                                LoopSink::None => "Data: none",
+                                LoopSink::SaveBin => "Data: save .bin",
+                                LoopSink::Sweep => "Data: sweep",
+                            })
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(&mut self.exec_loop_sink, LoopSink::SaveBin, "save .bin (dump)");
+                                ui.selectable_value(&mut self.exec_loop_sink, LoopSink::Sweep, "sweep (addr = value)");
+                                ui.selectable_value(&mut self.exec_loop_sink, LoopSink::None, "none (side effects)");
+                            })
+                            .response.on_hover_text("What the loop does with each pass's data buffer. save .bin = collect every pass and save a dump. sweep = read 16-bit big-endian samples and log addr = value using arg0 (start) + arg2 (stride), like mmio-sweep. none = run for side effects, persist nothing (logs a per-pass status line).");
+                    });
+                }
+            });
+            // Upload + run an ARBITRARY M-CORE routine via the proven 0xA6 K/L/K/O exec path, then read back a
+            // scratch block. The input is M-CORE assembly (assembled locally by `masm`) OR raw hex bytes,
+            // auto-detected. Default = the SS4/PSR supervisor-check stub in assembly.
+            ui.label(egui::RichText::new("routine (M-CORE asm or hex bytes)").small().weak());
+            ui.add_enabled(idle_k, egui::TextEdit::multiline(&mut self.exec_routine)
+                .desired_rows(8)
+                .desired_width(f32::INFINITY)
+                .code_editor())
+                .on_hover_text("M-CORE assembly (newline/';'-separated, '#' = comment) OR raw hex - auto-detected. With mailbox setup (default): the host prepends `r5 = MBOX`, so on entry r5 points at your mailbox - read args (arg0..arg3) from (r5,0..12), derive the data buffer (START = MBOX+0x18), write payload to START, set STATUS=0x55 and COUNT in the header; the host reads it back. With No Mailbox Setup: the code runs verbatim and r5 is not set. Either way keep r0/r2/r15 intact (the 'O' handler checks r2 != 0), use r1/r3-r14 as scratch, end in `jmp r15` (00 CF). Runs ARBITRARY code at the 'O' handler's privilege; the example routine elevates via the SS4 gate. A routine that doesn't return can HANG it (KL30 to recover).");
+            ui.horizontal(|ui| {
+                // Mailbox setup is the default for both single and loop exec; loop REQUIRES it, so the
+                // checkbox is greyed in loop mode (single exec only).
+                ui.add_enabled(idle_k && !self.exec_loop, egui::Checkbox::new(&mut self.exec_no_mailbox, "No Mailbox Setup"))
+                    .on_hover_text("Mailbox setup (default, unchecked): the host discovers this routine's mailbox, passes its address in r5 on entry, fills the derived data-buffer bounds (START/END), runs the routine, then reads the mailbox back - a STATUS/COUNT/PSR header plus COUNT bytes of payload from the data buffer. Check to run the routine RAW: no r5=MBOX, no data buffer, no read-back - you inspect memory yourself (e.g. mfg mmio-read). Loop mode always sets up the mailbox, so this is ignored there.");
+                ui.add_enabled(idle_k && !self.exec_loop, egui::Checkbox::new(&mut self.exec_verbose, "Verbose"))
+                    .on_hover_text("Log the full per-frame K/L/K/O staging transcript (each frame + parsed reply) instead of the one-line summary. For debugging a stage failure. Single-exec only; loop mode always stages quietly.");
+                if ui.add_enabled(idle_k, egui::Checkbox::new(&mut self.mfg_keep_alive, "Keep Session Alive"))
+                    .on_hover_text("Reuse a live mfg session instead of knocking: skip the KL15 ignition cycle when a session is already up (shares the keep-alive toggle in the mmio section). Lets you run routines back-to-back on one knock - and isolates whether the module self-recovers after a hang WITHOUT a KL15 cycle. Power down with the mmio section's 'end session' button.")
+                    .changed()
+                {
+                    ops::set_keep_session_alive(self.mfg_keep_alive);
+                }
+            });
+            let loop_mode = self.exec_loop;
+            let btn_label = if loop_mode { "mfg loop-exec-routine" } else { "mfg exec-routine (upload + run)" };
+            let btn_hover = if loop_mode {
+                "Loop mode: assemble the routine, write the args once, then repeatedly re-exec the self-advancing routine via the 0xA6 path and append each pass's data until it reports COUNT = 0 (saved to a .bin under the dumps dir). Every address it touches must be CPU-readable - a faulting access traps the stub mid-run and wedges the module (KL30 to recover)."
+            } else {
+                "Assemble (or parse hex) the routine, set up its mailbox (unless No Mailbox Setup), upload it via the 0xA6 K/L/K/O exec path, run it, and read the mailbox back (STATUS/COUNT/PSR + COUNT data bytes). Arbitrary code at the 'O' handler's privilege - a routine that doesn't return (00 CF) can wedge the module (KL30 to recover)."
+            };
+            if ui.add_enabled(idle_k, egui::Button::new(btn_label).min_size(big))
+                .on_hover_text(btn_hover)
+                .clicked()
+            {
+                // Honor the Keep Session Alive checkbox for this run regardless of toggle timing (reuse the
+                // live session + skip the KL15 knock when one is up).
+                ops::set_keep_session_alive(self.mfg_keep_alive);
+                // strip `;` comments first so hex input can carry comments too (and a comment's hex-digit
+                // letters can't be absorbed as bytes); the assembler strips them again, harmlessly.
+                let src = masm::strip_comments(&self.exec_routine);
+                let as_hex = looks_like_hex(&src);
+                let built = if as_hex {
+                    ops::parse_hex_bytes(&src).map_err(|e| e.to_string())
+                } else {
+                    masm::assemble(&src).map_err(|e| e.to_string())
+                };
+                match built {
+                    Ok(code) if loop_mode => {
+                        // Strict: refuse to run unless every arg is a 0x-prefixed hex word (<= 4). Loop needs
+                        // arg0 + arg1 (cursor, inclusive end); mfg_loop_exec enforces that minimum.
+                        match parse_hex_args(&self.exec_args) {
+                            Ok(args) => {
+                                self.log(format!(
+                                    "mfg loop-exec-routine: {} ({} bytes) via 0xA6 exec loop, args [{}].",
+                                    if as_hex { "hex" } else { "assembled" },
+                                    code.len(),
+                                    args.iter().map(|a| format!("0x{a:08X}")).collect::<Vec<_>>().join(", ")
+                                ));
+                                let loop_data = self.exec_loop_sink;
+                                self.start(Action::MfgLoopExec, move |br, tx| {
+                                    let mut sink = |e: Event| { let _ = tx.send(Msg::Event(e)); };
+                                    // ONE shared entry: ops::mfg_loop_run owns the save/sweep/none behavior AND
+                                    // its fault policy (derived from loop_data). SaveBin returns the collected
+                                    // bytes -> Save dialog; sweep/none log via sink and return empty.
+                                    let out = ops::mfg_loop_run(br, 500, 10000, 40, 4, b'0', 4800, 1, auto_ign, &code, &args, loop_data, &mut sink)?;
+                                    if loop_data == LoopSink::SaveBin {
+                                        let _ = tx.send(Msg::DumpData(out));
+                                    }
+                                    Ok(())
+                                });
+                            }
+                            Err(e) => self.log(format!("mfg loop-exec-routine: {e} (write args as 0xXXXX, 0xXXXX, ... - not run).")),
+                        }
+                    }
+                    Ok(code) => {
+                        let no_mailbox = self.exec_no_mailbox;
+                        let verbose = self.exec_verbose;
+                        match parse_hex_args(&self.exec_args) {
+                            Ok(args) => {
+                                self.log(format!(
+                                    "mfg exec-routine: {} ({} bytes) via 0xA6 exec, {}{}. Arbitrary code at the 'O' handler's privilege.",
+                                    if as_hex { "hex" } else { "assembled" },
+                                    code.len(),
+                                    if no_mailbox { "no mailbox setup (raw, no read-back)" } else { "mailbox setup (r5=MBOX, read-back)" },
+                                    if no_mailbox || args.is_empty() { String::new() } else {
+                                        format!(", args [{}]", args.iter().map(|a| format!("0x{a:08X}")).collect::<Vec<_>>().join(", "))
+                                    }
+                                ));
+                                self.start(Action::MfgExecRoutine, move |br, tx| {
+                                    let mut sink = |e: Event| { let _ = tx.send(Msg::Event(e)); };
+                                    ops::mfg_exec_routine(br, 500, 10000, 40, 4, b'0', 4800, 1, auto_ign, &code, no_mailbox, &args, verbose, &mut sink)
+                                });
+                            }
+                            Err(e) => self.log(format!("mfg exec-routine: {e} (args: 0xXXXX, 0xXXXX, ... up to 4 - not run).")),
+                        }
+                    }
+                    Err(e) => self.log(format!("mfg exec: {} - {e}", if as_hex { "bad hex" } else { "assembly error" })),
+                }
+            }
             ui.add_space(8.0);
             ui.separator();
             ui.add_space(4.0);

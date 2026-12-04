@@ -21,6 +21,9 @@ pub enum Event {
     Progress { done: u32, total: u32 },
     /// A CAN frame seen while sniffing.
     Can { id: u16, data: Vec<u8> },
+    /// Ignition/KL15 state changed (relay energised or dropped), so the UI can reflect it live
+    /// even while a long op holds the port and the idle status poll is suspended.
+    Ign(bool),
 }
 
 /// Where [`Event`]s go. The CLI prints them; the GUI sends them to its render thread.
@@ -1199,12 +1202,52 @@ fn exec_frames(stub: &[u8]) -> (Vec<u8>, Vec<Vec<u8>>, Vec<u8>, Vec<u8>) {
     (k_init, l_frames, k_final, o_exec)
 }
 
-/// Build a `0xA5 'T'` raw-write frame (address as 8 hex chars, then the raw bytes) for an open session.
+/// Build a `0xA5 'T'` frame. NOTE: per the mfg_test_cycle analysis, `0xA5 'T'` writes into the data-item
+/// DIRECTORY entry, NOT to an arbitrary RAM address - so this does not poke `addr`. Kept only for the few
+/// places that genuinely want the directory path; for a RAM write use [`exec_write_word`] (`0xA5 'R'`).
 fn exec_write_frame(addr: u32, bytes: &[u8]) -> Vec<u8> {
     let mut p = vec![0xA5u8, b'T'];
     p.extend_from_slice(format!("{addr:08X}").as_bytes());
     p.extend_from_slice(bytes);
     mfg_build_frame(&p)
+}
+
+/// Build a `0xA5 'R'` write-to-RAM frame: address as 8 hex chars, then the 32-bit value as 8 hex chars -
+/// the write counterpart of the `0xA4 'U'` read (which is `[0xA4,'U', addr8hex, len8hex]`). `0xA5 'R'`
+/// writes the value to ANY address (needs level 2). This is the command the dump uses to put LO/HI/START/
+/// END into the mailbox - the old `0xA5 'T'` path wrote the directory, so the mailbox never got the args.
+fn exec_write_word(addr: u32, value: u32) -> Vec<u8> {
+    let mut p = vec![0xA5u8, b'R'];
+    p.extend_from_slice(format!("{addr:08X}").as_bytes());
+    p.extend_from_slice(format!("{value:08X}").as_bytes());
+    // Width nibble: the 'R' handler reads reqbuf[0x13] (the byte right after the 8-hex value) & 0xF as the
+    // store width - 0/1 -> st.b, 2 -> st.h, 3..15 -> st.w (full 32-bit word). It MUST be an explicit frame
+    // byte: without it the checksum lands at that offset and its low nibble (often 2) selects st.h, which
+    // wrote only the low 16 bits (the V<<16 bug). 0x04 forces st.w. mfg_build_frame re-sums past it.
+    p.push(0x04);
+    mfg_build_frame(&p)
+}
+
+/// Write a 32-bit `value` to RAM `addr` via `0xA5 'R'` and READ IT BACK (`0xA4 'U'`) to confirm it landed,
+/// retrying up to 4 times. Back-to-back writes can desync the dongle's K-line framing (the 2nd+ frame's
+/// address/value fields land shifted), so each mailbox word is written and verified in isolation. Returns
+/// the value actually read back (== `value` on success; the last mismatching read otherwise). A short
+/// drain before each attempt clears a leftover ack so the write frame stays aligned.
+fn write_word_verified(br: &mut Bridge, addr: u32, value: u32) -> u32 {
+    let mut seen = 0u32;
+    for _ in 0..4 {
+        let _ = kline_drain_stale(br, Duration::from_millis(12), Duration::from_millis(60));
+        let _ = mfg_tx_one_quiet(br, &exec_write_word(addr, value));
+        if let Some((0x72, b)) = mfg_read_reply(br, addr, 4) {
+            if b.len() >= 4 {
+                seen = u32::from_be_bytes([b[0], b[1], b[2], b[3]]);
+                if seen == value {
+                    return seen;
+                }
+            }
+        }
+    }
+    seen
 }
 
 
@@ -1384,6 +1427,767 @@ pub fn mfg_mmio_read(
         Some((t, b)) => sink(Event::Log(format!("  scratch read-back tag 0x{t:02X}: {}", hexs(b)))),
         None => sink(Event::Log(format!("  0x{addr:08X}: no scratch reply - the session dropped (a bad MMIO read can fault/HANG; if the module is wedged, power-cycle KL30 to recover).", ))),
     }
+    Ok(())
+}
+
+/// Upload and run an ARBITRARY M-CORE routine via the proven 0xA6 K/L/K/O exec path, then read back a
+/// block of scratch RAM. Generalises [`mfg_mmio_read`]: identical session / level-3 / K-L-K-O machinery,
+/// but the caller supplies the code (`routine`, raw big-endian M-CORE machine code) and the read-back
+/// window (`read_addr` + `read_len`). NO preamble is injected - the bytes run VERBATIM. Entry contract:
+/// the routine runs at desc+6 (0x4011B0) with r2 = desc+2, r15 = return link, and r0 = stack pointer; the
+/// 'O' handler saves/restores r13-r15 and post-checks r2 != 0. So the routine MUST keep r0, r2 and r15
+/// intact (r1 and r3-r14 are free scratch), MUST end in `jmp r15` (00 CF), and must write any results to
+/// absolute scratch ABOVE the staged code
+/// (0x401400 is the proven M1 scratch - inside the level-3 buffer window 0x4011A4..0x401700 but ~0x250 above
+/// desc+6, so it can't self-corrupt). The read-back is dumped raw - the stubs here write 0x55 @+0 as a "ran"
+/// marker (the mmio stub also puts 0x66 @+8), but layout beyond that is routine-specific.
+/// CAUTION: this runs arbitrary code on the live module at the 'O' handler's privilege level - NOT confirmed
+/// supervisor (a privileged insn like `mfcr` traps if the exec is user-mode; MMIO/RAM access works either way
+/// since it isn't privilege-gated - which is why the no-`mfcr` mmio stubs "work" without proving supervisor).
+/// A routine that faults, loops, or never returns can HANG it (KL30 power cycle to recover). Keep routines
+/// read/compute-only unless you know exactly what a write will do.
+/// Run a single routine via the 0xA6 K/L/K/O exec path. With mailbox setup (default), the host first
+/// discovers the per-session descriptor, writes the derived data-buffer bounds (START/END) into the mailbox,
+/// prepends `r5 = MBOX` to the routine, execs, and reads the mailbox out (STATUS/COUNT/PSR header + COUNT
+/// bytes of payload from START). With `no_mailbox_setup`, the routine runs verbatim with no setup and no
+/// read-back - the caller inspects memory itself. The mailbox args (arg0..arg3 at MBOX+0x00..0x0F) are the
+/// general input array from `args`; the routine derives its own data buffer. CAUTION: arbitrary code at the
+/// 'O' handler's privilege; a routine that faults/loops wedges the
+/// module (KL30 to recover).
+#[allow(clippy::too_many_arguments)]
+pub fn mfg_exec_routine(
+    br: &mut Bridge,
+    off_ms: u64,
+    threshold_mv: u16,
+    first_delay: u64,
+    attempts: u64,
+    sel: u8,
+    baud: u32,
+    fmt: u8,
+    auto_ign: bool,
+    routine: &[u8],
+    no_mailbox_setup: bool,
+    args: &[u32],
+    verbose: bool,
+    sink: Sink,
+) -> Result<()> {
+    if routine.is_empty() {
+        sink(Event::Log("mfg exec-routine: empty routine; nothing to run.".into()));
+        return Ok(());
+    }
+    let ends_ret = routine.len() >= 2 && routine[routine.len() - 2] == 0x00 && routine[routine.len() - 1] == 0xCF;
+    sink(Event::Log(format!(
+        "mfg exec-routine: {} bytes [{}], {}. Runs ARBITRARY code at the 'O' handler's privilege; a routine that doesn't return can HANG the module (KL30 to recover).",
+        routine.len(),
+        hexs(routine),
+        if no_mailbox_setup { "NO mailbox setup (raw exec, no read-back)" } else { "mailbox setup (r5 = MBOX)" }
+    )));
+    if !ends_ret {
+        sink(Event::Log("  WARNING: routine does not end in 00 CF (jmp r15); it may not return and can wedge the session.".into()));
+    }
+    if mfg_enter(br, off_ms, threshold_mv, first_delay, attempts, sel, baud, fmt, auto_ign, sink)?.is_none() {
+        br.relay_set(false).ok();
+        sink(Event::Log("mfg exec-routine: could not enter the session.".into()));
+        return Ok(());
+    }
+    std::thread::sleep(Duration::from_millis(200));
+
+    let raise3 = mfg_build_frame(&[0xA3u8, b'3', 0x00, 0x00, b'1', b'6']);
+    let rr = mfg_tx_one(br, &raise3, sink);
+    match mfg_parse_reply(&rr, &raise3) {
+        Some((0x66, p)) => sink(Event::Log(format!("  level raise: level {}", p.iter().map(|&b| b as char).collect::<String>()))),
+        Some((t, _)) => sink(Event::Log(format!("  level raise: tag 0x{t:02X} (expected 'f'); level-3 may have been refused."))),
+        None => sink(Event::Log("  level raise: no parseable reply; level-3 may have been refused.".into())),
+    }
+
+    // ---- NO mailbox setup: stage + exec the routine verbatim, no read-back (caller inspects via 0xA4) ----
+    if no_mailbox_setup {
+        let frames = exec_frames(routine);
+        stage_and_exec(br, &frames, verbose, sink);
+        std::thread::sleep(Duration::from_millis(100));
+        mfg_session_teardown(br, sink);
+        sink(Event::Log("  ran with no mailbox setup - no automatic read-back; inspect memory yourself (0xA4 'U' reads).".into()));
+        return Ok(());
+    }
+
+    // ---- mailbox setup: discover desc, hand the buf_end-pinned MBOX to the routine in r5, read it back ----
+    let desc = match mailbox_discover(br, sink) {
+        Some(d) => d,
+        None => {
+            mfg_session_teardown(br, sink);
+            sink(Event::Log("mfg exec-routine: mailbox discovery failed; aborting (use No Mailbox Setup to exec raw).".into()));
+            return Ok(());
+        }
+    };
+    let mbox = MBOX_ADDR; // mailbox header, pinned against buf_end (not desc)
+    let start_addr = MBOX_START; // DATA buffer base (= mbox + MBOX_HDR)
+    let end_addr = MBOX_BUF_END;
+
+    // Prepend `r5 = MBOX` to the routine (host is the single source of the address), then GUARD the size:
+    // the staged blob runs from desc+6 and must stay below MBOX, or the arg-writes clobber its tail.
+    let mut combined = mcore_build_u32(5, 6, mbox);
+    combined.extend_from_slice(routine);
+    let code_room = mbox.saturating_sub(desc + 6);
+    if combined.len() as u32 > code_room {
+        mfg_session_teardown(br, sink);
+        sink(Event::Log(format!(
+            "mfg exec-routine: routine too large - {} B (incl. the r5=MBOX prologue) exceeds the {code_room}-byte code region [0x{:08X}..MBOX 0x{mbox:08X}). Shorten it, or run with No Mailbox Setup.",
+            combined.len(), desc + 6
+        )));
+        return Ok(());
+    }
+
+    // Write the general arg array (arg0..argN) into the mailbox header (MBOX+4*i). The routine derives
+    // its own data buffer (START = MBOX+0x18), so all four arg slots 0x00..0x0F are free user args.
+    if args.len() > 4 {
+        mfg_session_teardown(br, sink);
+        sink(Event::Log(format!(
+            "mfg exec-routine: too many args ({}) - the mailbox header holds 4 words (arg0..arg3).",
+            args.len()
+        )));
+        return Ok(());
+    }
+    // Zero the full 4-word arg region first, so any arg the caller omits reads 0 rather than stale RAM
+    // (routines may use a high arg as a control flag - e.g. the sweep's arg3 SS0 gate).
+    for i in 0..4u32 {
+        let _ = mfg_tx_one_quiet(br, &exec_write_word(mbox + i * 4, 0));
+    }
+    let seen: Vec<u32> = args.iter().enumerate().map(|(i, &a)| write_word_verified(br, mbox + (i as u32) * 4, a)).collect();
+    let _ = mfg_tx_one_quiet(br, &exec_write_word(mbox + 0x10, 0)); // clear STATUS/COUNT word
+    let _ = mfg_tx_one_quiet(br, &exec_write_word(mbox + 0x14, 0)); // clear PSR diag word
+    sink(Event::Log(format!(
+        "  mailbox: r5=MBOX 0x{mbox:08X}, args [{}], data buffer START=0x{start_addr:08X} (derived in-routine), code room {code_room} B.",
+        seen.iter().enumerate().map(|(i, s)| format!("arg{i}=0x{s:08X}")).collect::<Vec<_>>().join(", ")
+    )));
+    if seen.iter().zip(args).any(|(s, a)| s != a) {
+        mfg_session_teardown(br, sink);
+        sink(Event::Log("mfg exec-routine: mailbox args would not stick (0xA5 'R' write/verify failed). Aborting.".into()));
+        return Ok(());
+    }
+
+    // Stage + exec the combined blob (quiet unless verbose; the control-byte summary + mailbox read-back verify it).
+    let frames = exec_frames(&combined);
+    stage_and_exec(br, &frames, verbose, sink);
+    std::thread::sleep(Duration::from_millis(100));
+
+    // Read the mailbox out: header (STATUS +0x10, COUNT +0x11, PSR +0x14) then COUNT bytes of payload @ START.
+    let (status, count, psr) = match mfg_read_reply(br, mbox + 0x10, 8) {
+        Some((0x72, h)) if h.len() >= 8 => (h[0], h[1], u32::from_be_bytes([h[4], h[5], h[6], h[7]])),
+        other => {
+            mfg_session_teardown(br, sink);
+            sink(Event::Log(format!(
+                "  no mailbox reply ({other:02X?}) - the routine trapped/hung (KL30 power-cycle to recover)."
+            )));
+            return Ok(());
+        }
+    };
+    let elevated = psr & 0x8000_0000 != 0;
+    sink(Event::Log(format!(
+        "  mailbox: STATUS 0x{status:02X}{}, COUNT {count}, PSR 0x{psr:08X} (S={}, {}).",
+        if MboxStatus::from_byte(status) == MboxStatus::Ran { " (ran)" } else { " (routine did NOT set STATUS=RAN)" },
+        if elevated { 1 } else { 0 },
+        if elevated { "supervisor" } else { "not elevated" }
+    )));
+    if count > 0 {
+        // Bounds-check the routine's reported COUNT against the data buffer: START + COUNT must be <= END.
+        let cap = if start_addr.wrapping_add(count as u32) > end_addr {
+            let fit = end_addr.saturating_sub(start_addr).min(255) as u8;
+            sink(Event::Log(format!(
+                "  WARNING: COUNT {count} overruns the data buffer; clamping to {fit} (START+COUNT must be <= END)."
+            )));
+            fit
+        } else {
+            count
+        };
+        let (data, ok) = drain_data(br, start_addr, cap);
+        mfg_session_teardown(br, sink);
+        sink(Event::Log(format!(
+            "  data @0x{start_addr:08X} x{}{}: {}",
+            data.len(),
+            if ok { "" } else { " (short - read failed mid-chunk)" },
+            hexs(&data)
+        )));
+    } else {
+        mfg_session_teardown(br, sink);
+        sink(Event::Log("  (COUNT = 0 - no data-buffer payload; any results are in the header above).".into()));
+    }
+    Ok(())
+}
+
+// ---- Mailbox setup: discover the per-image descriptor, then hand the routine its mailbox in r5 ----
+// A FIXED discovery stub (host-built, NOT the user's routine) stores r2 (= desc+2) to DISC_SCRATCH; the host
+// reads it, computes MBOX = (desc+0x80+3)&~3, and PREPENDS `r5 = MBOX` (mcore_build_u32) to the user routine
+// so it runs with r5 pointing at its mailbox - no per-image address baked into the routine, single source of
+// truth. The only fixed address is DISC_SCRATCH, anchored to the INVARIANT buf_end (0x401700) and verified
+// common + unreferenced across all four E46 images (811.3/817.3/818.3/820.3). Mailbox layout (MBOX-relative):
+//   +0x00 arg0 (in)  +0x08 arg2 (in)   +0x10 STATUS (out byte)   +0x14 PSR (out word, elevation diag)
+//   +0x04 arg1 (in)  +0x0C arg3 (in)   +0x11 COUNT  (out byte)   DATA buffer derived in-routine: START=MBOX+0x18
+const DISC_SCRATCH: u32 = 0x0040_1600; // buf_end - 0x100; discovery stub reports desc+2 @+4, 0x55 sentinel @+0
+const MBOX_BUF_END: u32 = 0x0040_1700; // invariant level-3 exec buffer ceiling (END)
+const MBOX_DATA: u32 = 0x400; // data buffer pinned at 1 KB just below buf_end
+const MBOX_HDR: u32 = 0x18; // mailbox header: args 0x00-0x0F, STATUS/COUNT 0x10/0x11, PSR word 0x14
+const MBOX_CAP: u8 = 255; // bytes per pass (single-byte COUNT); drained in multiple 0xA4 reads
+const MBOX_PASS_OK: u8 = 0x55; // PASS byte (MBOX+0x13) value the routine writes iff its window completed
+                               // normally; any other value (incl. 0) = the routine aborted mid-window (fault)
+/// STATUS byte at MBOX+0x10 - the closed enum documented in work/asm/CONTRACT.md. `Ran` (0x55) is the only
+/// success; `from_byte` is fail-safe, mapping EVERY other wire value (including the pre-exec 0) to `NotRun`
+/// so a garbage STATUS is never read as success. (Distinct from the coincidentally-0x55 "stub ran" sentinel
+/// the mmio-probe / discovery stubs write to their own scratch.)
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MboxStatus {
+    NotRun,
+    Ran,
+}
+impl MboxStatus {
+    fn from_byte(b: u8) -> Self {
+        match b {
+            0x55 => MboxStatus::Ran,
+            _ => MboxStatus::NotRun,
+        }
+    }
+}
+
+/// DONE byte at MBOX+0x12 - the loop stop signal, closed enum in CONTRACT.md. `from_byte` keeps the raw
+/// byte of an out-of-enum value in `Invalid`, so the host aborts with a diagnostic rather than guessing
+/// continue-or-stop on a bad byte.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MboxDone {
+    Continue,
+    Finished,
+    Invalid(u8),
+}
+impl MboxDone {
+    fn from_byte(b: u8) -> Self {
+        match b {
+            0x00 => MboxDone::Continue,
+            0x01 => MboxDone::Finished,
+            other => MboxDone::Invalid(other),
+        }
+    }
+}
+// The mailbox + data buffer are pinned against the INVARIANT buf_end (not the per-image desc), which frees
+// the whole region below MBOX for the routine. The staged blob runs from desc+6 and must stay below MBOX,
+// or the host's arg-writes clobber its tail - enforced by the size guard in each exec path.
+const MBOX_START: u32 = MBOX_BUF_END - MBOX_DATA; // 0x401300  DATA buffer base (START)
+const MBOX_ADDR: u32 = MBOX_START - MBOX_HDR; // 0x4012E8  mailbox header base (passed to the routine in r5)
+
+/// The fixed discovery stub: build r5 = DISC_SCRATCH from the host constant, write a 0x55 sentinel @+0, then
+/// `st.w r2,(r5,4)` (r2 = desc+2). Host-generated so DISC_SCRATCH is the single source of truth. Ends jmp r15.
+fn discovery_stub() -> Vec<u8> {
+    let mut s = mcore_build_u32(5, 6, DISC_SCRATCH); // r5 = DISC_SCRATCH (movi/lsli/or; all bytes <= 0x7F)
+    s.extend_from_slice(&[0x65, 0x53]); // movi r3, 0x55
+    s.extend_from_slice(&[0xB3, 0x05]); // st.b r3, (r5, 0)   -> sentinel @ DISC_SCRATCH+0
+    s.extend_from_slice(&[0x92, 0x15]); // st.w r2, (r5, 4)   -> desc+2  @ DISC_SCRATCH+4
+    s.extend_from_slice(&[0x00, 0xCF]); // jmp  r15
+    s
+}
+
+/// Stage + exec the discovery stub on an already-open level-3 session and read DISC_SCRATCH back. Returns the
+/// discovered descriptor base `desc` (= r2-2). MBOX/START/END are pinned against buf_end by the caller; `desc`
+/// is used to size-guard the staged routine (it runs from desc+6 and must stay below MBOX) and as an exec
+/// pre-flight. The caller prepends `r5=MBOX` and re-stages (K-init clears the control byte). None on failure.
+fn mailbox_discover(br: &mut Bridge, sink: Sink) -> Option<u32> {
+    let stub = discovery_stub();
+    let (k_init, l_frames, k_final, o_exec) = exec_frames(&stub);
+    let _ = mfg_tx_one_quiet(br, &exec_write_word(DISC_SCRATCH, 0)); // clear sentinel slot
+    let _ = mfg_tx_one_quiet(br, &exec_write_word(DISC_SCRATCH + 4, 0)); // clear desc+2 slot
+    let _ = mfg_tx_one_quiet(br, &k_init);
+    for lf in &l_frames {
+        let _ = mfg_tx_one_quiet(br, lf);
+    }
+    let _ = mfg_tx_one_quiet(br, &k_final);
+    let _ = mfg_tx_one_quiet(br, &o_exec);
+    std::thread::sleep(Duration::from_millis(50));
+    let b = match mfg_read_reply(br, DISC_SCRATCH, 8) {
+        Some((0x72, b)) if b.len() >= 8 => b,
+        other => {
+            sink(Event::Log(format!("  mailbox discovery: no reply ({other:02X?}) - the discovery stub hung or did not run.")));
+            return None;
+        }
+    };
+    if b[0] != 0x55 {
+        sink(Event::Log(format!(
+            "  mailbox discovery: sentinel absent (0x{:02X} @+0) - the discovery stub did not run (staging failed?).",
+            b[0]
+        )));
+        return None;
+    }
+    let desc2 = u32::from_be_bytes([b[4], b[5], b[6], b[7]]); // r2 on exec entry = desc+2
+    let desc = desc2.wrapping_sub(2);
+    // desc must sit below the pinned mailbox, so the staged code has room between desc+6 and MBOX.
+    if !(0x0040_0000..MBOX_ADDR).contains(&desc) {
+        sink(Event::Log(format!(
+            "  mailbox discovery: implausible desc+2=0x{desc2:08X} -> desc 0x{desc:08X}; aborting."
+        )));
+        return None;
+    }
+    sink(Event::Log(format!(
+        "  mailbox discovery: desc+2=0x{desc2:08X} -> desc 0x{desc:08X} (MBOX pinned at 0x{MBOX_ADDR:08X})."
+    )));
+    Some(desc)
+}
+
+/// Read `count` bytes from `addr` via 0xA4 'U' (chunked, <=48/read, one dongle-flush retry per chunk). Returns
+/// the bytes captured and whether the whole `count` came back. A short 'r' is normal, not a gap - we keep
+/// reading the remainder until `count` is in or a read fails.
+fn drain_data(br: &mut Bridge, addr: u32, count: u8) -> (Vec<u8>, bool) {
+    let mut out: Vec<u8> = Vec::with_capacity(count as usize);
+    let mut got: u8 = 0;
+    while got < count {
+        let want = (count - got).min(48);
+        let r = mfg_read_reply(br, addr + got as u32, want).or_else(|| {
+            br.kline_reset().ok();
+            std::thread::sleep(Duration::from_millis(10));
+            mfg_read_reply(br, addr + got as u32, want)
+        });
+        match r {
+            Some((0x72, b)) if !b.is_empty() => {
+                let take = (b.len() as u8).min(want);
+                out.extend_from_slice(&b[..take as usize]);
+                got += take;
+            }
+            _ => return (out, false),
+        }
+    }
+    (out, true)
+}
+
+/// Parse the mailbox args box: a comma-separated list of `0x`-prefixed hex words (arg0..arg3) into `u32`s.
+/// STRICT - every token must be `0x`/`0X` hex (a bare `FF` is rejected so a typo can't dump the wrong range),
+/// and at most 4 (the header holds arg0..arg3). Empty is allowed (no args). Shared by the GUI and CLI;
+/// callers that require a minimum (loop needs LO+HI) check the length themselves.
+pub fn parse_arg_words(s: &str) -> Result<Vec<u32>, String> {
+    let toks: Vec<&str> = s.split(',').map(|t| t.trim()).filter(|t| !t.is_empty()).collect();
+    if toks.len() > 4 {
+        return Err(format!("too many args ({}) - the mailbox header holds 4 words (arg0..arg3)", toks.len()));
+    }
+    let mut out = Vec::with_capacity(toks.len());
+    for t in toks {
+        let hex = t
+            .strip_prefix("0x")
+            .or_else(|| t.strip_prefix("0X"))
+            .ok_or_else(|| format!("arg `{t}` must be 0x-prefixed hex"))?;
+        if hex.is_empty() || !hex.bytes().all(|c| c.is_ascii_hexdigit()) {
+            return Err(format!("arg `{t}` is not valid hex"));
+        }
+        out.push(u32::from_str_radix(hex, 16).map_err(|_| format!("arg `{t}` does not fit in 32 bits"))?);
+    }
+    Ok(out)
+}
+
+/// Metadata the loop hands the per-pass consumer alongside that pass's data buffer.
+pub struct PassMeta {
+    pub pass: u64,   // 1-based pass index
+    pub cursor: u32, // the routine's advanced cursor (arg0) after this pass
+    pub count: u8,   // bytes in this pass's data buffer (after the buffer bounds-clamp)
+    pub done: bool,  // this was the final pass (routine set DONE)
+}
+
+/// Generic LOOPER (not a dumper): re-exec a SELF-ADVANCING routine until it sets its DONE flag (MBOX+0x12),
+/// handing EACH pass's data buffer to `on_pass`. The routine OWNS its cursor - it reads arg0 as the current
+/// cursor, does one window of work (bounded by the 255-byte COUNT / 1 KB buffer), writes the ADVANCED
+/// cursor back to arg0, and sets DONE once it has passed the end. This loop owns only the mechanism (enter,
+/// stage, exec, read STATUS/COUNT/DONE, bounds-check, drain, stall-guard, progress, teardown); it does NOT
+/// accumulate, save, or interpret the data - `on_pass(data, meta)` is where the caller's policy lives
+/// (collect+save a dump, format a sweep as addr=value, react live, or ignore for a side-effect routine).
+/// COUNT = 0 is a legitimately empty window, NOT a stop - only DONE ends the loop. `args` are written ONCE
+/// (arg0 = initial cursor, arg1 = end, arg2/arg3 = extras); arg0 <= arg1 is used only for the progress
+/// read-out. Cancellable. CAUTION: every address the routine touches must be CPU-readable - a faulting
+/// access traps the routine mid-run (KL30 to recover).
+#[allow(clippy::too_many_arguments)]
+pub fn mfg_loop_exec(
+    br: &mut Bridge,
+    off_ms: u64,
+    threshold_mv: u16,
+    first_delay: u64,
+    attempts: u64,
+    sel: u8,
+    baud: u32,
+    fmt: u8,
+    auto_ign: bool,
+    routine: &[u8],
+    args: &[u32],
+    skip_faults: bool,
+    on_pass: &mut dyn FnMut(&[u8], PassMeta, &mut dyn FnMut(Event)),
+    sink: Sink,
+) -> Result<()> {
+    ensure!(!routine.is_empty(), "loop-exec-routine: empty routine.");
+    ensure!(
+        (2..=4).contains(&args.len()),
+        "loop-exec-routine: need arg0 = initial cursor and arg1 = end (the routine owns + advances the cursor); arg2/arg3 are optional extras (e.g. a step). The mailbox holds 4 arg words."
+    );
+    let (lo, hi) = (args[0], args[1]);
+    ensure!(lo <= hi, "loop-exec-routine: arg0 (0x{lo:08X}) must be <= arg1 (0x{hi:08X}).");
+    let ends_ret = routine.len() >= 2 && routine[routine.len() - 2] == 0x00 && routine[routine.len() - 1] == 0xCF;
+    if !ends_ret {
+        sink(Event::Log("  WARNING: routine does not end in 00 CF (jmp r15); it may not return and can wedge the session.".into()));
+    }
+    let span = (hi as u64) - (lo as u64) + 1;
+    sink(Event::Log(format!(
+        "mfg loop-exec-routine 0x{lo:08X}..0x{hi:08X} via the A6 exec loop: {}-byte self-advancing routine, drain until DONE, auto-derived buffer. EVERY address it touches must be CPU-readable - a faulting access traps the routine mid-run and wedges the module (KL30 to recover).",
+        routine.len()
+    )));
+    if mfg_enter(br, off_ms, threshold_mv, first_delay, attempts, sel, baud, fmt, auto_ign, sink)?.is_none() {
+        br.relay_set(false).ok();
+        sink(Event::Log("mfg loop-exec-routine: could not enter the session.".into()));
+        return Ok(());
+    }
+    std::thread::sleep(Duration::from_millis(200));
+    sink(Event::Ign(true)); // session up (KL15 energised) - reflect it in the UI during the dump
+    let raise3 = mfg_build_frame(&[0xA3u8, b'3', 0x00, 0x00, b'1', b'6']);
+    let rr = mfg_tx_one(br, &raise3, sink);
+    match mfg_parse_reply(&rr, &raise3) {
+        Some((0x66, p)) => sink(Event::Log(format!("  level raise: level {}", p.iter().map(|&b| b as char).collect::<String>()))),
+        _ => sink(Event::Log("  level raise: level-3 may have been refused; continuing.".into())),
+    }
+
+    // Discover the mailbox (fixed discovery stub reports desc+2 -> host computes MBOX), then hand MBOX to the
+    // routine in r5 by prepending the build; the discovery descriptor is re-staged with the combined blob.
+    let desc = match mailbox_discover(br, sink) {
+        Some(d) => d,
+        None => {
+            mfg_session_teardown(br, sink);
+            sink(Event::Log("mfg loop-exec-routine: mailbox discovery failed; aborting.".into()));
+            return Ok(());
+        }
+    };
+    let mbox = MBOX_ADDR; // mailbox header, pinned against buf_end (not desc)
+    let start_arg = MBOX_START; // DATA buffer base (= mbox + MBOX_HDR; derived in-routine)
+    let end_arg = MBOX_BUF_END;
+    sink(Event::Log(format!(
+        "  DATA buffer 0x{start_arg:08X}..0x{end_arg:08X} ({} bytes, auto).",
+        end_arg - start_arg
+    )));
+
+    // Prepend `r5 = MBOX` to the routine and (re-)stage the combined blob. K-init clears the control byte, so
+    // re-staging over the discovery descriptor takes. Staged once; re-exec'd per pass.
+    let mut combined = mcore_build_u32(5, 6, mbox);
+    combined.extend_from_slice(routine);
+    // Size guard: the staged blob runs from desc+6 and must stay below MBOX, or the arg-writes clobber it.
+    let code_room = mbox.saturating_sub(desc + 6);
+    if combined.len() as u32 > code_room {
+        mfg_session_teardown(br, sink);
+        sink(Event::Log(format!(
+            "mfg loop-exec-routine: routine too large - {} B (incl. the r5=MBOX prologue) exceeds the {code_room}-byte code region [0x{:08X}..MBOX 0x{mbox:08X}). Shorten it.",
+            combined.len(), desc + 6
+        )));
+        return Ok(());
+    }
+    let (k_init, l_frames, k_final, o_exec) = exec_frames(&combined);
+    let stage = |br: &mut Bridge| {
+        let _ = mfg_tx_one_quiet(br, &k_init);
+        for lf in &l_frames {
+            let _ = mfg_tx_one_quiet(br, lf);
+        }
+        let _ = mfg_tx_one_quiet(br, &k_final);
+    };
+    stage(br);
+
+    // Per-pass exec: write the 0x10 header word = clear STATUS/COUNT/DONE and set the PASS byte (0x13) to
+    // the SKIP request (1 = the routine must step past the dead address in arg0 before resuming; 0 =
+    // normal). One big-endian word write does both (0x00000001 -> byte 0x13 = 1). Trigger, then read the 4
+    // header bytes (STATUS @+0x10, COUNT @+0x11, DONE @+0x12, PASS @+0x13 = 0x55 iff the window completed).
+    let exec_read = |br: &mut Bridge, skip: bool| -> Option<(u8, u8, u8, u8)> {
+        let _ = mfg_tx_one_quiet(br, &exec_write_word(mbox + 0x10, u32::from(skip)));
+        let _ = mfg_tx_one_quiet(br, &o_exec);
+        std::thread::sleep(Duration::from_millis(30));
+        let hdr = mfg_read_reply(br, mbox + 0x10, 4).or_else(|| {
+            br.kline_reset().ok();
+            std::thread::sleep(Duration::from_millis(10));
+            mfg_read_reply(br, mbox + 0x10, 4)
+        });
+        match hdr {
+            Some((0x72, b)) if b.len() >= 4 => Some((b[0], b[1], b[2], b[3])),
+            _ => None,
+        }
+    };
+
+    let mut total_bytes: u64 = 0;
+    let mut pass: u64 = 0;
+    let mut last_cursor: u32 = lo;
+    let mut skip_next = false; // set after a fault (when skip_faults): the next exec tells the routine to step past
+    let mut prev_fault: Option<u32> = None; // last faulted cursor - detects a skip that fails to advance
+    let mut reason = "routine flagged DONE";
+    let start = Instant::now();
+
+    // Write the arg array ONCE (arg0..argN at MBOX+4*i). The routine owns arg0 (the cursor) from here on,
+    // advancing it in place each exec; the host never rewrites it. The routine derives its data buffer
+    // (START=MBOX+0x18), so arg2/arg3 are free extras. Zero all four slots first so an omitted arg reads 0.
+    for i in 0..4u32 {
+        let _ = mfg_tx_one_quiet(br, &exec_write_word(mbox + i * 4, 0));
+    }
+    let seen: Vec<u32> = args.iter().enumerate().map(|(i, &a)| write_word_verified(br, mbox + (i as u32) * 4, a)).collect();
+    sink(Event::Log(format!(
+        "  mailbox set: r5=MBOX 0x{mbox:08X} args [{}].",
+        seen.iter().enumerate().map(|(i, s)| format!("arg{i}=0x{s:08X}")).collect::<Vec<_>>().join(", ")
+    )));
+    if seen.iter().zip(args).any(|(s, a)| s != a) {
+        mfg_session_teardown(br, sink);
+        sink(Event::Log("mfg loop-exec-routine: mailbox args would not stick (0xA5 'R' write/verify failed). Aborting.".into()));
+        return Ok(());
+    }
+
+    loop {
+        if cancel_requested() {
+            reason = "cancelled";
+            break;
+        }
+        // The routine owns the cursor (arg0). exec with the pending SKIP request (set after a fault); it is
+        // delivered to the routine via the PASS byte this exec, so clear it afterwards.
+        let mut res = exec_read(br, skip_next);
+        if !matches!(res, Some((s, _, _, _)) if MboxStatus::from_byte(s) == MboxStatus::Ran) {
+            stage(br);
+            res = exec_read(br, skip_next);
+        }
+        skip_next = false;
+        let (status, count, done, passb) = match res {
+            Some(v) => v,
+            None => {
+                // No reply = the module HUNG (a wedge-class address, not just a trap-and-survive fault). The
+                // recovery KL15 cycle clears RAM, so we cannot resume in-loop - stop and report where.
+                sink(Event::Log(format!(
+                    "  no reply - the routine HUNG on a wedge-class address in the window from 0x{last_cursor:08X}. KL15/KL30 to recover; rerun with arg0 past it to continue."
+                )));
+                reason = "hang (no reply)";
+                break;
+            }
+        };
+        if MboxStatus::from_byte(status) != MboxStatus::Ran {
+            // Read the PSR diagnostic (MBOX+0x14) to distinguish "did not elevate" from other failures.
+            let psr = match mfg_read_reply(br, mbox + 0x14, 4) {
+                Some((0x72, b)) if b.len() >= 4 => u32::from_be_bytes([b[0], b[1], b[2], b[3]]),
+                _ => 0,
+            };
+            let elevated = psr & 0x8000_0000 != 0;
+            sink(Event::Log(format!(
+                "  routine did not run this pass (STATUS 0x{status:02X}, PSR 0x{psr:08X}, S={}) - {}.",
+                u8::from(elevated),
+                if elevated { "ran but left no STATUS=RAN; check the mailbox contract (r5=MBOX, STATUS=0x55, data at START)" } else { "NOT elevated - the mfcr-ss4 gate did not fire on this image" }
+            )));
+            reason = "routine did not run";
+            break;
+        }
+        // Bounds-check the reported COUNT against the data buffer: START + COUNT must be <= END.
+        let count = if start_arg.wrapping_add(count as u32) > end_arg {
+            let fit = end_arg.saturating_sub(start_arg).min(MBOX_CAP as u32) as u8;
+            sink(Event::Log(format!(
+                "  WARNING: COUNT {count} overruns the data buffer; clamping to {fit} (START+COUNT must be <= END)."
+            )));
+            fit
+        } else {
+            count.min(MBOX_CAP)
+        };
+        // Drain whatever this pass produced: the good prefix on a fault, the full window otherwise.
+        let (data, ok) = drain_data(br, start_arg, count);
+        pass += 1;
+        // The routine's cursor (arg0): a completed window leaves the NEXT address; a FAULT leaves the dead
+        // address (the routine persists arg0 before each read).
+        let cursor = mfg_read_reply(br, mbox, 4)
+            .and_then(|(t, b)| (t == 0x72 && b.len() >= 4).then(|| u32::from_be_bytes([b[0], b[1], b[2], b[3]])))
+            .unwrap_or(last_cursor);
+
+        // PASS byte (MBOX+0x13): 0x55 iff the window completed; anything else = the routine aborted = FAULT.
+        if passb != MBOX_PASS_OK {
+            on_pass(&data, PassMeta { pass, cursor, count, done: false }, &mut *sink);
+            total_bytes += data.len() as u64;
+            if skip_faults {
+                // Skip the dead address and keep going. Guard: each skipped fault must advance past the last,
+                // or the routine is not honoring SKIP (or STEP == 0) - stop rather than spin.
+                if let Some(pf) = prev_fault {
+                    if cursor <= pf {
+                        sink(Event::Log(format!("  fault at 0x{cursor:08X} did not advance past the last skip (0x{pf:08X}) - routine not honoring SKIP; stopping.")));
+                        reason = "skip not advancing";
+                        break;
+                    }
+                }
+                sink(Event::Log(format!("  fault at 0x{cursor:08X} - skipping (session alive){}.", if data.is_empty() { String::new() } else { format!(", {} B before it", data.len()) })));
+                prev_fault = Some(cursor);
+                last_cursor = cursor;
+                skip_next = true;
+                continue;
+            }
+            // Data mode keeps the dump contiguous: stop on the fault, log the short read + where.
+            sink(Event::Log(format!(
+                "  fault at 0x{cursor:08X} - short read: {} B this window; stopping (contiguous dump). Dump covers 0x{lo:08X}..0x{:08X}.",
+                data.len(), (lo as u64 + total_bytes).saturating_sub(1)
+            )));
+            last_cursor = cursor;
+            reason = "fault (stopped)";
+            break;
+        }
+        prev_fault = None; // a completed window resets the fault-advance tracking
+
+        // Completed window. DONE (MBOX+0x12) marks the end of the whole range: 0x00 continue, 0x01 done.
+        let finished = match MboxDone::from_byte(done) {
+            MboxDone::Continue => false,
+            MboxDone::Finished => true,
+            MboxDone::Invalid(other) => {
+                sink(Event::Log(format!(
+                    "  invalid DONE 0x{other:02X} (must be 0x00 continue or 0x01 done) - mailbox protocol error; stopping."
+                )));
+                reason = "invalid DONE";
+                break;
+            }
+        };
+        on_pass(&data, PassMeta { pass, cursor, count, done: finished }, &mut *sink);
+        total_bytes += data.len() as u64;
+        last_cursor = cursor;
+        let advanced = (cursor as u64).saturating_sub(lo as u64).min(span);
+        sink(Event::Progress { done: advanced as u32, total: span as u32 });
+        if pass % 16 == 0 {
+            let secs = start.elapsed().as_secs_f64();
+            let rate = total_bytes as f64 / secs.max(0.001);
+            let frac = advanced as f64 / span as f64;
+            let eta = if frac > 0.001 { (secs * (1.0 - frac) / frac) as u64 } else { 0 };
+            sink(Event::Log(format!(
+                "  cursor 0x{cursor:08X}/0x{hi:08X} - {total_bytes} B | {:.0} B/s | ETA {}m{:02}s.",
+                rate, eta / 60, eta % 60,
+            )));
+        }
+        if !ok {
+            sink(Event::Log(format!(
+                "  DATA read-back failed at 0x{start_arg:08X} (session may have dropped; KL30 power-cycle if wedged)."
+            )));
+            reason = "data read failed";
+            break;
+        }
+        if finished {
+            break; // routine flagged DONE - final window already handed to on_pass above
+        }
+    }
+    mfg_session_teardown(br, sink);
+
+    sink(Event::Log(format!(
+        "mfg loop-exec-routine: {total_bytes} bytes over {pass} pass(es), cursor 0x{lo:08X}..0x{last_cursor:08X} ({reason})."
+    )));
+    Ok(())
+}
+
+/// What a loop consumer does with each pass's data buffer. Picked by the GUI Data selector / CLI --data;
+/// the fault policy is DERIVED from it (never a separate control): `save` keeps a contiguous dump so it
+/// STOPS on a fault; `sweep`/`none` SKIP faults (unmapped gaps are expected / there is no image to keep).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum LoopData {
+    SaveBin,
+    Sweep,
+    None,
+}
+impl LoopData {
+    /// Skip session-alive faults (sweep/none) vs stop to keep the dump contiguous (save).
+    pub fn skip_faults(self) -> bool {
+        !matches!(self, LoopData::SaveBin)
+    }
+}
+
+/// Run `mfg_loop_exec` with the standard consumer for `data` - the single place the save/sweep/none
+/// behavior AND its fault policy live, shared by the GUI and the CLI so neither duplicates it. Returns the
+/// accumulated bytes for `SaveBin` (the caller saves them); empty for `Sweep`/`None` (which log via `sink`).
+/// `Sweep` logs `addr = value` per 16-bit sample, anchoring each pass's samples to the cursor + arg2 stride
+/// (so faults/skips stay correctly addressed); `None` logs a per-pass status line.
+#[allow(clippy::too_many_arguments)]
+pub fn mfg_loop_run(
+    br: &mut Bridge,
+    off_ms: u64,
+    threshold_mv: u16,
+    first_delay: u64,
+    attempts: u64,
+    sel: u8,
+    baud: u32,
+    fmt: u8,
+    auto_ign: bool,
+    routine: &[u8],
+    args: &[u32],
+    data: LoopData,
+    sink: Sink,
+) -> Result<Vec<u8>> {
+    let step = args.get(2).copied().unwrap_or(1).max(1); // arg2 = stride (sweep); >=1
+    let mut out: Vec<u8> = Vec::new();
+    let mut consumer = |d: &[u8], meta: PassMeta, s: &mut dyn FnMut(Event)| match data {
+        LoopData::SaveBin => out.extend_from_slice(d),
+        LoopData::Sweep => {
+            // Anchor this pass's samples to the cursor: a completed window leaves cursor = next address, a
+            // fault leaves cursor = the dead address; either way the drained samples sit just below it.
+            let n = (d.len() / 2) as u32;
+            let base = meta.cursor.wrapping_sub(n.wrapping_mul(step));
+            for i in 0..n as usize {
+                let val = u16::from_be_bytes([d[2 * i], d[2 * i + 1]]);
+                let addr = base.wrapping_add((i as u32).wrapping_mul(step));
+                s(Event::Log(format!("    0x{addr:08X} = 0x{val:04X}")));
+            }
+        }
+        LoopData::None => {
+            s(Event::Log(format!(
+                "    pass {} - cursor 0x{:08X}, COUNT {}{}", meta.pass, meta.cursor, meta.count, if meta.done { ", DONE" } else { "" }
+            )));
+        }
+    };
+    mfg_loop_exec(
+        br, off_ms, threshold_mv, first_delay, attempts, sel, baud, fmt, auto_ign, routine, args,
+        data.skip_faults(), &mut consumer, sink,
+    )?;
+    Ok(out)
+}
+
+/// mfg raw: enter the session, optionally raise to level 3, then send ONE arbitrary framed command
+/// (`payload` = [class, sub, params..]; the host appends the len + sum) and print the tagged reply. For
+/// empirically probing the mfg protocol (e.g. 0xA0 '1' = session info). Read-only unless the payload itself
+/// writes; a command that hangs the module needs a KL30 power cycle. Reuses the standard session entry, so
+/// it works on both links; level-gated classes (0xA4/0xA5/0xA6) need `raise`.
+#[allow(clippy::too_many_arguments)]
+pub fn mfg_raw(
+    br: &mut Bridge,
+    off_ms: u64,
+    threshold_mv: u16,
+    first_delay: u64,
+    attempts: u64,
+    sel: u8,
+    baud: u32,
+    fmt: u8,
+    auto_ign: bool,
+    payload: &[u8],
+    raise: bool,
+    sink: Sink,
+) -> Result<()> {
+    ensure!(!payload.is_empty(), "mfg raw: empty payload - give at least a class byte (e.g. A0 31).");
+    let frame = mfg_build_frame(payload);
+    sink(Event::Log(format!(
+        "mfg raw: payload {} -> frame {} (len {} + sum). The module runs it verbatim; a hang needs a KL30 power cycle.",
+        hexs(payload),
+        hexs(&frame),
+        payload.len()
+    )));
+    if mfg_enter(br, off_ms, threshold_mv, first_delay, attempts, sel, baud, fmt, auto_ign, sink)?.is_none() {
+        br.relay_set(false).ok();
+        sink(Event::Log("mfg raw: could not enter the session.".into()));
+        return Ok(());
+    }
+    std::thread::sleep(Duration::from_millis(200));
+
+    if raise {
+        let raise3 = mfg_build_frame(&[0xA3u8, b'3', 0x00, 0x00, b'1', b'6']);
+        let rr = mfg_tx_one(br, &raise3, sink);
+        match mfg_parse_reply(&rr, &raise3) {
+            Some((0x66, p)) => sink(Event::Log(format!("  level raise: level {}", p.iter().map(|&b| b as char).collect::<String>()))),
+            Some((t, _)) => sink(Event::Log(format!("  level raise: tag 0x{t:02X} (expected 'f'); level-3 may have been refused."))),
+            None => sink(Event::Log("  level raise: no parseable reply; level-3 may have been refused.".into())),
+        }
+    }
+
+    let rx = mfg_tx_one(br, &frame, sink);
+    match mfg_parse_reply(&rx, &frame) {
+        Some((tag, p)) => {
+            let tagc = if (0x20..0x7f).contains(&tag) { tag as char } else { '.' };
+            let ascii: String = p.iter().map(|&b| if (0x20..0x7f).contains(&b) { b as char } else { '.' }).collect();
+            sink(Event::Log(format!(
+                "  reply: tag 0x{tag:02X} ('{tagc}'), {} byte(s): {} | \"{ascii}\"",
+                p.len(),
+                hexs(&p)
+            )));
+        }
+        None => sink(Event::Log(format!("  reply: no parseable mfg frame. raw rx: {}", hexs(&rx)))),
+    }
+
+    mfg_session_teardown(br, sink);
     Ok(())
 }
 
@@ -1607,6 +2411,41 @@ pub fn mfg_mmio_sweep(
         sink(Event::Log(format!("  NOTE: stopped on a hang at 0x{a:08X}. KL30 power-cycle; resume with --start 0x{:08X}.", a.wrapping_add(step))));
     }
     Ok(())
+}
+
+/// Stage the K/L/K/O frames and trigger the exec. With `verbose`, logs the full per-frame transcript
+/// (each frame + parsed reply) for debugging a stage failure; otherwise stages quietly and logs one
+/// summary line (L-frame count + whether the control byte latched exec-ready). Either way the caller's
+/// read-back (mailbox header, or 0xA4 reads in no-mailbox mode) is the real verification.
+fn stage_and_exec(br: &mut Bridge, frames: &(Vec<u8>, Vec<Vec<u8>>, Vec<u8>, Vec<u8>), verbose: bool, sink: Sink) {
+    let (k_init, l_frames, k_final, o_exec) = frames;
+    if verbose {
+        sink(Event::Log("  K-init / L-append / K-finalize:".into()));
+        log_frame_reply(br, k_init, sink);
+        for lf in l_frames {
+            log_frame_reply(br, lf, sink);
+        }
+        log_frame_reply(br, k_final, sink);
+    } else {
+        let _ = mfg_tx_one_quiet(br, k_init);
+        for lf in l_frames {
+            let _ = mfg_tx_one_quiet(br, lf);
+        }
+        let _ = mfg_tx_one_quiet(br, k_final);
+    }
+    let ctrl = mfg_read_reply(br, EXEC_CTRL, 1);
+    let ready = matches!(&ctrl, Some((0x72, g)) if g.first() == Some(&0x80));
+    sink(Event::Log(format!(
+        "  staged: K-init + {} L-append + K-finalize; control byte @0x{EXEC_CTRL:08X} {}.",
+        l_frames.len(),
+        if ready { "0x80 exec-ready" } else { "not confirmed exec-ready" }
+    )));
+    if verbose {
+        sink(Event::Log("  O-exec (trigger jsr):".into()));
+        let _ = mfg_tx_one(br, o_exec, sink);
+    } else {
+        let _ = mfg_tx_one_quiet(br, o_exec);
+    }
 }
 
 /// Send one framed command on an open session and log its parsed reply (tag + ascii), for the K/L/K/O
@@ -2100,6 +2939,7 @@ fn mfg_session_teardown(br: &mut Bridge, sink: Sink) {
     } else {
         br.kline_close().ok();
         br.relay_set(false).ok();
+        sink(Event::Ign(false));
     }
 }
 
@@ -2652,8 +3492,9 @@ fn kline_response_timeout(br: &mut Bridge, ms: u64) -> Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::{
-        exec_finalize_p1, exec_frames, exec_stub, exec_write_frame, mcore_build_u32, mfg_build_frame,
-        mfg_parse_reply, mmio_probe_stub, parse_hex_bytes, EXEC_CTRL, EXEC_MARK, REG_SCRATCH,
+        exec_finalize_p1, exec_frames, exec_stub, exec_write_frame, mcore_build_u32,
+        mfg_build_frame, mfg_parse_reply, mmio_probe_stub, parse_hex_bytes, EXEC_CTRL, EXEC_MARK,
+        REG_SCRATCH,
     };
 
     // Real bench capture (dump of 0x1BC36): echo of our 0xA4 'U' frame, then an 0xE5-marked 'r' reply that
