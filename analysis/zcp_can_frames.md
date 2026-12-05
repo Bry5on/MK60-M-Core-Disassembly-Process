@@ -49,7 +49,7 @@ Record 0 at 0x3E1EA (0x3DCFE), 21 signals. The *IO n* column is the KWP output-c
 | 6 | 8 | 0x1DAD8 (0x1D81A) | torque request byte 0x40078A | 4 |
 | 7.1 | 1 | 0x1DDE0 (0x1DB2E) | driver mode 4 active (see `zcp_m_track_mode.md`) | 0xB |
 | 7.2 | 1 | 0x1DA4E (0x1D79C) | above 1000 in the speed word 0x401068 or with all wheels invalid: latched 1 when 0x400E32 bits 3..5 are set and bit 4 of 0x400E30 is clear (bit 4 of 0x4007A2) | 0xC |
-| 7.4 | 2 | 0x1D67C (0x1D3B6) | from the indication byte 0x4008D0 of driver-mode channel 0: 3 when its low 7 bits are 3, else its bit 7 | — |
+| 7.4 | 2 | 0x1D67C (0x1D3B6) | from the indication byte 0x4008D0, which is indication slot 0 driven by the channel-1 (coded feature-3) handler 0x22440, not by channel 0: 3 when its low 7 bits are 3, else its bit 7 | — |
 | 7.6 | 1 | 0x1DCE2 (0x1DA08) | bit 4 of 0x400959 | — |
 | 7.7 | 1 | 0x1D62C (0x1D366) | the port-input switch 0x171CA (bit 5 of 0x40063D) | — |
 

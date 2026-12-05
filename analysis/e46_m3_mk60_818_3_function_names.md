@@ -136,7 +136,7 @@ A further listing pass (`e46_m3_mk60_818_3_decode_batch8.md`) named 39 still-unn
 A further listing pass (`e46_m3_mk60_818_3_decode_batches_9_12.md`) named 174 still-unnamed function bodies. Highlights:
 
 - Driver-mode tyre/field cluster, including `drvmode_select_dispatch_239ac` `0x0239AC` and `drvmode_eeprom_calc_23b9c` `0x023B9C`.
-- Channel block/filter/dispatch family (`channel_b_block_compute_d162` `0x02D162`, `channel_dispatch_*`, `channel_calc_dispatch_*`).
+- Channel block/filter/dispatch family (`channel_dispatch_*`, `channel_calc_dispatch_*`; `0x02D162` was `channel_b_block_compute_d162` and is now `rpa_state_init`, see the feature-3 section at the end).
 - Diagnostic path: `diag_select_dispatch_1477e` `0x01477E`, `diag_main_dispatch_13630` `0x013630`, and `diag_record_calc_*`.
 - NVM: `nvm_param_dispatch_3109a` `0x03109A`, `nvm_commit_block_32022` `0x032022` / `nvm_commit_block_321cc` `0x0321CC`, `nvm_seq_calc_31a82` `0x031A82`.
 - Top-level scheduler `task_main_dispatch_1804a` `0x01804A` (callees include `asic_io_dispatch`, `asic_selftest`, `mfg_command_dispatch_main`, `can_veh_task_dispatch`), plus `valve_dispatch_1f44c` `0x01F44C`, `tcs_slip_dispatch_36492` `0x036492`, `can_rx_dispatch_17dec` `0x017DEC`, `uart_rx_dispatch_1b7d8` `0x01B7D8`, `system_init_dispatch_16c4e` `0x016C4E`, `can_tx_table_dispatch_1b6aa` `0x01B6AA`, and `timer_config_c79c` `0x03C79C`.
@@ -163,10 +163,10 @@ A further listing pass (`e46_m3_mk60_818_3_decode_batch14.md`) named 214 still-u
 
 - After this pass every prologue-detected / call-target function body in `0x0–0x3FFFF` has a catalog name.
 - A5xx–A8xx corrections (held out of batches 10/11, added as new rows): `channel_field_calc_a568` `0x00A568`, `channel_field_calc_a5c0` `0x00A5C0`, `channel_field_calc_a62c` `0x00A62C`, `channel_field_calc_a720` `0x00A720`, `channel_field_calc_a822` `0x00A822`.
-- Seven new orphan-class tiny bodies with no static inbound: `leaf_calc_15d5c` `0x015D5C`, `asic_set_1a30c` `0x01A30C`, `leaf_calc_1b7c2` `0x01B7C2`, `leaf_calc_2d428` `0x02D428`, `channel_set_2d604` `0x02D604`, `nvm_set_30cb0` `0x030CB0`, `leaf_calc_3c118` `0x03C118`.
+- Seven new orphan-class tiny bodies with no static inbound: `leaf_calc_15d5c` `0x015D5C`, `asic_set_1a30c` `0x01A30C`, `leaf_calc_1b7c2` `0x01B7C2`, `leaf_calc_2d428` `0x02D428` (now `rpa_kwp_reset_0x25`), `channel_set_2d604` `0x02D604`, `nvm_set_30cb0` `0x030CB0`, `leaf_calc_3c118` `0x03C118`.
 - Skipped 11 collisions (existing names left unchanged): ten `*_altentry_*` proposals that landed on orphan-map entries, and `0x03BF10` which remains `ef8004_cfg_bit0_rmw`.
 
-Twenty previously undefined entries were created as functions when the names were applied: `ret_stub_1bd4` `0x001BD4`, `diag_set_1545c` `0x01545C`, `leaf_calc_15d5c` `0x015D5C`, `leaf_calc_16744` `0x016744`, `asic_get_17004` `0x017004`, `asic_get_17026` `0x017026`, `asic_set_1936a` `0x01936A`, `channel_set_21af8` `0x021AF8`, `channel_get_21cb8` `0x021CB8`, `channel_set_21d48` `0x021D48`, `yaw_calc_2b510` `0x02B510`, `leaf_calc_2cbce` `0x02CBCE`, `leaf_calc_2d428` `0x02D428`, `channel_set_2d604` `0x02D604`, `nvm_set_30d86` `0x030D86`, `diag_get_30f5c` `0x030F5C`, `leaf_calc_34f68` `0x034F68`, `ram_flag_3b4f0` `0x03B4F0`, `leaf_calc_3b6f4` `0x03B6F4`, `leaf_calc_3bb98` `0x03BB98`.
+Twenty previously undefined entries were created as functions when the names were applied: `ret_stub_1bd4` `0x001BD4`, `diag_set_1545c` `0x01545C`, `leaf_calc_15d5c` `0x015D5C`, `leaf_calc_16744` `0x016744`, `asic_get_17004` `0x017004`, `asic_get_17026` `0x017026`, `asic_set_1936a` `0x01936A`, `channel_set_21af8` `0x021AF8`, `channel_get_21cb8` `0x021CB8`, `channel_set_21d48` `0x021D48`, `yaw_calc_2b510` `0x02B510`, `leaf_calc_2cbce` `0x02CBCE`, `leaf_calc_2d428` `0x02D428` (now `rpa_kwp_reset_0x25`), `channel_set_2d604` `0x02D604`, `nvm_set_30d86` `0x030D86`, `diag_get_30f5c` `0x030F5C`, `leaf_calc_34f68` `0x034F68`, `ram_flag_3b4f0` `0x03B4F0`, `leaf_calc_3b6f4` `0x03B6F4`, `leaf_calc_3bb98` `0x03BB98`.
 
 
 ## Orphan resolution (2026-11-29)
@@ -190,3 +190,23 @@ RAM labels: six existing names were updated where the identity is clearly better
 The companion dataset-10 comparison of the 818.3 ZC5 image against the 817.3 ZCP image is `e46_m3_mk60_818_3_zcp_dataset10_edit_list.md` (30 cells plus the main-range check word; **CCE4DB57 is valid only for all 30 cells on ZC5**).
 
 The catalog is now **1117** named functions and **181** user labels (1298 rows); confidence on the full catalog is **240 [C]**, **874 [I]**, **3 [?]** for functions and **134 [C]** / **41 [I]** / **6 [?]** for labels.
+
+## Feature-3 / RPA button path names (2026-12-04)
+
+Nine names on the coded feature-3 block and its button were replaced and one basis was corrected; the evidence is in `e46_m3_mk60_818_3_rpa_button.md`. Old names are kept as `formerly X` in the basis. The identity is [I]: coded feature 3 carries the NCS tyre-pressure keyword and the block has the shape of the E9x RPA reset (KWP routine `0x25` / `0x26`), but nothing in the image names it. The KWP routine `0x25` and `0x26` roles themselves are [C].
+
+| Addr | Formerly | Now | Conf |
+|---|---|---|---|
+| `0x01711C` | `driver_mode_ch1_gpio_get` | `rpa_reset_button_gpio_get` | [I] |
+| `0x021F18` | `driver_mode_ch1_optional` | `rpa_button_handler` | [I] |
+| `0x40086C` (label) | `driver_mode_ch1` | `rpa_button_mode` | [I] |
+| `0x01D4F0` | `can_153_get_b7_mode_bits` | `can_153_get_b7_rpa_lamp` | [I] |
+| `0x02CDA0` | `channel_mode_update_cda0` | `rpa_enable_conditions` | [I] |
+| `0x02D162` | `channel_b_block_compute_d162` | `rpa_state_init` | [I] |
+| `0x02D2CC` | `channel_struct_calc_d2cc` | `rpa_reset_full` | [I] |
+| `0x02D428` | `leaf_calc_2d428` | `rpa_kwp_reset_0x25` | [I] |
+| `0x02D6C4` | `channel_set_2d6c4` | `rpa_status_set_persist` | [I] |
+
+`mode_transition_valid` (`0x021B8C`) keeps its name and goes from [I] to [C]: the check returns 1 but, for channel 0, can replace the proposed mode with the last published one (veto) depending on `0x400932` bits 0 and 4 and `0x400EB4` bit 0; channel 1 is never vetoed.
+
+The catalog stays at 1298 rows. A recount of the CSV now gives **238 [C]**, **876 [I]**, **3 [?]** for functions (the paragraph above, written on 2026-11-29, quotes 240 / 874 / 3; this recount includes the one [I] → [C] change here) and **134 [C]** / **41 [I]** / **6 [?]** for labels.

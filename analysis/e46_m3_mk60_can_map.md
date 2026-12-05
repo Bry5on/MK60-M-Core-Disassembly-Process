@@ -101,7 +101,7 @@ All three frames are DLC 8, period 1 tick (10 ms), flags `0x08`.
 | 6 | 8 | `0x1D94C` | `can_153_torque_b1` `0x400786` **[C]** |
 | 7.1 | 1 | `0x1DC54` | MDM / mode-4 **status** (`can_153_mdm_status_bit`), from `_is_mdm` — not from CAN `0x615` **[C]** |
 | 7.2 | 1 | `0x1D8C2` | latched 1 above 1000 in `0x401038`, or with all wheels invalid **[I]** |
-| 7.4 | 2 | `0x1D4F0` | driver-mode indication **[I]** (RAM pool lost in the decomp) |
+| 7.4 | 2 | `0x1D4F0` (`can_153_get_b7_rpa_lamp`) | indication slot 0 (active byte `0x4008A8[0]`): 3 if its low 7 bits are 3 (steady), else the blink bit **[C]**; slot 0 is written only by `rpa_button_handler` and the lamp test, so this is the coded feature-3 (RPA) lamp request **[I]** |
 | 7.6 | 1 | `0x1DB56` | `0x400931` bit 4 **[C]** |
 | 7.7 | 1 | `0x1D4A0` | port-input switch **[I]** |
 
@@ -194,7 +194,7 @@ Ambient temperature at byte 3, night lighting at byte 1 bit 2, and displayed spe
 
 0x400726 is a write-only location. The only 32-bit immediate of that address in the image is the setter’s literal pool. Nothing in this firmware reads the byte, so it does not gate `driver_mode_get`, the mode word `0x400868`, the cached flag `0x401015`, `_is_mdm`, or `0x153` byte 7 bit 1.
 
-The mode word is written only by `driver_mode_init` (`0x21870`) and by the two-channel button state machine (`driver_mode_button_sm` `0x218BA` → `driver_mode_table_lookup` `0x217C0`). Channel 0, the only channel `_is_mdm` reads, is the **hardwired DSC / M button**: `dsc_button_gpio_get` (`0x170C6`) looks at GPIO shadow `0x40063A` bit 6 (pressed when set), copied from the port by `gpio_input_shadow_copy` (`0x1704A`). Channel 1 is a **different hardwired pin** (`driver_mode_ch1_gpio_get` `0x1711C`, `0x40063B` bit 6, pressed when clear), used for the second optional coded function (modes 8–11), not for M-track and not for this CAN bit. KWP status, when feature 3 is coded, also reports that GPIO getter, not 0x400726.
+The mode word is written only by `driver_mode_init` (`0x21870`) and by the two-channel button state machine (`driver_mode_button_sm` `0x218BA` → `driver_mode_table_lookup` `0x217C0`). Channel 0, the only channel `_is_mdm` reads, is the **hardwired DSC / M button**: `dsc_button_gpio_get` (`0x170C6`) looks at GPIO shadow `0x40063A` bit 6 (pressed when set), copied from the port by `gpio_input_shadow_copy` (`0x1704A`). Channel 1 is a **different hardwired pin** (`rpa_reset_button_gpio_get` `0x1711C`, formerly `driver_mode_ch1_gpio_get`; `0x40063B` bit 6, pressed when clear), used for the coded feature-3 (RPA) block (channel-1 modes 8–14), not for M-track and not for this CAN bit. KWP status, when feature 3 is coded, also reports that GPIO getter, not 0x400726.
 
 The physical button does not have to agree with 0x615 byte 1 bit 1; they are independent, and only the button sets the mode. A timeout or a missing 0x615 frame posts 0xB0004 and sets 0x400729 bit 7; it does not change the mode. Details of the GPIO path are in `e46_m3_mk60_mtrack_mode4.md`.
 
