@@ -1,6 +1,6 @@
 # E46 MK60 flash programmability and the SGFM flash module
 
-Hand-written note (2026-11-21; updated 2026-12-02). Companion to `e46_m3_mk60_kline_access_and_flash.md`,
+Hand-written note (2026-11-21; updated 2026-12-17). Companion to `e46_m3_mk60_kline_access_and_flash.md`,
 `e46_m3_mk60_image_check_word.md`, `e46_m3_non_zcp_mk60_image.md`, `nonm_mk60_image.md` and
 `zcp_mk60_image.md`. Addresses are from the 818.3 non-ZCP image unless a twin is named. This is a
 description of what the three E46 application images contain and do not contain; it is not a
@@ -240,6 +240,21 @@ On the 144-pin part the OnCE pins are **interleaved with address lines** (not a
 contiguous block). On the 100-pin part they cluster at 92–99 with DE/TRST at the
 end. Either way the datasheet places this group on the package edge toward Pin 1 /
 the crystal side on typical layouts — matching the left-edge hunt order above.
+
+**Package pin count (board photos 2026-12-07):** On the 813.3 M3 board
+(`SC550037MFU33`) and the 820.3 non-M board, the MCU is a 100-pin QFP, with 25
+pins on a side. This is a photo count, not a continuity check. It selects the
+**100-pin** column of Table 3-1 as the catalog orientation hint (TCLK 92, TDI 93,
+TDO 94, TMS 95, TRST 98, DE 99, RESET 83). The 818.3 (M3) MCU was not counted in
+those photos, so this count is not claimed for the 818.3.
+
+Which corner is pin 1 is **not confirmed**. A corner dimple was used only as a
+working assumption when those catalog numbers were marked on the 820.3 photo.
+No separate pin-1 mark was seen on the pads or the silkscreen, so treating the
+dimple as pin 1 is an inference. Do not attach a probe from the Table 3-1
+numbers, and do not treat the dimple as pin 1, until a power-off continuity
+check establishes the numbering. The `SC5500xx` parts are custom masks, not
+catalog MMC2114s, so those numbers stay an edge hint only.
 
 **First read-only TAP checks (catalog MMC2114 reference) [C]:** This subsection
 is MMC2114/D Rev.1 (April 2002) only — Section 22 and Appendix A.4.2, same
