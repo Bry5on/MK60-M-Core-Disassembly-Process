@@ -16,13 +16,11 @@ strip = true
 
 [dependencies]
 e46-mk60-tool-core = { path = "../core" }
+e46-mk60-tool-flash = { path = "../flash" }
 eframe = "0.29"  # glow (OpenGL) renderer by default - used on macOS, Linux, and x64 Windows
 rfd = "0.15"   # cross-platform native file dialogs (macOS/Windows/Linux, one API)
 anyhow = "1"
-# Firmware provisioning (flash/backup/restore). Pure-Rust esptool equivalent; library only.
-espflash = { version = "4.7", default-features = false, features = ["serialport"] }
-serialport = "4"  # port enumeration + opening for the flasher
-sha2 = "0.10"  # fingerprint backups
+serialport = "4"  # port enumeration for the top-bar port dropdown
 
 # ARM64 Windows has no hardware OpenGL, so add the wgpu (Direct3D 12) renderer there only. This stacks the
 # "wgpu" feature on top of eframe's defaults for this target alone; main() selects it at runtime. Every other

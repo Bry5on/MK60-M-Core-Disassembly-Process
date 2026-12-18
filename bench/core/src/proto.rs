@@ -3,6 +3,8 @@
 
 pub const SYNC: u8 = 0x55;
 
+include!(concat!(env!("OUT_DIR"), "/fw_ver.rs"));
+
 // host -> dongle
 pub const CMD_PING: u8 = 0x01;
 pub const CMD_CAN_OPEN: u8 = 0x10;

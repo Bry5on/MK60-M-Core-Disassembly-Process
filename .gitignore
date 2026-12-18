@@ -11,7 +11,9 @@ projects/
 *.rep/
 *.lock
 *.lock~
+work/
 
 # OS / editor cruft
 .DS_Store
 *.swp
+.agents/

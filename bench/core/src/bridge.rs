@@ -213,6 +213,14 @@ impl Bridge {
         self.trace = on;
     }
 
+    /// Temporarily adjust the serial port read timeout (e.g. 2 ms during high-rate CAN burst loops
+    /// to avoid 20 ms idle stalls per burst, restoring 20 ms afterward).
+    pub fn set_timeout(&mut self, timeout: Duration) {
+        if let Some(p) = self.port.as_deref_mut() {
+            let _ = p.set_timeout(timeout);
+        }
+    }
+
     /// Recover the link, surviving a full dongle reboot. The firmware Task-Watchdog reboots the ESP32
     /// on a hang, which makes the USB-CDC port DISAPPEAR and re-enumerate a few seconds later (possibly
     /// under a different /dev name). Drop the handle, then POLL for up to ~10 s: prefer the original
@@ -418,6 +426,40 @@ impl Bridge {
                 Err(e) => return Err(e.into()),
             }
         }
+    }
+
+    /// Non-blocking drain of any frames already buffered in the decoder or OS serial RX buffer.
+    /// Unlike `while let Ok(Some(_)) = br.poll() {}`, this never waits for the 20 ms serial read
+    /// timeout and cannot loop forever when periodic CAN frames are streaming continuously.
+    pub fn drain_ready(&mut self) -> usize {
+        let mut dropped = 0usize;
+        while self.dec.next_frame().is_some() {
+            dropped += 1;
+        }
+        if let Some(p) = self.port.as_deref_mut() {
+            let mut b = [0u8; 1024];
+            for _ in 0..64 {
+                let avail = p.bytes_to_read().unwrap_or(0) as usize;
+                if avail == 0 {
+                    break;
+                }
+                let want = avail.min(b.len());
+                match p.read(&mut b[..want]) {
+                    Ok(n) if n > 0 => {
+                        if self.kind.is_cable() {
+                            dropped += 1;
+                        } else {
+                            self.dec.push(&b[..n]);
+                            while self.dec.next_frame().is_some() {
+                                dropped += 1;
+                            }
+                        }
+                    }
+                    _ => break,
+                }
+            }
+        }
+        dropped
     }
 
     /// Block until a frame of `cmd` arrives or `timeout` elapses.

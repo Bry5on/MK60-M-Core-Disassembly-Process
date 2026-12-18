@@ -5,7 +5,7 @@
 # depend on core once the bus flows are validated and we wire it to real calls.
 [workspace]
 resolver = "2"
-members = ["core", "host"]
+members = ["core", "flash", "host"]
 exclude = ["gui"]
 
 # Release builds are distributed, so strip symbol/debug tables (smaller, less to leak). The absolute

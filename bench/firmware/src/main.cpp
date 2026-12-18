@@ -29,28 +29,76 @@ static uint16_t crc16(const uint8_t* d, size_t n, uint16_t crc) {
 }
 
 // ---------- framed event -> PC ----------
-// `droppable`: true ONLY for the high-volume broadcast stream (EVT_CAN_RX) - DROP the frame if the CDC
-// TX buffer is full, so a CAN flood can never block the loop. false for the command REPLIES the host
-// blocks on (EVT_INFO, EVT_KLINE_RX, EVT_ERROR): deliver them reliably, with a BOUNDED ~500 ms wait
-// (feeding the watchdog) so even a pathological stall can't reach the watchdog timeout.
+// Track active host traffic + consecutive USB-CDC TX stalls (see send_frame).
+static bool     host_seen = false;
+static uint32_t last_cmd_ms = 0;
+#if ARDUINO_USB_CDC_ON_BOOT
+static uint8_t  cdc_tx_stalls = 0;
+static uint32_t last_usb_tx_us = 0;
+#endif
+
+static uint16_t encode_frame(uint8_t* dst, uint8_t cmd, const uint8_t* p, uint16_t len) {
+  dst[0] = PROTO_SYNC;
+  dst[1] = cmd;
+  dst[2] = (uint8_t)(len & 0xFF);
+  dst[3] = (uint8_t)(len >> 8);
+  if (len) memcpy(dst + 4, p, len);
+  uint16_t c = crc16(dst + 1, 3 + len, 0xFFFF);  // CRC over CMD + LEN + PAYLOAD
+  dst[4 + len]     = (uint8_t)(c & 0xFF);
+  dst[4 + len + 1] = (uint8_t)(c >> 8);
+  return (uint16_t)(4 + len + 2);
+}
+
+// `droppable`: true ONLY for advisory/broadcast events (EVT_CAN_STATE, EVT_CAN_RX) - drop if the
+// TX FIFO doesn't have room right now so a flood can never block loop().
+// false for replies the host blocks on (EVT_INFO, EVT_KLINE_RX, EVT_SPI_RX, EVT_ERROR): send in
+// <=64-byte chunks (ESP32-S3 TinyUSB TX FIFO is 64 B, so waiting for >64 B would always time out)
+// with a bounded 500 ms wait per chunk. If USB-CDC stays permanently stalled while the host is
+// actively sending commands, self-heal via esp_restart() instead of wedging until physical replug.
 static void send_frame(uint8_t cmd, const uint8_t* p, uint16_t len, bool droppable) {
-  uint16_t total = 4 + len + 2;
-  if ((int)Serial.availableForWrite() < (int)total) {
-    if (droppable) return;  // broadcast: drop and move on
-    uint32_t t0 = millis();
-    while ((int)Serial.availableForWrite() < (int)total) {
-      if (millis() - t0 > 500) return;  // give up after 500 ms (still below the watchdog)
-      esp_task_wdt_reset();
-      delay(1);
-    }
+  static uint8_t buf[608];  // max payload = sizeof(rxbuf) (600) + 4 B hdr + 2 B crc
+  uint16_t total = (uint16_t)(4 + len + 2);
+  if (total > sizeof(buf)) return;
+  encode_frame(buf, cmd, p, len);
+
+  if (droppable) {
+    if ((int)Serial.availableForWrite() < (int)total) return;
+    Serial.write(buf, total);
+#if ARDUINO_USB_CDC_ON_BOOT
+    last_usb_tx_us = micros();
+#endif
+    return;
   }
-  uint8_t hdr[4] = { PROTO_SYNC, cmd, (uint8_t)(len & 0xFF), (uint8_t)(len >> 8) };
-  uint16_t c = crc16(hdr + 1, 3, 0xFFFF);  // CRC over CMD + LEN + PAYLOAD
-  c = crc16(p, len, c);
-  Serial.write(hdr, 4);
-  if (len) Serial.write(p, len);
-  uint8_t cb[2] = { (uint8_t)(c & 0xFF), (uint8_t)(c >> 8) };
-  Serial.write(cb, 2);
+
+  uint16_t off = 0;
+  while (off < total) {
+    uint16_t chunk = (uint16_t)(total - off);
+    if (chunk > 64) chunk = 64;
+    if ((int)Serial.availableForWrite() < (int)chunk) {
+      uint32_t t0 = millis();
+      while ((int)Serial.availableForWrite() < (int)chunk) {
+        if (millis() - t0 > 500) {
+#if ARDUINO_USB_CDC_ON_BOOT
+          if (host_seen && (millis() - last_cmd_ms) < 5000) {
+            if (++cdc_tx_stalls >= 4) {
+              esp_restart();  // TinyUSB IN endpoint wedged while host active - self-heal
+            }
+          }
+#endif
+          return;  // give up after 500 ms (still below the 8 s task watchdog)
+        }
+        esp_task_wdt_reset();
+        delay(1);
+      }
+    }
+    Serial.write(buf + off, chunk);
+#if ARDUINO_USB_CDC_ON_BOOT
+    cdc_tx_stalls = 0;
+    last_usb_tx_us = micros();
+#endif
+    off = (uint16_t)(off + chunk);
+    if (off < total) delayMicroseconds(250);  // let TinyUSB drain the 64 B packet before next chunk
+  }
 }
 static uint8_t boot_reason = 0;  // esp_reset_reason() captured once at boot
 static void send_info() {
@@ -94,6 +142,7 @@ static void can_open(uint8_t mode) {
   can_mode = mode;
   twai_general_config_t g = TWAI_GENERAL_CONFIG_DEFAULT(
       (gpio_num_t)CAN_TX, (gpio_num_t)CAN_RX, mode ? TWAI_MODE_LISTEN_ONLY : TWAI_MODE_NORMAL);
+  g.rx_queue_len = 64;  // default 5 overflows on back-to-back 500k burst dumps; 64 holds 512 B in ISR ring
   twai_timing_config_t t = TWAI_TIMING_CONFIG_500KBITS();   // 500k only
   twai_filter_config_t f = TWAI_FILTER_CONFIG_ACCEPT_ALL(); // host does the filtering
   if (twai_driver_install(&g, &t, &f) == ESP_OK && twai_start() == ESP_OK) {
@@ -153,12 +202,26 @@ static void can_service() {
     uint8_t s[1] = { 0x00 }; send_frame(EVT_CAN_STATE, s, 1, true);
   }
 }
-// Drain received CAN frames to the host. Called ONLY when CAN is open; bounded so a noisy bus can't
-// spin this loop and starve the rest of loop().
+// Drain received CAN frames to the host. Called ONLY when CAN is open.
+// On ESP32-S3 native USB-CDC (TinyUSB, 64 B TX FIFO), calling Serial.write() back-to-back per frame
+// invokes tud_cdc_n_write_flush() on Core 1 concurrently with TinyUSB's usbd task on Core 0 and can
+// stall the IN endpoint under sustained bursts. Instead:
+//   1) Pace consecutive CAN USB writes to >=500 us (still 3 frames / 500 us = 6,000 fps > 500k wire max).
+//   2) Check availableForWrite() BEFORE popping twai_receive() so frames stay buffered in TWAI's
+//      64-frame ISR ring while USB drains rather than being dropped.
+//   3) Pack up to 3 EVT_CAN_RX frames (3 * 21 = 63 B <= 64 B USB bulk packet) into ONE Serial.write().
 static void can_poll() {
+#if ARDUINO_USB_CDC_ON_BOOT
+  if ((uint32_t)(micros() - last_usb_tx_us) < 500) return;
+#endif
+  int avail = Serial.availableForWrite();
+  if (avail < 21) return;  // leave frames safely in TWAI's 64-frame RX queue until TX FIFO has room
+  int limit = (avail > 63) ? 63 : avail;
+
+  uint8_t batch[64];
+  uint16_t batch_len = 0;
   twai_message_t rx;
-  int budget = 32;
-  while (budget-- > 0 && twai_receive(&rx, 0) == ESP_OK) {
+  while (batch_len + 21 <= limit && twai_receive(&rx, 0) == ESP_OK) {
     uint8_t p[3 + 8 + 4]; uint16_t n = 0;
     p[n++] = rx.identifier & 0xFF; p[n++] = (rx.identifier >> 8) & 0xFF;
     uint8_t dlc = rx.data_length_code; if (dlc > 8) dlc = 8;
@@ -166,7 +229,14 @@ static void can_poll() {
     for (int i = 0; i < dlc; i++) p[n++] = rx.data[i];
     uint32_t ts = micros();
     p[n++] = ts; p[n++] = ts >> 8; p[n++] = ts >> 16; p[n++] = ts >> 24;
-    send_frame(EVT_CAN_RX, p, n, true);  // broadcast - droppable
+    batch_len = (uint16_t)(batch_len + encode_frame(batch + batch_len, EVT_CAN_RX, p, n));
+  }
+  if (batch_len) {
+    Serial.write(batch, batch_len);
+#if ARDUINO_USB_CDC_ON_BOOT
+    cdc_tx_stalls = 0;
+    last_usb_tx_us = micros();
+#endif
   }
 }
 
@@ -241,9 +311,9 @@ static void kline_knock(uint8_t sel, uint8_t gap_ms, uint8_t sel_reps) {
   }
 }
 static void kline_poll() {
-  // Cap each EVT_KLINE_RX at 192 bytes so one frame always fits the CDC TX ring (keeps drop-on-full in
-  // send_frame meaningful); the host concatenates EVT_KLINE_RX payloads, so splitting is transparent.
-  uint8_t p[192]; uint16_t n = 0;
+  // Cap each EVT_KLINE_RX at 56 bytes (56 + 6 = 62 B <= 64 B TinyUSB bulk packet) so one frame
+  // always fits a single USB-CDC TX packet; the host concatenates EVT_KLINE_RX payloads transparently.
+  uint8_t p[56]; uint16_t n = 0;
   while (kl_up && Serial2.available() && n < sizeof(p)) p[n++] = (uint8_t)Serial2.read();
   if (n) send_frame(EVT_KLINE_RX, p, n, false);  // K-line reply the host waits on - deliver reliably
 }
@@ -336,6 +406,8 @@ static void relay_safety_tick() {
 
 // ---------- command dispatch ----------
 static void handle_cmd(uint8_t cmd, const uint8_t* p, uint16_t len) {
+  host_seen = true;
+  last_cmd_ms = millis();
   switch (cmd) {
     case CMD_PING:          send_info(); break;
     case CMD_CAN_OPEN:      if (len >= 2) can_open(p[1]); break;  // p[0]=bitrate (ignored, 500k), p[1]=mode

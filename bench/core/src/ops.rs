@@ -775,6 +775,42 @@ pub fn data_dir() -> Option<std::path::PathBuf> {
         .map(|h| std::path::PathBuf::from(h).join(".e46-mk60-tool"))
 }
 
+/// Path storing the Gauge.S FW version the user dismissed update alerts for (shared by CLI and GUI).
+fn fw_alert_dismissed_path() -> Option<std::path::PathBuf> {
+    data_dir().map(|d| d.join("fw_alert_dismissed"))
+}
+
+/// Highest expected FW version for which the user chose "Don't show again", if any.
+pub fn fw_alert_dismissed() -> Option<u16> {
+    let raw = std::fs::read_to_string(fw_alert_dismissed_path()?).ok()?;
+    let tok = raw.trim();
+    if let Some(hex) = tok.strip_prefix("0x").or_else(|| tok.strip_prefix("0X")) {
+        u16::from_str_radix(hex, 16).ok()
+    } else {
+        tok.parse::<u16>().ok()
+    }
+}
+
+/// Remember that the user dismissed the update alert for `expected_ver` (a future bump will re-alert).
+pub fn dismiss_fw_alert(expected_ver: u16) {
+    if let Some(p) = fw_alert_dismissed_path() {
+        if let Some(dir) = p.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let _ = std::fs::write(p, format!("0x{expected_ver:04X}\n"));
+    }
+}
+
+/// Pure predicate: should we alert the user about an outdated Gauge.S firmware?
+pub fn fw_update_alert_needed(board_fw: u16, expected_fw: u16, dismissed: Option<u16>) -> bool {
+    board_fw < expected_fw && dismissed.map_or(true, |d| d < expected_fw)
+}
+
+/// Check whether `board_fw` is older than `proto::EXPECTED_FW_VER` and not dismissed by the user.
+pub fn should_alert_fw_update(board_fw: u16) -> bool {
+    fw_update_alert_needed(board_fw, proto::EXPECTED_FW_VER, fw_alert_dismissed())
+}
+
 
 
 
@@ -1468,6 +1504,7 @@ pub fn mfg_exec_routine(
     routine: &[u8],
     no_mailbox_setup: bool,
     args: &[u32],
+    kline_stage: bool,
     verbose: bool,
     sink: Sink,
 ) -> Result<()> {
@@ -1522,23 +1559,8 @@ pub fn mfg_exec_routine(
     let mbox = MBOX_ADDR; // mailbox header, pinned against buf_end (not desc)
     let start_addr = MBOX_START; // DATA buffer base (= mbox + MBOX_HDR)
     let end_addr = MBOX_BUF_END;
-
-    // Prepend `r5 = MBOX` to the routine (host is the single source of the address), then GUARD the size:
-    // the staged blob runs from desc+6 and must stay below MBOX, or the arg-writes clobber its tail.
-    let mut combined = mcore_build_u32(5, 6, mbox);
-    combined.extend_from_slice(routine);
     let code_room = mbox.saturating_sub(desc + 6);
-    if combined.len() as u32 > code_room {
-        mfg_session_teardown(br, sink);
-        sink(Event::Log(format!(
-            "mfg exec-routine: routine too large - {} B (incl. the r5=MBOX prologue) exceeds the {code_room}-byte code region [0x{:08X}..MBOX 0x{mbox:08X}). Shorten it, or run with No Mailbox Setup.",
-            combined.len(), desc + 6
-        )));
-        return Ok(());
-    }
 
-    // Write the general arg array (arg0..argN) into the mailbox header (MBOX+4*i). The routine derives
-    // its own data buffer (START = MBOX+0x18), so all four arg slots 0x00..0x0F are free user args.
     if args.len() > 4 {
         mfg_session_teardown(br, sink);
         sink(Event::Log(format!(
@@ -1547,14 +1569,29 @@ pub fn mfg_exec_routine(
         )));
         return Ok(());
     }
-    // Zero the full 4-word arg region first, so any arg the caller omits reads 0 rather than stale RAM
-    // (routines may use a high arg as a control flag - e.g. the sweep's arg3 SS0 gate).
-    for i in 0..4u32 {
-        let _ = mfg_tx_one_quiet(br, &exec_write_word(mbox + i * 4, 0));
-    }
-    let seen: Vec<u32> = args.iter().enumerate().map(|(i, &a)| write_word_verified(br, mbox + (i as u32) * 4, a)).collect();
-    let _ = mfg_tx_one_quiet(br, &exec_write_word(mbox + 0x10, 0)); // clear STATUS/COUNT word
-    let _ = mfg_tx_one_quiet(br, &exec_write_word(mbox + 0x14, 0)); // clear PSR diag word
+
+    // Stage the routine BEFORE writing user MBOX args (CAN loader temporarily uses MBOX+0x00..0x0F
+    // during upload and closes CAN cleanly before returning).
+    let mut staged = match stage_routine_auto(br, mbox, desc, code_room, routine, kline_stage, verbose, sink)? {
+        Some(s) => s,
+        None => {
+            mfg_session_teardown(br, sink);
+            return Ok(());
+        }
+    };
+
+    // Write the general arg array (arg0..argN) into the mailbox header (MBOX+4*i). Zero all four slots
+    // first so omitted args read 0 rather than stale RAM (or CAN loader's temporary args).
+    let write_user_args = |br: &mut Bridge| -> Vec<u32> {
+        for i in 0..4u32 {
+            let _ = mfg_tx_one_quiet(br, &exec_write_word(mbox + i * 4, 0));
+        }
+        let seen: Vec<u32> = args.iter().enumerate().map(|(i, &a)| write_word_verified(br, mbox + (i as u32) * 4, a)).collect();
+        let _ = mfg_tx_one_quiet(br, &exec_write_word(mbox + 0x10, 0)); // clear STATUS/COUNT word
+        let _ = mfg_tx_one_quiet(br, &exec_write_word(mbox + 0x14, 0)); // clear PSR diag word
+        seen
+    };
+    let seen = write_user_args(br);
     sink(Event::Log(format!(
         "  mailbox: r5=MBOX 0x{mbox:08X}, args [{}], data buffer START=0x{start_addr:08X} (derived in-routine), code room {code_room} B.",
         seen.iter().enumerate().map(|(i, s)| format!("arg{i}=0x{s:08X}")).collect::<Vec<_>>().join(", ")
@@ -1565,19 +1602,47 @@ pub fn mfg_exec_routine(
         return Ok(());
     }
 
-    // Stage + exec the combined blob (quiet unless verbose; the control-byte summary + mailbox read-back verify it).
-    let frames = exec_frames(&combined);
-    stage_and_exec(br, &frames, verbose, sink);
+    // Trigger O-exec (CAN is already closed). If CAN_VERIFY_JUMP_ASM reports 0xCC checksum mismatch,
+    // automatically re-upload over CAN once, restore user args, and retry.
+    if verbose {
+        sink(Event::Log("  O-exec (trigger jsr):".into()));
+        let _ = mfg_tx_one(br, &staged.o_exec, sink);
+    } else {
+        let _ = mfg_tx_one_quiet(br, &staged.o_exec);
+    }
     std::thread::sleep(Duration::from_millis(100));
 
+    let read_hdr = |br: &mut Bridge| -> Option<(u8, u8, u32)> {
+        match mfg_read_reply(br, mbox + 0x10, 8) {
+            Some((0x72, h)) if h.len() >= 8 => Some((h[0], h[1], u32::from_be_bytes([h[4], h[5], h[6], h[7]]))),
+            _ => None,
+        }
+    };
+    let mut hdr = read_hdr(br);
+    if let (Some((0xCC, _, got_sum)), Some((load_addr, _, _))) = (hdr, staged.can_loaded) {
+        sink(Event::Log(format!(
+            "  CAN payload checksum mismatch at 0x{load_addr:08X} (got 0x{:04X}) - re-uploading over CAN and retrying...",
+            got_sum & 0xFFFF
+        )));
+        if let Some((plen, sum16)) = can_upload_payload(br, mbox, load_addr, routine, sink)? {
+            staged.can_loaded = Some((load_addr, plen, sum16));
+            if staged.stage_desc(br, verbose, sink) {
+                let _ = write_user_args(br);
+                let _ = mfg_tx_one_quiet(br, &staged.o_exec);
+                std::thread::sleep(Duration::from_millis(100));
+                hdr = read_hdr(br);
+            }
+        }
+    }
+
     // Read the mailbox out: header (STATUS +0x10, COUNT +0x11, PSR +0x14) then COUNT bytes of payload @ START.
-    let (status, count, psr) = match mfg_read_reply(br, mbox + 0x10, 8) {
-        Some((0x72, h)) if h.len() >= 8 => (h[0], h[1], u32::from_be_bytes([h[4], h[5], h[6], h[7]])),
-        other => {
+    let (status, count, psr) = match hdr {
+        Some(v) => v,
+        None => {
             mfg_session_teardown(br, sink);
-            sink(Event::Log(format!(
-                "  no mailbox reply ({other:02X?}) - the routine trapped/hung (KL30 power-cycle to recover)."
-            )));
+            sink(Event::Log(
+                "  no mailbox reply - the routine trapped/hung (KL30 power-cycle to recover).".into()
+            ));
             return Ok(());
         }
     };
@@ -1808,6 +1873,7 @@ pub fn mfg_loop_exec(
     routine: &[u8],
     args: &[u32],
     skip_faults: bool,
+    kline_stage: bool,
     on_pass: &mut dyn FnMut(&[u8], PassMeta, &mut dyn FnMut(Event)),
     sink: Sink,
 ) -> Result<()> {
@@ -1859,37 +1925,24 @@ pub fn mfg_loop_exec(
         end_arg - start_arg
     )));
 
-    // Prepend `r5 = MBOX` to the routine and (re-)stage the combined blob. K-init clears the control byte, so
-    // re-staging over the discovery descriptor takes. Staged once; re-exec'd per pass.
-    let mut combined = mcore_build_u32(5, 6, mbox);
-    combined.extend_from_slice(routine);
-    // Size guard: the staged blob runs from desc+6 and must stay below MBOX, or the arg-writes clobber it.
+    // Stage the routine once BEFORE writing user args (CAN loader by default on Gauge.S, K-line
+    // fallback on cable / --kline-stage / <6 KB SRAM; CAN is closed before returning).
     let code_room = mbox.saturating_sub(desc + 6);
-    if combined.len() as u32 > code_room {
-        mfg_session_teardown(br, sink);
-        sink(Event::Log(format!(
-            "mfg loop-exec-routine: routine too large - {} B (incl. the r5=MBOX prologue) exceeds the {code_room}-byte code region [0x{:08X}..MBOX 0x{mbox:08X}). Shorten it.",
-            combined.len(), desc + 6
-        )));
-        return Ok(());
-    }
-    let (k_init, l_frames, k_final, o_exec) = exec_frames(&combined);
-    let stage = |br: &mut Bridge| {
-        let _ = mfg_tx_one_quiet(br, &k_init);
-        for lf in &l_frames {
-            let _ = mfg_tx_one_quiet(br, lf);
+    let mut staged = match stage_routine_auto(br, mbox, desc, code_room, routine, kline_stage, false, sink)? {
+        Some(s) => s,
+        None => {
+            mfg_session_teardown(br, sink);
+            return Ok(());
         }
-        let _ = mfg_tx_one_quiet(br, &k_final);
     };
-    stage(br);
 
     // Per-pass exec: write the 0x10 header word = clear STATUS/COUNT/DONE and set the PASS byte (0x13) to
     // the SKIP request (1 = the routine must step past the dead address in arg0 before resuming; 0 =
     // normal). One big-endian word write does both (0x00000001 -> byte 0x13 = 1). Trigger, then read the 4
     // header bytes (STATUS @+0x10, COUNT @+0x11, DONE @+0x12, PASS @+0x13 = 0x55 iff the window completed).
-    let exec_read = |br: &mut Bridge, skip: bool| -> Option<(u8, u8, u8, u8)> {
+    let exec_read = |br: &mut Bridge, o_exec: &[u8], skip: bool| -> Option<(u8, u8, u8, u8)> {
         let _ = mfg_tx_one_quiet(br, &exec_write_word(mbox + 0x10, u32::from(skip)));
-        let _ = mfg_tx_one_quiet(br, &o_exec);
+        let _ = mfg_tx_one_quiet(br, o_exec);
         std::thread::sleep(Duration::from_millis(30));
         let hdr = mfg_read_reply(br, mbox + 0x10, 4).or_else(|| {
             br.kline_reset().ok();
@@ -1934,10 +1987,30 @@ pub fn mfg_loop_exec(
         }
         // The routine owns the cursor (arg0). exec with the pending SKIP request (set after a fault); it is
         // delivered to the routine via the PASS byte this exec, so clear it afterwards.
-        let mut res = exec_read(br, skip_next);
-        if !matches!(res, Some((s, _, _, _)) if MboxStatus::from_byte(s) == MboxStatus::Ran) {
-            stage(br);
-            res = exec_read(br, skip_next);
+        let mut res = exec_read(br, &staged.o_exec, skip_next);
+        if let (Some((0xCC, _, _, _)), Some((load_addr, _, _))) = (res, staged.can_loaded) {
+            // Checksum mismatch on CAN-loaded payload: save live MBOX args, re-upload over CAN,
+            // re-stage trampoline + verify header, restore MBOX args, and retry this pass.
+            let saved_args: [u32; 4] = [
+                mfg_read_reply(br, mbox, 4).and_then(|(t, b)| (t == 0x72 && b.len() >= 4).then(|| u32::from_be_bytes([b[0], b[1], b[2], b[3]]))).unwrap_or(last_cursor),
+                args.get(1).copied().unwrap_or(0),
+                args.get(2).copied().unwrap_or(0),
+                args.get(3).copied().unwrap_or(0),
+            ];
+            sink(Event::Log(format!(
+                "  CAN payload checksum mismatch at 0x{load_addr:08X} - re-uploading over CAN..."
+            )));
+            if let Some((plen, sum16)) = can_upload_payload(br, mbox, load_addr, routine, sink)? {
+                staged.can_loaded = Some((load_addr, plen, sum16));
+                let _ = staged.stage_desc(br, false, sink);
+                for (i, &val) in saved_args.iter().enumerate() {
+                    let _ = write_word_verified(br, mbox + (i as u32) * 4, val);
+                }
+                res = exec_read(br, &staged.o_exec, skip_next);
+            }
+        } else if !matches!(res, Some((s, _, _, _)) if MboxStatus::from_byte(s) == MboxStatus::Ran) {
+            let _ = staged.stage_desc(br, false, sink);
+            res = exec_read(br, &staged.o_exec, skip_next);
         }
         skip_next = false;
         let (status, count, done, passb) = match res {
@@ -2098,6 +2171,7 @@ pub fn mfg_loop_run(
     routine: &[u8],
     args: &[u32],
     data: LoopData,
+    kline_stage: bool,
     sink: Sink,
 ) -> Result<Vec<u8>> {
     let step = args.get(2).copied().unwrap_or(1).max(1); // arg2 = stride (sweep); >=1
@@ -2123,8 +2197,1956 @@ pub fn mfg_loop_run(
     };
     mfg_loop_exec(
         br, off_ms, threshold_mv, first_delay, attempts, sel, baud, fmt, auto_ign, routine, args,
-        data.skip_faults(), &mut consumer, sink,
+        data.skip_faults(), kline_stage, &mut consumer, sink,
     )?;
+    Ok(out)
+}
+
+/// Built-in 146-byte M-CORE TouCAN (0x00FFFC80, MB15 @ 0x00FFFDF0) burst dumper stub.
+/// Runs in pure User mode (TCNMCR.SUPV=0) with interrupts unmasked so the MK60's timer/watchdog ISRs
+/// stay happy. Streams up to `arg3` (default 128 = 1024 B) 8-byte CAN 2.0A frames per `0xA6 'O'` exec
+/// on IDs `0x700..(0x700 + N - 1)`, using the low 7 ID bits as a zero-overhead sequence number.
+/// Bounded TX timeout (~11 ms) cancels MB15 and writes `STATUS = 0xEE` if no CAN node ACKs.
+pub const CAN_DUMP_ASM: &str = r#"
+# Pure User mode (TCNMCR.SUPV=0, interrupts stay enabled)
+mov    r10, r5
+addi   r10, 16
+movi   r1, 0x55
+st.b   r1, (r10, 0)
+movi   r8, 0
+st.b   r8, (r10, 1)
+st.b   r8, (r10, 2)
+
+# arg0=cursor, arg1=end (exclusive), arg2=pace, arg3=max_frames (default 128)
+ld.w   r3, (r5, 0)
+ld.w   r4, (r5, 4)
+ld.w   r6, (r5, 12)
+cmpnei r6, 0
+bt     have_max
+bgeni  r6, 7
+have_max:
+
+# r7 = 0x00FFFDF0 (TouCAN MB15), r12 = 0x0088 (inactive), r13 = 0x00C8 (TX once), r11 = 0xE000 (0x700<<5)
+bmaski r7, 24
+bclri  r7, 9
+movi   r1, 15
+subu   r7, r1
+bgeni  r12, 7
+addi   r12, 8
+mov    r13, r12
+bseti  r13, 6
+movi   r11, 7
+lsli   r11, 13
+st.h   r8, (r7, 4)
+
+tx_loop:
+cmphs  r3, r4
+bt     range_done
+cmpnei r6, 0
+bf     burst_done
+
+st.h   r12, (r7, 0)
+st.h   r11, (r7, 2)
+movi   r1, 1
+st.b   r1, (r10, 3)
+ld.h   r1, (r3, 0)
+st.h   r1, (r7, 6)
+ld.h   r1, (r3, 2)
+st.h   r1, (r7, 8)
+ld.h   r1, (r3, 4)
+st.h   r1, (r7, 10)
+ld.h   r1, (r3, 6)
+st.h   r1, (r7, 12)
+movi   r1, 2
+st.b   r1, (r10, 3)
+st.h   r13, (r7, 0)
+
+# Poll MB15.CTRL bit 6 (CODE 0xC -> 0x8 on ACK), bounded (~0.75 ms < 5.5 ms slice)
+bgeni  r14, 12
+wait_tx:
+ld.h   r1, (r7, 0)
+btsti  r1, 6
+bf     tx_ok
+subi   r14, 1
+cmpnei r14, 0
+bt     wait_tx
+
+# TX timeout (no ACK): cancel MB15, STATUS=0xEE, return cleanly
+st.h   r12, (r7, 0)
+movi   r1, 0x77
+lsli   r1, 1
+st.b   r1, (r10, 0)
+br     burst_done
+
+tx_ok:
+movi   r1, 3
+st.b   r1, (r10, 3)
+addi   r3, 8
+addi   r11, 32
+addi   r8, 1
+subi   r6, 1
+
+# Optional inter-frame spin pace (arg2 @ MBOX+8)
+ld.w   r14, (r5, 8)
+cmpnei r14, 0
+bf     tx_loop
+pace_loop:
+subi   r14, 1
+cmpnei r14, 0
+bt     pace_loop
+br     tx_loop
+
+range_done:
+movi   r1, 1
+st.b   r1, (r10, 2)
+
+burst_done:
+# Clear TouCAN IFLAG (0x00FFFCA4 = 0x00FFFDF0 - 0x14C) bit 15 (W0C after read-1)
+movi   r1, 0x53
+lsli   r1, 2
+subu   r7, r1
+ld.h   r1, (r7, 0)
+bclri  r1, 15
+st.h   r1, (r7, 0)
+
+st.w   r3, (r5, 0)
+st.b   r8, (r10, 1)
+ret:
+jmp    r15
+"#;
+
+/// Tiny elevated 4-halfword parity-array reader (`0x00100000 + arg0..+6`, using `ld.h`).
+/// Used by `mfg_can_dump` when `STATUS = 0xEE` hits to verify whether the failing 8-byte window
+/// contains an intentional wrong-parity self-test cell (e.g. `0x000002FC..0x000002FF`).
+pub const PARITY_READ_ASM: &str = r#"
+movi   r14, 3
+elevate:
+mfcr   r1, ss4
+mfcr   r1, psr
+st.w   r1, (r5, 0x14)
+btsti  r1, 0x1f
+bt     elevated
+subi   r14, 1
+cmpnei r14, 0
+bt     elevate
+br     ret
+
+elevated:
+mov    r9, r1
+mov    r10, r5
+addi   r10, 16
+movi   r1, 0x55
+st.b   r1, (r10, 0)
+ld.w   r3, (r5, 0)
+mov    r6, r5
+addi   r6, 0x18
+ld.h   r1, (r3, 0)
+st.h   r1, (r6, 0)
+ld.h   r1, (r3, 2)
+st.h   r1, (r6, 2)
+ld.h   r1, (r3, 4)
+st.h   r1, (r6, 4)
+ld.h   r1, (r3, 6)
+st.h   r1, (r6, 6)
+movi   r1, 8
+st.b   r1, (r10, 1)
+bclri  r9, 0x1f
+mtcr   r9, psr
+ret:
+jmp    r15
+"#;
+
+/// Elevated zero-KL15 CAN recovery stub after a confirmed intentional parity-test cell read.
+/// Clears the MCU parity latches (`st.w 7 -> 0x00EF8200 / 0x00EF8500`), sends the Safety ASIC
+/// QSPI fault-clear (`0x9299`) and CAN-transceiver enable (`0x4EC0`) commands via pure MMIO
+/// (`0x00FFFA1A..1F`, `0x00FFFB00..40`, `0x00EFFF21` - zero ROM address dependency), and ensures
+/// TouCAN is unhalted (`st.h 0x4000 -> 0x00FFFC80`). Proven on 870.3 to restore CAN traffic in
+/// <20 ms with zero ignition cycle (works on --on-car / non-relay K+DCAN interfaces too).
+pub const PARITY_CLEAR_ASM: &str = r#"
+movi   r14, 3
+elevate:
+mfcr   r1, ss4
+mfcr   r1, psr
+st.w   r1, (r5, 0x14)
+btsti  r1, 0x1f
+bt     elevated
+subi   r14, 1
+cmpnei r14, 0
+bt     elevate
+br     ret
+
+elevated:
+# Mask IE/FE briefly (~30 us) so periodic timer ISRs don't collide with QSPI
+bclri  r1, 6
+bclri  r1, 4
+mtcr   r1, psr
+
+# Clear MCU parity latches: st.w 7 -> 0x00EF8200 & 0x00EF8500
+bmaski r3, 16
+lsli   r3, 8
+bclri  r3, 20
+movi   r1, 0x7D
+lsli   r1, 8
+subu   r3, r1
+movi   r1, 3
+lsli   r1, 8
+mov    r4, r3
+addu   r4, r1
+movi   r1, 7
+st.w   r1, (r3, 0)
+st.w   r1, (r4, 0)
+
+# Stage the two Safety ASIC QSPI commands in MBOX+0x00 / MBOX+0x04:
+#   [0] 0x9299 = ASIC fault/watchdog clear
+#   [1] 0x4EC0 = ASIC CAN transceiver normal-mode enable
+movi   r13, 0x12
+bseti  r13, 7
+lsli   r13, 8
+movi   r1, 0x19
+bseti  r1, 7
+or     r13, r1
+st.w   r13, (r5, 0)
+movi   r13, 0x4E
+lsli   r13, 8
+movi   r1, 0x40
+bseti  r1, 7
+or     r13, r1
+st.w   r13, (r5, 4)
+
+# QSPI register bases: r10 = 0x00FFFA00, r11 = 0x00FFFB00, r12 = 0x00EFFF21 (CS)
+bmaski r10, 16
+lsli   r10, 8
+movi   r1, 5
+lsli   r1, 8
+subu   r10, r1
+mov    r11, r10
+movi   r1, 1
+lsli   r1, 8
+addu   r11, r1
+bmaski r12, 16
+lsli   r12, 8
+bclri  r12, 20
+addi   r12, 32
+addi   r12, 1
+
+# Send both QSPI commands atomically
+movi   r9, 0
+qloop:
+mov    r7, r9
+lsli   r7, 2
+addu   r7, r5
+ld.w   r13, (r7, 0)
+mov    r7, r10
+addi   r7, 31
+movi   r6, 0
+st.b   r6, (r7, 0)
+st.h   r6, (r10, 28)
+mov    r14, r11
+addi   r14, 32
+st.h   r13, (r14, 0)
+addi   r14, 32
+movi   r6, 0x40
+st.b   r6, (r14, 0)
+ld.b   r6, (r12, 0)
+movi   r1, 0x7A
+bseti  r1, 7
+and    r6, r1
+st.b   r6, (r12, 0)
+ld.h   r6, (r10, 26)
+bseti  r6, 15
+st.h   r6, (r10, 26)
+bgeni  r14, 14
+qwait:
+ld.b   r6, (r7, 0)
+btsti  r6, 7
+bt     qdone
+subi   r14, 1
+cmpnei r14, 0
+bt     qwait
+qdone:
+ld.h   r6, (r10, 26)
+bclri  r6, 15
+st.h   r6, (r10, 26)
+ld.b   r6, (r12, 0)
+movi   r1, 5
+or     r6, r1
+st.b   r6, (r12, 0)
+ld.h   r6, (r11, 0)
+addi   r9, 1
+cmplti r9, 2
+bt     qloop
+
+# Ensure TouCAN is unhalted (TCNMCR = 0x4000)
+bmaski r7, 24
+bclri  r7, 9
+bclri  r7, 8
+movi   r1, 0x7F
+subu   r7, r1
+bgeni  r1, 14
+st.h   r1, (r7, 0)
+
+# Restore original PSR (IE/FE) and drop back to User mode
+ld.w   r1, (r5, 0x14)
+bclri  r1, 31
+mtcr   r1, psr
+ret:
+jmp    r15
+"#;
+
+/// Continuous 7ms-tick VBR-assisted TouCAN streamer. Installed ONCE via `0xA6 'O'`: copies the
+/// 64-entry vector table to 1 KB-aligned free SRAM (`0x00401400`), wraps `vec[60]` to detect the
+/// MK60's universal 3-instruction 7ms idle spin (`A7 01; 22 57; E7 FD`), and streams up to
+/// `max_per_tick` 8-byte CAN frames per 7ms tick on IDs `0x700 | ((cursor >> 3) & 0x7F)` with
+/// zero per-burst K-line triggers (~24-28 KB/s, ~15s for 384 KB). Automatically restores
+/// `VBR = 0x00000000` on range completion (`STATUS=0xAA`) or TouCAN TX timeout (`STATUS=0xEE`).
+pub const CAN_STREAM_ASM: &str = r#"
+st.w   r15, (r5, 32)
+bsr    get_stream
+
+vec60_wrapper:
+subi   r0, 12
+st.w   r1, (r0, 0)
+st.w   r3, (r0, 4)
+st.w   r5, (r0, 8)
+bgeni  r5, 22
+movi   r1, 0x12
+lsli   r1, 8
+or     r5, r1
+movi   r1, 0x74
+lsli   r1, 1
+or     r5, r1
+ld.h   r1, (r5, 16)
+btsti  r1, 0
+bf     v60_exit
+ld.w   r1, (r5, 0)
+ld.w   r3, (r5, 4)
+cmphs  r1, r3
+bt     v60_exit
+movi   r3, 0x22
+lsli   r3, 8
+movi   r2, 0x57
+or     r3, r2
+mfcr   r1, fpc
+ld.h   r2, (r1, 2)
+cmpne  r2, r3
+bf     v60_chk
+ld.h   r2, (r1, 0)
+cmpne  r2, r3
+bf     v60_m2
+subi   r1, 2
+ld.h   r2, (r1, 0)
+cmpne  r2, r3
+bt     v60_exit
+v60_m2:
+subi   r1, 2
+v60_chk:
+movi   r3, 0x67
+bseti  r3, 7
+lsli   r3, 8
+movi   r2, 0x7D
+bseti  r2, 7
+or     r3, r2
+ld.h   r2, (r1, 4)
+cmpne  r2, r3
+bt     v60_exit
+st.w   r1, (r5, 20)
+ld.w   r1, (r5, 28)
+mtcr   r1, fpc
+v60_exit:
+ld.w   r2, (r5, 24)
+ld.w   r1, (r0, 0)
+ld.w   r3, (r0, 4)
+ld.w   r5, (r0, 8)
+addi   r0, 12
+jmp    r2
+
+get_stream:
+st.w   r15, (r5, 20)
+bsr    setup_body
+
+stream_entry:
+subi   r0, 8
+st.w   r1, (r0, 0)
+bgeni  r5, 22
+movi   r1, 0x12
+lsli   r1, 8
+or     r5, r1
+movi   r1, 0x74
+lsli   r1, 1
+or     r5, r1
+ld.w   r3, (r5, 0)
+ld.w   r4, (r5, 4)
+ld.w   r6, (r5, 12)
+bmaski r7, 24
+bclri  r7, 9
+movi   r1, 15
+subu   r7, r1
+bgeni  r12, 7
+addi   r12, 8
+mov    r13, r12
+bseti  r13, 6
+movi   r1, 0
+st.h   r1, (r7, 4)
+mov    r11, r3
+lsri   r11, 3
+movi   r1, 0x7F
+and    r11, r1
+movi   r1, 7
+lsli   r1, 8
+or     r11, r1
+lsli   r11, 5
+s_tx_loop:
+cmphs  r3, r4
+bt     s_range_done
+cmpnei r6, 0
+bf     s_tick_done
+st.h   r12, (r7, 0)
+st.h   r11, (r7, 2)
+ld.h   r1, (r3, 0)
+st.h   r1, (r7, 6)
+ld.h   r1, (r3, 2)
+st.h   r1, (r7, 8)
+ld.h   r1, (r3, 4)
+st.h   r1, (r7, 10)
+ld.h   r1, (r3, 6)
+st.h   r1, (r7, 12)
+st.h   r13, (r7, 0)
+bgeni  r14, 12
+s_wait_tx:
+ld.h   r1, (r7, 0)
+btsti  r1, 6
+bf     s_tx_ok
+subi   r14, 1
+cmpnei r14, 0
+bt     s_wait_tx
+st.h   r12, (r7, 0)
+movi   r1, 0x77
+lsli   r1, 9
+br     s_shutdown
+s_tx_ok:
+addi   r3, 8
+st.w   r3, (r5, 0)
+addi   r11, 32
+bclri  r11, 12
+subi   r6, 1
+br     s_tx_loop
+s_range_done:
+movi   r1, 0x55
+lsli   r1, 9
+s_shutdown:
+st.h   r1, (r5, 16)
+mfcr   r1, ss4
+movi   r1, 0
+mtcr   r1, vbr
+mfcr   r1, psr
+bclri  r1, 31
+mtcr   r1, psr
+s_tick_done:
+ld.w   r6, (r5, 20)
+ld.w   r1, (r0, 0)
+addi   r0, 8
+jmp    r6
+
+setup_body:
+st.w   r15, (r5, 28)
+bgeni  r4, 22
+movi   r1, 0x14
+lsli   r1, 8
+addu   r4, r1
+movi   r3, 0
+mov    r6, r4
+bgeni  r7, 8
+vcopy:
+ld.w   r1, (r3, 0)
+st.w   r1, (r6, 0)
+addi   r3, 4
+addi   r6, 4
+subi   r7, 4
+cmpnei r7, 0
+bt     vcopy
+mov    r6, r4
+movi   r1, 0x78
+lsli   r1, 1
+addu   r6, r1
+ld.w   r1, (r6, 0)
+bclri  r1, 0
+st.w   r1, (r5, 24)
+ld.w   r1, (r5, 20)
+bseti  r1, 0
+st.w   r1, (r6, 0)
+movi   r1, 0x55
+lsli   r1, 8
+addi   r1, 1
+st.h   r1, (r5, 16)
+mfcr   r1, ss4
+mtcr   r4, vbr
+mfcr   r1, psr
+bclri  r1, 31
+mtcr   r1, psr
+ld.w   r15, (r5, 32)
+jmp    r15
+"#;
+
+/// Pure User-mode TouCAN MB15 chunked code loader (~246 B; fits inside 820.3's 312 B desc room).
+/// Receives 8-byte CAN frames on ID `0x7E0` (filtered in software via `MB15.ID_H == 0xFC00` since
+/// `RX15MASK == 0` on MK60), stores them to `arg0` (`dst`), accumulates a 16-bit halfword sum in
+/// `arg2`, and handshakes each chunk with `0x7E1` `"RY"` (READY) and `"OK"` (ACK: `[dst, sum16]`).
+pub const CAN_LOADER_ASM: &str = r#"
+subi   r0, 32
+.hword 0x0078
+ld.w   r3, (r5, 0)
+ld.w   r4, (r5, 4)
+ld.w   r8, (r5, 8)
+ld.w   r6, (r5, 12)
+bmaski r7, 24
+bclri  r7, 9
+movi   r1, 15
+subu   r7, r1
+mov    r11, r7
+movi   r1, 0x59
+lsli   r1, 2
+addi   r1, 2
+subu   r11, r1
+movi   r12, 0x7E
+lsli   r12, 9
+movi   r13, 0x40
+bgeni  r9, 7
+addi   r9, 8
+mov    r10, r9
+bseti  r10, 6
+st.h   r9, (r7, 0)
+mov    r1, r12
+addi   r1, 32
+st.h   r1, (r7, 2)
+movi   r1, 0
+st.h   r1, (r7, 4)
+mov    r1, r3
+lsri   r1, 16
+st.h   r1, (r7, 6)
+st.h   r3, (r7, 8)
+st.h   r8, (r7, 10)
+movi   r1, 0x52
+lsli   r1, 8
+movi   r14, 0x59
+or     r1, r14
+st.h   r1, (r7, 12)
+st.h   r10, (r7, 0)
+bgeni  r14, 12
+wait_rdy:
+ld.h   r1, (r7, 0)
+btsti  r1, 6
+bf     rdy_ok
+subi   r14, 1
+cmpnei r14, 0
+bt     wait_rdy
+st.h   r9, (r7, 0)
+movi   r1, 0x77
+lsli   r1, 9
+st.h   r1, (r5, 16)
+.hword 0x0068
+addi   r0, 32
+jmp    r15
+rdy_ok:
+ld.h   r1, (r11, 26)
+bclri  r1, 15
+st.h   r1, (r11, 26)
+movi   r1, 0
+st.h   r1, (r7, 0)
+st.h   r12, (r7, 2)
+st.h   r1, (r7, 4)
+st.h   r13, (r7, 0)
+ld.h   r1, (r11, 0)
+rx_loop:
+cmphs  r3, r4
+bt     rx_done
+cmpnei r6, 0
+bf     rx_done
+bgeni  r14, 13
+wait_rx:
+ld.h   r1, (r11, 26)
+btsti  r1, 15
+bt     got_rx
+subi   r14, 1
+cmpnei r14, 0
+bt     wait_rx
+br     rx_done
+got_rx:
+bclri  r1, 15
+st.h   r1, (r11, 26)
+ld.h   r1, (r7, 0)
+ld.h   r1, (r7, 2)
+lsri   r1, 5
+lsli   r1, 5
+cmpne  r1, r12
+bt     rx_skip
+ld.h   r1, (r7, 6)
+st.h   r1, (r3, 0)
+addu   r8, r1
+ld.h   r1, (r7, 8)
+st.h   r1, (r3, 2)
+addu   r8, r1
+ld.h   r1, (r7, 10)
+st.h   r1, (r3, 4)
+addu   r8, r1
+ld.h   r1, (r7, 12)
+st.h   r1, (r3, 6)
+addu   r8, r1
+addi   r3, 8
+st.w   r3, (r5, 0)
+st.w   r8, (r5, 8)
+subi   r6, 1
+rx_skip:
+ld.h   r1, (r11, 0)
+st.h   r13, (r7, 0)
+br     rx_loop
+rx_done:
+zexth  r8
+st.w   r3, (r5, 0)
+st.w   r8, (r5, 8)
+movi   r1, 0x55
+lsli   r1, 8
+st.h   r1, (r5, 16)
+st.h   r9, (r7, 0)
+mov    r1, r12
+addi   r1, 32
+st.h   r1, (r7, 2)
+movi   r1, 0
+st.h   r1, (r7, 4)
+mov    r1, r3
+lsri   r1, 16
+st.h   r1, (r7, 6)
+st.h   r3, (r7, 8)
+st.h   r8, (r7, 10)
+movi   r1, 0x4F
+lsli   r1, 8
+movi   r14, 0x4B
+or     r1, r14
+st.h   r1, (r7, 12)
+st.h   r10, (r7, 0)
+bgeni  r14, 12
+wait_ack:
+ld.h   r1, (r7, 0)
+btsti  r1, 6
+bf     ack_ok
+subi   r14, 1
+cmpnei r14, 0
+bt     wait_ack
+ack_ok:
+ld.h   r1, (r11, 26)
+bclri  r1, 15
+st.h   r1, (r11, 26)
+movi   r1, 0
+st.h   r1, (r7, 0)
+.hword 0x0068
+addi   r0, 32
+jmp    r15
+"#;
+
+/// Checksum-verified tail-jump trampoline (62 B = 4 K-line L frames).
+/// Reads verification parameters from `0x004016F4..0x004016FF` (`entry_addr`, `byte_len`,
+/// `expected_sum16`) so the entire `MBOX+0x00..0x117` header + user `DATA` buffer AND the
+/// `0x00401400..0x004016EF` code/VBR region stay 100% untouched. Touches only caller-saved
+/// `r1, r3, r4, r6, r7` (preserving `r0, r2, r5=MBOX, r8..r15`). Computes the 16-bit halfword
+/// sum over the entire loaded routine and ONLY tail-jumps to `entry_addr` on an exact match
+/// (otherwise sets `STATUS=0xCC`, writes `actual_sum16` to `MBOX+0x14`, and returns cleanly).
+pub const CAN_VERIFY_JUMP_ASM: &str = r#"
+bgeni  r7, 22
+movi   r1, 0x16
+lsli   r1, 8
+or     r7, r1
+movi   r1, 0x7A
+lsli   r1, 1
+or     r7, r1
+ld.w   r3, (r7, 0)
+ld.w   r4, (r7, 4)
+addu   r4, r3
+movi   r6, 0
+vloop:
+cmphs  r3, r4
+bt     vdone
+ld.h   r1, (r3, 0)
+addu   r6, r1
+addi   r3, 2
+br     vloop
+vdone:
+zexth  r6
+ld.w   r1, (r7, 8)
+zexth  r1
+cmpne  r6, r1
+bt     vmismatch
+ld.w   r1, (r7, 0)
+jmp    r1
+vmismatch:
+movi   r1, 0x66
+lsli   r1, 9
+st.h   r1, (r5, 16)
+st.w   r6, (r5, 20)
+jmp    r15
+"#;
+
+/// Pure User-mode 40-byte erased-flash (`0xFFFF`) scanner for flashable NOR MK60 units (862.3/817.3).
+/// On flashable units, unprogrammed erased `0xFFFF` cells carry erased parity bit `1` (mismatching
+/// even parity `0`), which trips the Safety ASIC and disables CAN while leaving CPU reads and K-line
+/// fully operational. Scans up to 16 KB (8,192 halfwords, ~1.5 ms < 7 ms tick) per `0xA6 'O'` pass
+/// from `arg0` (`cursor`) toward `arg1` (`end`), stopping at the first halfword != `0xFFFF` so every
+/// byte of an erased tail is hardware-verified rather than assumed. Preserves `r0, r2, r8..r15`.
+pub const FF_SCAN_ASM: &str = r#"
+ld.w   r3, (r5, 0)
+ld.w   r4, (r5, 4)
+bmaski r6, 16
+bgeni  r7, 13
+ff_loop:
+cmphs  r3, r4
+bt     ff_done
+cmpnei r7, 0
+bf     ff_done
+ld.h   r1, (r3, 0)
+cmpne  r1, r6
+bt     ff_done
+addi   r3, 2
+subi   r7, 1
+br     ff_loop
+ff_done:
+st.w   r3, (r5, 0)
+movi   r1, 0x55
+lsli   r1, 8
+st.h   r1, (r5, 16)
+jmp    r15
+"#;
+
+const CAN_LOAD_RX_ID: u16 = 0x7E0;
+const CAN_LOAD_ACK_ID: u16 = 0x7E1;
+/// Top 12 bytes of the 6 KB SRAM window: `[entry_addr, padded_len, expected_sum16]` for `CAN_VERIFY_JUMP_ASM`.
+const CAN_VERIFY_HDR_ADDR: u32 = 0x0040_16F4;
+/// Load address for `CAN_STREAM_ASM` (`0x00401400..0x004014FF` holds the copied VBR vector table).
+const CAN_STREAM_LOAD_ADDR: u32 = 0x0040_1500;
+const CAN_STREAM_LOAD_MAX: usize = 496; // 0x00401500..0x004016EF (leaves 4 B guard before 0x004016F4)
+/// Load address for non-VBR user routines (`mfg-exec-routine` / `mfg-loop`).
+const CAN_USER_LOAD_ADDR: u32 = 0x0040_1400;
+const CAN_USER_LOAD_MAX: usize = 752; // 0x00401400..0x004016EF (94 CAN frames; 0x004016F4..16FF = verify hdr)
+
+/// Write the 3-word verification header `(entry_addr, padded_len, expected_sum16)` at `CAN_VERIFY_HDR_ADDR`.
+fn write_can_verify_hdr(br: &mut Bridge, entry_addr: u32, padded_len: u32, sum16: u16) -> bool {
+    write_word_verified(br, CAN_VERIFY_HDR_ADDR, entry_addr) == entry_addr
+        && write_word_verified(br, CAN_VERIFY_HDR_ADDR + 4, padded_len) == padded_len
+        && write_word_verified(br, CAN_VERIFY_HDR_ADDR + 8, sum16 as u32) == sum16 as u32
+}
+
+/// Prepared exec frames for a staged routine (either CAN-loaded into upper SRAM with `CAN_VERIFY_JUMP_ASM`
+/// staged in `desc+6`, or legacy K-line `0xA6` staged directly in `desc+6`).
+struct StagedRoutine {
+    k_init: Vec<u8>,
+    l_frames: Vec<Vec<u8>>,
+    k_final: Vec<u8>,
+    o_exec: Vec<u8>,
+    /// `Some((load_addr, padded_len, sum16))` when the routine was uploaded via `CAN_LOADER_ASM`.
+    can_loaded: Option<(u32, u32, u16)>,
+}
+
+/// Stage K-init / L-append / K-finalize over K-line, draining any stale half-duplex bytes first
+/// and verifying that K-finalize returned `02 E4 01 E7` (retrying once after `kline_reset` if not).
+fn stage_klk_verified(
+    br: &mut Bridge,
+    k_init: &[u8],
+    l_frames: &[Vec<u8>],
+    k_final: &[u8],
+    verbose_sink: Option<Sink>,
+) {
+    let mut vsink = verbose_sink;
+    for attempt in 0..2 {
+        let _ = kline_drain_stale(br, Duration::from_millis(12), Duration::from_millis(45));
+        let r = if let Some(s) = vsink.as_deref_mut() {
+            s(Event::Log("  K-init / L-append / K-finalize:".into()));
+            log_frame_reply(br, k_init, s);
+            for lf in l_frames {
+                log_frame_reply(br, lf, s);
+            }
+            mfg_tx_one(br, k_final, s)
+        } else {
+            let _ = mfg_tx_one_quiet(br, k_init);
+            for lf in l_frames {
+                let _ = mfg_tx_one_quiet(br, lf);
+            }
+            mfg_tx_one_quiet(br, k_final)
+        };
+        if matches!(mfg_parse_reply(&r, k_final), Some((0x01, _))) || attempt == 1 {
+            return;
+        }
+        br.kline_reset().ok();
+        std::thread::sleep(Duration::from_millis(15));
+    }
+}
+
+impl StagedRoutine {
+    fn stage_desc(&self, br: &mut Bridge, verbose: bool, sink: Sink) -> bool {
+        stage_klk_verified(br, &self.k_init, &self.l_frames, &self.k_final, verbose.then_some(sink));
+        if let Some((addr, plen, sum16)) = self.can_loaded {
+            return write_can_verify_hdr(br, addr, plen, sum16);
+        }
+        true
+    }
+}
+
+/// Stage `routine` for mailbox-mode execution (`r5 = mbox`), using the 500 kbps CAN code loader
+/// by default on Gauge.S (`!kline_stage`) and falling back cleanly to legacy K-line `0xA6` staging
+/// on K+DCAN cables, `--kline-stage`, `< 6 KB` SRAM units, or unattached CAN harnesses.
+/// NOTE: must be called BEFORE writing user `MBOX+0x00..0x0F` args, since `can_upload_payload`
+/// temporarily uses `MBOX+0x00..0x0F` during the CAN upload and closes CAN before returning.
+fn stage_routine_auto(
+    br: &mut Bridge,
+    mbox: u32,
+    desc: u32,
+    code_room: u32,
+    routine: &[u8],
+    kline_stage: bool,
+    verbose: bool,
+    sink: Sink,
+) -> Result<Option<StagedRoutine>> {
+    let loader_len = crate::masm::assemble(CAN_LOADER_ASM)
+        .map_err(|e| anyhow!("internal CAN_LOADER_ASM assembly error: {e}"))?
+        .len() as u32;
+    let verify_jump = crate::masm::assemble(CAN_VERIFY_JUMP_ASM)
+        .map_err(|e| anyhow!("internal CAN_VERIFY_JUMP_ASM assembly error: {e}"))?;
+
+    let mut can_loaded: Option<(u32, u32, u16)> = None;
+    if br.kind().is_cable() {
+        sink(Event::Log("  K+DCAN cable: using K-line 0xA6 staging.".into()));
+    } else if kline_stage {
+        sink(Event::Log("  --kline-stage: using K-line 0xA6 staging.".into()));
+    } else if routine.len() <= CAN_USER_LOAD_MAX && (loader_len + 14) <= code_room {
+        if probe_sram_6k(br) {
+            if let Some((plen, sum16)) = can_upload_payload(br, mbox, CAN_USER_LOAD_ADDR, routine, sink)? {
+                can_loaded = Some((CAN_USER_LOAD_ADDR, plen, sum16));
+            } else {
+                sink(Event::Log("  CAN loader unavailable; falling back to K-line 0xA6 staging.".into()));
+            }
+        } else {
+            sink(Event::Log("  SRAM above 0x00401400 unmapped (<6 KB SRAM); falling back to K-line 0xA6 staging.".into()));
+        }
+    }
+
+    if let Some((load_addr, plen, sum16)) = can_loaded {
+        let mut tramp = mcore_build_u32(5, 6, mbox);
+        tramp.extend_from_slice(&verify_jump);
+        let (k_init, l_frames, k_final, o_exec) = exec_frames(&tramp);
+        let staged = StagedRoutine { k_init, l_frames, k_final, o_exec, can_loaded: Some((load_addr, plen, sum16)) };
+        if !staged.stage_desc(br, verbose, sink) {
+            sink(Event::Log("  failed to write CAN_VERIFY_JUMP_ASM header at 0x004016F4.".into()));
+            return Ok(None);
+        }
+        sink(Event::Log(format!(
+            "  staged via CAN loader at 0x{load_addr:08X} ({plen} B, sum16=0x{sum16:04X}, CAN closed before exec; pass --kline-stage if routine uses 0x401400+)."
+        )));
+        return Ok(Some(staged));
+    }
+
+    // Legacy K-line 0xA6 staging directly into desc+6.
+    let mut combined = mcore_build_u32(5, 6, mbox);
+    combined.extend_from_slice(routine);
+    if combined.len() as u32 > code_room {
+        sink(Event::Log(format!(
+            "  routine too large for K-line staging - {} B (incl. r5=MBOX prologue) exceeds {code_room}-byte code region [0x{:08X}..MBOX 0x{mbox:08X}) (and CAN loader up to {CAN_USER_LOAD_MAX} B was unavailable).",
+            combined.len(), desc + 6
+        )));
+        return Ok(None);
+    }
+    if combined.len() > 358 {
+        sink(Event::Log(format!(
+            "  WARNING: K-line 0xA6 staging {} B exceeds the typical ~358 B L-append cap; use Gauge.S CAN staging (up to {CAN_USER_LOAD_MAX} B) if staging fails.",
+            combined.len()
+        )));
+    }
+    let (k_init, l_frames, k_final, o_exec) = exec_frames(&combined);
+    let staged = StagedRoutine { k_init, l_frames, k_final, o_exec, can_loaded: None };
+    staged.stage_desc(br, verbose, sink);
+    Ok(Some(staged))
+}
+
+/// Probe whether the upper 6 KB SRAM window (`0x00401400..0x004016FF`) is mapped on this module.
+/// Writes a known 32-bit pattern FIRST before reading back: on MK60, reading unwritten SRAM can
+/// trip the hardware SRAM parity checker and latch the Safety ASIC (shutting off the CAN
+/// transceiver). Writing first initializes valid parity bits cleanly; on any hypothetical < 6 KB
+/// SRAM variant, the write/read-back fails cleanly and callers fall back to K-line / per-burst CAN.
+fn probe_sram_6k(br: &mut Bridge) -> bool {
+    const P1: u32 = 0x5A5A_A5A5;
+    const P2: u32 = 0xA5A5_5A5A;
+    let ok = write_word_verified(br, 0x0040_14FC, P1) == P1
+        && write_word_verified(br, 0x0040_16FC, P2) == P2;
+    br.kline_reset().ok();
+    ok
+}
+
+/// Upload an arbitrary M-CORE routine into SRAM at `dst_addr` over 500 kbps CAN via `CAN_LOADER_ASM`
+/// (8-frame / 64 B chunks with `0x7E1` READY/ACK handshake and exact 16-bit halfword checksum).
+/// Leaves CAN closed and serial timeout at 20 ms on return. Returns `Ok(Some((padded_len, sum16)))`
+/// when 100% checksum-verified, or `Ok(None)` if CAN loading failed (caller can fall back to K-line).
+fn can_upload_payload(
+    br: &mut Bridge,
+    mbox: u32,
+    dst_addr: u32,
+    payload: &[u8],
+    sink: Sink,
+) -> Result<Option<(u32, u16)>> {
+    let loader = crate::masm::assemble(CAN_LOADER_ASM)
+        .map_err(|e| anyhow!("internal CAN_LOADER_ASM assembly error: {e}"))?;
+    let mut loader_combined = mcore_build_u32(5, 6, mbox);
+    loader_combined.extend_from_slice(&loader);
+    let (lk_init, ll_frames, lk_final, lo_exec) = exec_frames(&loader_combined);
+
+    let mut padded = payload.to_vec();
+    while padded.len() % 8 != 0 {
+        padded.push(0x00);
+    }
+    let padded_len = padded.len() as u32;
+    let end_addr = dst_addr + padded_len;
+    let mut expected_sum: u16 = 0;
+    for chunk in padded.chunks_exact(2) {
+        expected_sum = expected_sum.wrapping_add(u16::from_be_bytes([chunk[0], chunk[1]]));
+    }
+
+    // Stage CAN_LOADER_ASM over K-line (fits inside 820.3's 312 B desc room).
+    br.can_close().ok();
+    br.set_timeout(Duration::from_millis(20));
+    stage_klk_verified(br, &lk_init, &ll_frames, &lk_final, None);
+
+    // Initialize MBOX args: dst, end, running_sum=0, max_frames=4 (32 B / pass).
+    // 4 frames fits inside Gauge.S TWAI's 5-frame TX queue with ZERO inter-frame sleep (macOS
+    // thread::sleep coalesces 350 us to ~1-1.5 ms, which pushed 8-frame bursts past MK60's 7 ms tick).
+    const CHUNK_FRAMES: u32 = 4;
+    let init = [dst_addr, end_addr, 0u32, CHUNK_FRAMES];
+    for (i, &v) in init.iter().enumerate() {
+        if write_word_verified(br, mbox + (i as u32) * 4, v) != v {
+            return Ok(None);
+        }
+    }
+
+    if br.can_open(false).is_err() {
+        return Ok(None);
+    }
+    br.set_timeout(Duration::from_millis(2));
+    std::thread::sleep(Duration::from_millis(15));
+    br.drain_ready();
+
+    let t0 = Instant::now();
+    let mut cur = dst_addr;
+    let mut cur_sum: u16 = 0;
+    let mut pass_retries = 0u32;
+
+    while cur < end_addr {
+        br.drain_ready();
+        if br.kline_tx(&lo_exec).is_err() {
+            break;
+        }
+        // Wait up to 80 ms for MK60 READY frame (0x7E1: [dst_u32, sum16_u16, 0x5259 ("RY")])
+        let rdy_t0 = Instant::now();
+        let mut ready = false;
+        while rdy_t0.elapsed() < Duration::from_millis(80) {
+            if let Ok(Some(f)) = br.poll() {
+                if f.cmd == proto::EVT_CAN_RX && f.payload.len() >= 11 {
+                    let id = (f.payload[0] as u16) | ((f.payload[1] as u16) << 8);
+                    if id == CAN_LOAD_ACK_ID && f.payload[2] == 8 && f.payload[9] == 0x52 && f.payload[10] == 0x59 {
+                        ready = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if !ready {
+            pass_retries += 1;
+            if pass_retries >= 4 {
+                break;
+            }
+            continue;
+        }
+
+        // Transmit up to CHUNK_FRAMES (4) frames back-to-back: fits in TWAI's 5-frame TX queue
+        // with zero sleep (~1.0 ms on the 500 kbps wire), completing well inside MK60's 7 ms tick.
+        let start_off = (cur - dst_addr) as usize;
+        let frames_left = ((end_addr - cur) / 8).min(CHUNK_FRAMES) as usize;
+        for i in 0..frames_left {
+            let off = start_off + i * 8;
+            let _ = br.can_tx(CAN_LOAD_RX_ID, &padded[off..off + 8]);
+        }
+
+        // Wait up to 50 ms for MK60 ACK frame (0x7E1: [new_dst_u32, sum16_u16, 0x4F4B ("OK")])
+        let ack_t0 = Instant::now();
+        let mut acked = false;
+        while ack_t0.elapsed() < Duration::from_millis(50) {
+            if let Ok(Some(f)) = br.poll() {
+                if f.cmd == proto::EVT_CAN_RX && f.payload.len() >= 11 {
+                    let id = (f.payload[0] as u16) | ((f.payload[1] as u16) << 8);
+                    if id == CAN_LOAD_ACK_ID && f.payload[2] == 8 && f.payload[9] == 0x4F && f.payload[10] == 0x4B {
+                        let ack_dst = u32::from_be_bytes([f.payload[3], f.payload[4], f.payload[5], f.payload[6]]);
+                        let ack_sum = u16::from_be_bytes([f.payload[7], f.payload[8]]);
+                        if ack_dst > cur && ack_dst <= end_addr {
+                            cur = ack_dst;
+                            cur_sum = ack_sum;
+                            pass_retries = 0;
+                            acked = true;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        if acked {
+            // Let MK60 finish shifting its ~5-byte 0xA6 'O' K-line reply (~11 ms at 4800 baud)
+            // so the next half-duplex K-line TX (next lo_exec or post-upload K-init) never collides.
+            let kl_t0 = Instant::now();
+            let mut kl_last = Instant::now();
+            let mut kl_seen = false;
+            while kl_t0.elapsed() < Duration::from_millis(35) {
+                if let Ok(Some(f)) = br.poll() {
+                    if f.cmd == proto::EVT_KLINE_RX && !f.payload.is_empty() {
+                        kl_seen = true;
+                        kl_last = Instant::now();
+                    }
+                }
+                if kl_seen && kl_last.elapsed() >= Duration::from_millis(6) {
+                    break;
+                }
+            }
+        } else {
+            pass_retries += 1;
+            if pass_retries >= 4 {
+                break;
+            }
+            // Re-sync MBOX dst/sum from our last known good cur/cur_sum before retrying
+            br.can_close().ok();
+            br.set_timeout(Duration::from_millis(20));
+            let _ = kline_drain_stale(br, Duration::from_millis(15), Duration::from_millis(50));
+            let _ = write_word_verified(br, mbox, cur);
+            let _ = write_word_verified(br, mbox + 8, cur_sum as u32);
+            if br.can_open(false).is_err() {
+                break;
+            }
+            br.set_timeout(Duration::from_millis(2));
+            std::thread::sleep(Duration::from_millis(15));
+        }
+    }
+
+    br.can_close().ok();
+    br.set_timeout(Duration::from_millis(20));
+    let _ = kline_drain_stale(br, Duration::from_millis(15), Duration::from_millis(50));
+
+    if cur == end_addr && cur_sum == expected_sum {
+        sink(Event::Log(format!(
+            "  CAN loader: uploaded {padded_len} B to 0x{dst_addr:08X} in {:.0} ms (sum16=0x{expected_sum:04X} verified).",
+            t0.elapsed().as_secs_f64() * 1000.0
+        )));
+        Ok(Some((padded_len, expected_sum)))
+    } else {
+        sink(Event::Log(format!(
+            "  CAN loader: incomplete/checksum mismatch (dst=0x{cur:08X}/0x{end_addr:08X}, sum=0x{cur_sum:04X}/0x{expected_sum:04X})."
+        )));
+        Ok(None)
+    }
+}
+
+/// High-speed 500 kbps TouCAN memory dumper via Gauge.S (K-line stages + triggers bursts;
+/// CAN MB15 @ 0x00FFFDF0 streams 8-byte frames on IDs 0x700..0x77F with automatic burst retry
+/// and generic STATUS=0xEE parity-self-test verification + K-line fallback).
+///
+/// Auto-sizing (when `len == 0` or `auto_truncate == true`): enters the mfg session ONCE and reuses
+/// it with zero extra ignition cycles:
+///   - `auto_truncate == true`: backward-scans from `ceiling` (default `0x80000`, safely below the
+///     `0x100000` parity mirror) via `mfg_find_data_top` to stop at the top of real non-0xFF data.
+///   - `len == 0 && !auto_truncate`: probes `0x060000` / `0x080000` to auto-size the full flash window
+///     (384 KB on 820.3/870.3, 512 KB on 817.3/862.3).
+#[allow(clippy::too_many_arguments)]
+pub fn mfg_can_dump(
+    br: &mut Bridge,
+    off_ms: u64,
+    threshold_mv: u16,
+    first_delay: u64,
+    attempts: u64,
+    sel: u8,
+    baud: u32,
+    fmt: u8,
+    auto_ign: bool,
+    addr: u32,
+    len: u32,
+    auto_truncate: bool,
+    ceiling: u32,
+    mut pace: u32,
+    burst_frames: u32,
+    mut stream: bool,
+    cancel: &std::sync::atomic::AtomicBool,
+    sink: Sink,
+) -> Result<Vec<u8>> {
+    ensure!(
+        !br.kind().is_cable(),
+        "mfg-can-dump requires the Gauge.S interface (not available over a K+DCAN cable); use mfg-dump instead."
+    );
+    ensure!(addr % 2 == 0, "mfg-can-dump: --addr (0x{addr:08X}) must be halfword-aligned.");
+    let mut burst_frames = burst_frames.clamp(1, 128);
+    let is_cancelled = || cancel.load(std::sync::atomic::Ordering::Relaxed) || cancel_requested();
+
+    let burst_routine = crate::masm::assemble(CAN_DUMP_ASM)
+        .map_err(|e| anyhow!("internal CAN_DUMP_ASM assembly error: {e}"))?;
+    let stream_routine = crate::masm::assemble(CAN_STREAM_ASM)
+        .map_err(|e| anyhow!("internal CAN_STREAM_ASM assembly error: {e}"))?;
+    let parity_routine = crate::masm::assemble(PARITY_READ_ASM)
+        .map_err(|e| anyhow!("internal PARITY_READ_ASM assembly error: {e}"))?;
+    let clear_routine = crate::masm::assemble(PARITY_CLEAR_ASM)
+        .map_err(|e| anyhow!("internal PARITY_CLEAR_ASM assembly error: {e}"))?;
+    let ff_scan_routine = crate::masm::assemble(FF_SCAN_ASM)
+        .map_err(|e| anyhow!("internal FF_SCAN_ASM assembly error: {e}"))?;
+
+    // Keep CAN closed during timing-sensitive K-line mfg entry + optional auto-size probe + staging.
+    br.can_close().ok();
+    if mfg_enter(br, off_ms, threshold_mv, first_delay, attempts, sel, baud, fmt, auto_ign, sink)?.is_none() {
+        br.relay_set(false).ok();
+        sink(Event::Log("mfg can-dump: could not enter the mfg session.".into()));
+        return Ok(Vec::new());
+    }
+    std::thread::sleep(Duration::from_millis(200));
+    sink(Event::Ign(true));
+
+    // Resolve dump length on the already-live session (single ignition cycle).
+    let len = if auto_truncate {
+        let at_60k = matches!(mfg_read_reply(br, 0x0006_0000, 16), Some((0x72, _)));
+        br.kline_reset().ok();
+        let raw_top = if ceiling > addr { ceiling } else { 0x0008_0000 };
+        let scan_top = if at_60k { raw_top } else { raw_top.min(0x0006_0000) };
+        let top = match mfg_find_data_top(
+            br, off_ms, threshold_mv, first_delay, attempts, auto_ign, scan_top, addr, 0x1000, true, cancel, sink,
+        )? {
+            Some(t) if t > addr => t,
+            _ => {
+                mfg_session_teardown(br, sink);
+                sink(Event::Log("mfg can-dump auto-size: no data found above start address; nothing dumped.".into()));
+                return Ok(Vec::new());
+            }
+        };
+        let total = top.saturating_sub(addr);
+        sink(Event::Log(format!(
+            "mfg can-dump auto-size: 0x{addr:08X}..0x{top:08X} ({total} B) on the open session."
+        )));
+        total
+    } else if len == 0 {
+        // Full flash window auto-detect: probe 384 KB (0x60000) vs 512 KB (0x80000) boundary.
+        let at_60k = matches!(mfg_read_reply(br, 0x0006_0000, 16), Some((0x72, _)));
+        br.kline_reset().ok();
+        let fw_top = if at_60k {
+            let at_80k = matches!(mfg_read_reply(br, 0x0008_0000, 16), Some((0x72, _)));
+            br.kline_reset().ok();
+            if at_80k {
+                sink(Event::Log("mfg can-dump auto-size: 0x00080000 readable (unusually large flash); clamping to 512 KB (0x00080000).".into()));
+            } else {
+                sink(Event::Log("mfg can-dump auto-size: detected 512 KB flash (0x00060000 readable, 0x00080000 unmapped).".into()));
+            }
+            0x0008_0000u32
+        } else {
+            sink(Event::Log("mfg can-dump auto-size: detected 384 KB flash (0x00060000 unmapped).".into()));
+            0x0006_0000u32
+        };
+        ensure!(fw_top > addr, "mfg-can-dump: --addr (0x{addr:08X}) >= detected flash top (0x{fw_top:08X}).");
+        fw_top - addr
+    } else {
+        len
+    };
+
+    let aligned_len = (len + 7) & !7;
+    let end = addr.checked_add(aligned_len).ok_or_else(|| anyhow!("mfg-can-dump: addr+len overflows u32"))?;
+    sink(Event::Progress { done: 0, total: len });
+
+    let mbox = MBOX_ADDR;
+    let raise3 = mfg_build_frame(&[0xA3u8, b'3', 0x00, 0x00, b'1', b'6']);
+    let rr = mfg_tx_one(br, &raise3, sink);
+    match mfg_parse_reply(&rr, &raise3) {
+        Some((0x66, p)) => sink(Event::Log(format!("  level raise: level {}", p.iter().map(|&b| b as char).collect::<String>()))),
+        _ => sink(Event::Log("  level raise: level-3 may have been refused; continuing.".into())),
+    }
+
+    let desc = match mailbox_discover(br, sink) {
+        Some(d) => d,
+        None => {
+            mfg_session_teardown(br, sink);
+            sink(Event::Log("mfg can-dump: mailbox discovery failed; aborting.".into()));
+            return Ok(Vec::new());
+        }
+    };
+    let code_room = mbox.saturating_sub(desc + 6);
+    let verify_jump_routine = crate::masm::assemble(CAN_VERIFY_JUMP_ASM)
+        .map_err(|e| anyhow!("internal CAN_VERIFY_JUMP_ASM assembly error: {e}"))?;
+
+    // Runtime 6 KB SRAM probe before selecting VBR continuous streaming + CAN loader.
+    let mut can_loaded: Option<(u32, u16)> = None;
+    if stream {
+        if !probe_sram_6k(br) {
+            sink(Event::Log(
+                "  SRAM above 0x00401400 unmapped (<6 KB SRAM); falling back to per-burst CAN mode.".into(),
+            ));
+            stream = false;
+        } else if stream_routine.len() <= CAN_STREAM_LOAD_MAX && (288 + 14) <= code_room {
+            // Upload CAN_STREAM_ASM into 0x00401500..0x004016FF over CAN (works even on 820.3's
+            // 312 B desc room and stays resident across 0x02FC parity recovery!).
+            can_loaded = can_upload_payload(br, mbox, CAN_STREAM_LOAD_ADDR, &stream_routine, sink)?;
+            if can_loaded.is_none() {
+                let stream_limit = code_room.min(358);
+                if (stream_routine.len() as u32 + 14) > stream_limit {
+                    sink(Event::Log(format!(
+                        "  CAN loader failed and stream stub ({} B) exceeds {stream_limit}-byte K-line staging room; falling back to per-burst CAN mode.",
+                        stream_routine.len() + 14
+                    )));
+                    stream = false;
+                } else {
+                    sink(Event::Log("  CAN loader failed; falling back to K-line staging of stream stub.".into()));
+                }
+            }
+        } else {
+            let stream_limit = code_room.min(358);
+            if (stream_routine.len() as u32 + 14) > stream_limit {
+                sink(Event::Log(format!(
+                    "  stream stub ({} B) exceeds {stream_limit}-byte staging room on this module; falling back to per-burst CAN mode.",
+                    stream_routine.len() + 14
+                )));
+                stream = false;
+            }
+        }
+    }
+
+    let routine = if can_loaded.is_some() {
+        &verify_jump_routine
+    } else if stream {
+        &stream_routine
+    } else {
+        &burst_routine
+    };
+    let mode_label = if can_loaded.is_some() {
+        "CAN-loaded VBR continuous stream (checksum-verified jump)"
+    } else if stream {
+        "VBR continuous stream"
+    } else {
+        "TouCAN MB15 burst"
+    };
+    sink(Event::Log(format!(
+        "mfg can-dump 0x{addr:08X}..0x{end:08X} ({len} B, burst={burst_frames} frames / {} B, pace={pace}): {}-byte {mode_label} stub.",
+        burst_frames * 8,
+        if can_loaded.is_some() { stream_routine.len() } else { routine.len() }
+    )));
+
+    let mut combined = mcore_build_u32(5, 6, mbox);
+    combined.extend_from_slice(routine);
+    if combined.len() as u32 > code_room {
+        mfg_session_teardown(br, sink);
+        anyhow::bail!("mfg can-dump: stub ({} B) exceeds {code_room}-byte code room.", combined.len());
+    }
+    let (k_init, l_frames, k_final, o_exec) = exec_frames(&combined);
+    let stage = |br: &mut Bridge| {
+        stage_klk_verified(br, &k_init, &l_frames, &k_final, None);
+    };
+    let write_verify_params = |br: &mut Bridge, loaded: (u32, u16)| -> bool {
+        let (plen, sum16) = loaded;
+        write_can_verify_hdr(br, CAN_STREAM_LOAD_ADDR, plen, sum16)
+    };
+
+    let mut ff_combined = mcore_build_u32(5, 6, mbox);
+    ff_combined.extend_from_slice(&ff_scan_routine);
+    let (fk_init, fl_frames, fk_final, fo_exec) = exec_frames(&ff_combined);
+
+    let mut parity_combined = mcore_build_u32(5, 6, mbox);
+    parity_combined.extend_from_slice(&parity_routine);
+    let (pk_init, pl_frames, pk_final, po_exec) = exec_frames(&parity_combined);
+
+    let mut clear_combined = mcore_build_u32(5, 6, mbox);
+    clear_combined.extend_from_slice(&clear_routine);
+    let (ck_init, cl_frames, ck_final, co_exec) = exec_frames(&clear_combined);
+    let run_parity_clear = |br: &mut Bridge| {
+        let _ = mfg_tx_one_quiet(br, &ck_init);
+        for lf in &cl_frames {
+            let _ = mfg_tx_one_quiet(br, lf);
+        }
+        let _ = mfg_tx_one_quiet(br, &ck_final);
+        let _ = mfg_tx_one_quiet(br, &co_exec);
+    };
+
+    let read_parity_4hw = |br: &mut Bridge, flash_addr: u32| -> Option<[u16; 4]> {
+        let _ = mfg_tx_one_quiet(br, &pk_init);
+        for lf in &pl_frames {
+            let _ = mfg_tx_one_quiet(br, lf);
+        }
+        let _ = mfg_tx_one_quiet(br, &pk_final);
+        let par_addr = 0x0010_0000u32.checked_add(flash_addr)?;
+        if write_word_verified(br, mbox, par_addr) != par_addr {
+            return None;
+        }
+        let _ = mfg_tx_one_quiet(br, &exec_write_word(mbox + 0x10, 0));
+        let _ = mfg_tx_one_quiet(br, &po_exec);
+        let (_, m) = mfg_read_reply(br, mbox + 0x10, 16)?;
+        if m.len() < 16 || m[0] != 0x55 || m[1] < 8 {
+            return None;
+        }
+        Some([
+            u16::from_be_bytes([m[8], m[9]]),
+            u16::from_be_bytes([m[10], m[11]]),
+            u16::from_be_bytes([m[12], m[13]]),
+            u16::from_be_bytes([m[14], m[15]]),
+        ])
+    };
+    stage(br);
+    if let Some(loaded) = can_loaded {
+        if !write_verify_params(br, loaded) {
+            mfg_session_teardown(br, sink);
+            anyhow::bail!("mfg can-dump: failed to write CAN_VERIFY_JUMP_ASM params to MBOX+0x24..0x2F.");
+        }
+    }
+
+    // Write mailbox args: arg0=cursor, arg1=end, arg2=pace, arg3=burst_frames, and pre-zero
+    // MBOX+0x10..0x23 so every word in the 24-byte MBOX readback window has valid hardware SRAM
+    // parity (reading unwritten power-on SRAM trips MK60's SRAM parity checker and latches the
+    // Safety ASIC, shutting off the CAN transceiver) and clears CAN_LOADER_ASM's stale 0x5500.
+    let init_args = [addr, end, pace, burst_frames];
+    for (i, &val) in init_args.iter().enumerate() {
+        let seen = write_word_verified(br, mbox + (i as u32) * 4, val);
+        if seen != val {
+            mfg_session_teardown(br, sink);
+            anyhow::bail!("mfg can-dump: arg{i} write failed (wrote 0x{val:08X}, read 0x{seen:08X}).");
+        }
+    }
+    for off in [0x10u32, 0x14, 0x18, 0x1C, 0x20] {
+        let _ = mfg_tx_one_quiet(br, &exec_write_word(mbox + off, 0));
+    }
+
+    // Open Gauge.S CAN in NORMAL mode (listen=false) so TWAI ACKs every TouCAN frame.
+    if let Err(e) = br.can_open(false) {
+        mfg_session_teardown(br, sink);
+        return Err(e);
+    }
+    // Use a 2 ms serial read timeout during the burst loop to eliminate 20 ms idle stalls per burst.
+    br.set_timeout(Duration::from_millis(2));
+    std::thread::sleep(Duration::from_millis(20));
+    br.drain_ready(); // drain stale startup frames without hanging on periodic CAN traffic
+
+    let mut out: Vec<u8> = Vec::with_capacity(aligned_len as usize);
+    let mut cursor = addr;
+    let mut bursts: u64 = 0;
+    let mut retries: u64 = 0;
+    let mut next_log: u32 = if stream { 32 * 1024 } else { 16 * 1024 };
+    let mut next_prog: u32 = 1024;
+    let t0 = Instant::now();
+    let mut aborted: Option<String> = None;
+
+    const CAN_BASE_ID: u16 = 0x700;
+    const MAX_RETRIES: u32 = 6;
+
+    if stream {
+        let mut seg_retries: u32 = 0;
+        let stop_mk60_stream = |br: &mut Bridge| {
+            br.can_close().ok();
+            br.set_timeout(Duration::from_millis(20));
+            let _ = mfg_tx_one_quiet(br, &exec_write_word(mbox + 4, 0));
+            std::thread::sleep(Duration::from_millis(20));
+        };
+
+        while cursor < end {
+            if is_cancelled() {
+                aborted = Some("cancelled".into());
+                break;
+            }
+            br.drain_ready();
+            if let Err(e) = br.kline_tx(&o_exec) {
+                aborted = Some(format!("K-line TX error: {e}"));
+                break;
+            }
+            let mut last_can = Instant::now();
+            let mut dropped_at: Option<(u32, u32)> = None;
+            let mut seg_frames: u64 = 0;
+
+            while cursor < end {
+                if is_cancelled() {
+                    stop_mk60_stream(br);
+                    aborted = Some("cancelled".into());
+                    break;
+                }
+                if let Some(f) = br.poll()? {
+                    if f.cmd == proto::EVT_CAN_RX && f.payload.len() >= 11 {
+                        let id = (f.payload[0] as u16) | ((f.payload[1] as u16) << 8);
+                        let dlc = f.payload[2] as usize;
+                        if dlc == 8 && id >= CAN_BASE_ID && id < CAN_BASE_ID + 128 {
+                            let seq = (id - CAN_BASE_ID) as u32;
+                            let exp = (cursor >> 3) & 0x7F;
+                            let prev = (cursor.wrapping_sub(8) >> 3) & 0x7F;
+                            if seq == exp {
+                                out.extend_from_slice(&f.payload[3..11]);
+                                cursor += 8;
+                                seg_frames += 1;
+                                last_can = Instant::now();
+                                let done_bytes = (cursor - addr).min(len);
+                                if done_bytes >= next_prog || cursor >= end {
+                                    sink(Event::Progress { done: done_bytes, total: len });
+                                    next_prog = done_bytes + 1024;
+                                }
+                                if done_bytes >= next_log || cursor >= end {
+                                    let secs = t0.elapsed().as_secs_f64().max(0.001);
+                                    let kbps = (done_bytes as f64) / 1024.0 / secs;
+                                    let rem_s = if done_bytes > 0 { ((len - done_bytes) as f64) / ((done_bytes as f64) / secs) } else { 0.0 };
+                                    sink(Event::Log(format!(
+                                        "  0x{cursor:08X}/0x{end:08X} - {done_bytes}/{len} B | {kbps:.1} KB/s | ETA {:.1}s ({retries} retries)",
+                                        rem_s
+                                    )));
+                                    next_log = done_bytes + 32 * 1024;
+                                }
+                            } else if cursor > addr && seq == prev {
+                                last_can = Instant::now();
+                            } else {
+                                dropped_at = Some((seq, exp));
+                                break;
+                            }
+                        }
+                    }
+                }
+                if last_can.elapsed() >= Duration::from_millis(120) {
+                    break;
+                }
+            }
+            if seg_frames > 0 {
+                bursts += 1;
+                seg_retries = 0;
+            }
+            if aborted.is_some() || cursor >= end {
+                std::thread::sleep(Duration::from_millis(20));
+                break;
+            }
+
+            retries += 1;
+            seg_retries += 1;
+            if seg_retries > MAX_RETRIES {
+                stop_mk60_stream(br);
+                aborted = Some(format!("stream @0x{cursor:08X} failed after {MAX_RETRIES} retries"));
+                break;
+            }
+
+            if let Some((got_seq, exp_seq)) = dropped_at {
+                stop_mk60_stream(br);
+                burst_frames = burst_frames.saturating_sub(2).max(12);
+                sink(Event::Log(format!(
+                    "  stream @0x{cursor:08X}: frame drop (got seq 0x{got_seq:02X}, expected 0x{exp_seq:02X}), restarting from 0x{cursor:08X} (burst={burst_frames})..."
+                )));
+                let resume_args = [cursor, end, pace, burst_frames];
+                for (i, &val) in resume_args.iter().enumerate() {
+                    let _ = write_word_verified(br, mbox + (i as u32) * 4, val);
+                }
+                br.can_open(false)?;
+                br.set_timeout(Duration::from_millis(2));
+                std::thread::sleep(Duration::from_millis(20));
+                continue;
+            }
+
+            br.can_close().ok();
+            br.set_timeout(Duration::from_millis(20));
+            let mb = mfg_read_reply(br, mbox, 24);
+            if let Some((0x72, ref m)) = mb {
+                if m.len() >= 20 {
+                    let cur = u32::from_be_bytes([m[0], m[1], m[2], m[3]]);
+                    let status = m[16];
+                    let active = m[17];
+                    if active != 0 {
+                        let _ = mfg_tx_one_quiet(br, &exec_write_word(mbox + 4, 0));
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                    if status == 0xEE {
+                        let bad_addr = cursor;
+                        sink(Event::Log(format!(
+                            "  CAN cut off (STATUS=0xEE) at 0x{bad_addr:08X} - reading 8 B over K-line and verifying parity..."
+                        )));
+                        let kline_bytes = match mfg_read_reply(br, bad_addr, 8) {
+                            Some((0x72, kb)) if kb.len() == 8 => kb,
+                            other => {
+                                aborted = Some(format!("STATUS=0xEE at 0x{bad_addr:08X} and K-line 8 B fallback failed ({other:?})"));
+                                break;
+                            }
+                        };
+                        let mut mismatches = Vec::new();
+                        let mut erased_ff_mismatches = 0u32;
+                        if bad_addr < 0x0008_0000 {
+                            if let Some(par_hws) = read_parity_4hw(br, bad_addr) {
+                                for i in 0..4 {
+                                    let hw = u16::from_be_bytes([kline_bytes[i * 2], kline_bytes[i * 2 + 1]]);
+                                    let exp = (hw.count_ones() & 1) as u16;
+                                    if par_hws[i] != exp {
+                                        if hw == 0xFFFF && par_hws[i] == 0x0001 {
+                                            erased_ff_mismatches += 1;
+                                        }
+                                        mismatches.push(format!(
+                                            "0x{:08X} (data=0x{hw:04X}, parity=0x{:04X}, exp={exp})",
+                                            bad_addr + (i as u32) * 2,
+                                            par_hws[i]
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                        if mismatches.is_empty() {
+                            aborted = Some(format!(
+                                "TouCAN TX timeout (STATUS=0xEE) at 0x{bad_addr:08X} with valid parity - genuine CAN bus/ACK failure."
+                            ));
+                            break;
+                        }
+                        sink(Event::Log(format!(
+                            "  confirmed parity-mismatch cell(s): {} - saved 8 B via K-line.",
+                            mismatches.join(", ")
+                        )));
+                        out.extend_from_slice(&kline_bytes);
+                        cursor += 8;
+                        sink(Event::Progress { done: (cursor - addr).min(len), total: len });
+                        if cursor >= end {
+                            run_parity_clear(br);
+                            break;
+                        }
+                        // If all 4 halfwords were erased NOR flash (0xFFFF with erased parity=1), fast-scan
+                        // forward on the MK60 CPU via FF_SCAN_ASM (16 KB/pass, ~1.5 ms/pass) while CAN is
+                        // already off, verifying every erased 0xFFFF byte without per-8B ASIC recoveries.
+                        if erased_ff_mismatches == 4 && cursor < end {
+                            let scan_start = cursor;
+                            let scan_t0 = Instant::now();
+                            stage_klk_verified(br, &fk_init, &fl_frames, &fk_final, None);
+                            let mut scan_cur = cursor;
+                            if write_word_verified(br, mbox, scan_cur) == scan_cur
+                                && write_word_verified(br, mbox + 4, end) == end
+                            {
+                                while scan_cur < end && !is_cancelled() {
+                                    let _ = mfg_tx_one_quiet(br, &exec_write_word(mbox + 0x10, 0));
+                                    let _ = mfg_tx_one_quiet(br, &fo_exec);
+                                    let Some((0x72, sm)) = mfg_read_reply(br, mbox, 20) else { break };
+                                    if sm.len() < 18 || sm[16] != 0x55 {
+                                        break;
+                                    }
+                                    let next_cur = u32::from_be_bytes([sm[0], sm[1], sm[2], sm[3]]);
+                                    if next_cur <= scan_cur || next_cur > end {
+                                        break;
+                                    }
+                                    scan_cur = next_cur;
+                                    sink(Event::Progress { done: (scan_cur - addr).min(len), total: len });
+                                }
+                            }
+                            let aligned_cur = if scan_cur >= end { end } else { scan_cur & !7 };
+                            if aligned_cur > scan_start {
+                                let verified_n = (aligned_cur - scan_start) as usize;
+                                out.resize(out.len() + verified_n, 0xFF);
+                                cursor = aligned_cur;
+                                sink(Event::Progress { done: (cursor - addr).min(len), total: len });
+                                sink(Event::Log(format!(
+                                    "  erased NOR flash scan verified {verified_n} B of 0xFF (0x{scan_start:08X}..0x{aligned_cur:08X}) in {:.0} ms.",
+                                    scan_t0.elapsed().as_secs_f64() * 1000.0
+                                )));
+                                if cursor >= end {
+                                    run_parity_clear(br);
+                                    break;
+                                }
+                            }
+                        }
+                        sink(Event::Log("  trying zero-KL15 software CAN recovery (clear parity latches + ASIC QSPI 0x9299/0x4EC0)...".into()));
+                        run_parity_clear(br);
+                        stage(br);
+                        if let Some(loaded) = can_loaded {
+                            if !write_verify_params(br, loaded) {
+                                mfg_session_teardown(br, sink);
+                                anyhow::bail!("mfg can-dump: failed to write CAN_VERIFY_JUMP_ASM header at 0x004016F4.");
+                            }
+                        }
+                        let resume_args = [cursor, end, pace, burst_frames];
+                        for (i, &val) in resume_args.iter().enumerate() {
+                            let _ = write_word_verified(br, mbox + (i as u32) * 4, val);
+                        }
+                        let mut sw_recovered = false;
+                        if br.can_open(false).is_ok() {
+                            br.set_timeout(Duration::from_millis(2));
+                            let check_t0 = Instant::now();
+                            while check_t0.elapsed() < Duration::from_millis(40) {
+                                if let Ok(Some(f)) = br.poll() {
+                                    if f.cmd == proto::EVT_CAN_RX {
+                                        sw_recovered = true;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        if sw_recovered {
+                            sink(Event::Log("  zero-KL15 software CAN recovery SUCCEEDED - resuming stream without ignition cycle!".into()));
+                            seg_retries = 0;
+                            continue;
+                        }
+                        aborted = Some("zero-KL15 software CAN recovery did not restore bus traffic in stream mode".into());
+                        break;
+                    }
+                    if status == 0xCC {
+                        let actual_sum = u32::from_be_bytes([m[20], m[21], m[22], m[23]]) & 0xFFFF;
+                        sink(Event::Log(format!(
+                            "  stream @0x{cursor:08X}: payload checksum mismatch at 0x{CAN_STREAM_LOAD_ADDR:08X} (got 0x{actual_sum:04X}) - re-uploading over CAN..."
+                        )));
+                        if let Some(reloaded) = can_upload_payload(br, mbox, CAN_STREAM_LOAD_ADDR, &stream_routine, sink)? {
+                            can_loaded = Some(reloaded);
+                            let _ = write_verify_params(br, reloaded);
+                        } else {
+                            aborted = Some("CAN payload checksum mismatch and CAN re-upload failed".into());
+                            break;
+                        }
+                    } else {
+                        sink(Event::Log(format!(
+                            "  stream @0x{cursor:08X} stalled (MBOX[cur=0x{cur:08X} st=0x{status:02X} act={active}]), retrying..."
+                        )));
+                    }
+                } else {
+                    sink(Event::Log(format!("  stream @0x{cursor:08X} stalled (short MBOX reply {} B), retrying...", m.len())));
+                }
+            } else {
+                sink(Event::Log(format!("  stream @0x{cursor:08X} stalled (MBOX read={mb:?}), retrying...")));
+            }
+            stage(br);
+    if let Some(loaded) = can_loaded {
+        if !write_verify_params(br, loaded) {
+            mfg_session_teardown(br, sink);
+            anyhow::bail!("mfg can-dump: failed to write CAN_VERIFY_JUMP_ASM params to MBOX+0x24..0x2F.");
+        }
+    }
+            let resume_args = [cursor, end, pace, burst_frames];
+            for (i, &val) in resume_args.iter().enumerate() {
+                let _ = write_word_verified(br, mbox + (i as u32) * 4, val);
+            }
+            br.can_open(false)?;
+            br.set_timeout(Duration::from_millis(2));
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    } else {
+    while cursor < end {
+        if is_cancelled() {
+            aborted = Some("cancelled".into());
+            break;
+        }
+        let expected = (((end - cursor) / 8) as usize).min(burst_frames as usize);
+        let mut burst_ok = false;
+
+        for attempt in 0..=MAX_RETRIES {
+            let mut buf = [0u8; 1024];
+            let mut seen = [false; 128];
+            let mut got: usize = 0;
+            let mut kline_rx: usize = 0;
+
+            // Drain any queued CAN/K-line noise before triggering the burst.
+            br.drain_ready();
+
+            if let Err(e) = br.kline_tx(&o_exec) {
+                aborted = Some(format!("K-line TX error: {e}"));
+                break;
+            }
+
+            let trig = Instant::now();
+            let mut last_can = trig;
+            let mut all_can_at: Option<Instant> = None;
+
+            loop {
+                if let Some(f) = br.poll()? {
+                    if f.cmd == proto::EVT_CAN_RX && f.payload.len() >= 11 {
+                        let id = (f.payload[0] as u16) | ((f.payload[1] as u16) << 8);
+                        let dlc = f.payload[2] as usize;
+                        if dlc == 8 && id >= CAN_BASE_ID && (id - CAN_BASE_ID) < expected as u16 {
+                            let slot = (id - CAN_BASE_ID) as usize;
+                            if !seen[slot] {
+                                buf[slot * 8..slot * 8 + 8].copy_from_slice(&f.payload[3..11]);
+                                seen[slot] = true;
+                                got += 1;
+                                if got == expected {
+                                    all_can_at = Some(Instant::now());
+                                }
+                            }
+                            last_can = Instant::now();
+                        }
+                    } else if f.cmd == proto::EVT_KLINE_RX && !f.payload.is_empty() {
+                        kline_rx += f.payload.len();
+                    }
+                }
+                let now = Instant::now();
+                if let Some(done_t) = all_can_at {
+                    // Once all expected CAN frames have arrived, CAN_DUMP_ASM exits in <1 us and
+                    // does not emit a K-line reply; wait just 2 ms for epilogue/bus settle.
+                    if now.duration_since(done_t) >= Duration::from_millis(2) {
+                        burst_ok = true;
+                        break;
+                    }
+                } else if got > 0 && now.duration_since(last_can) >= Duration::from_millis(80) {
+                    break; // partial burst (dropped CAN frame or slice/parity cutoff)
+                } else if got == 0 && now.duration_since(trig) >= Duration::from_millis(250) {
+                    break; // no CAN frames arrived
+                }
+            }
+
+            if burst_ok {
+                out.extend_from_slice(&buf[..expected * 8]);
+                cursor += (expected as u32) * 8;
+                bursts += 1;
+                break;
+            }
+
+            // Burst incomplete: wait for K-line settle, inspect MBOX, and handle parity cutoff vs. retry.
+            retries += 1;
+            std::thread::sleep(Duration::from_millis(30));
+            br.drain_ready();
+
+            let first_miss = (0..expected).find(|&i| !seen[i]).unwrap_or(expected);
+            let last_seen = (0..expected).rev().find(|&i| seen[i]).map(|i| i as i32).unwrap_or(-1);
+            let mb = mfg_read_reply(br, mbox, 20);
+
+            if let Some((0x72, ref m)) = mb {
+                if m.len() >= 20 {
+                    let cur = u32::from_be_bytes([m[0], m[1], m[2], m[3]]);
+                    let status = m[16];
+                    let cnt = m[17];
+                    let done = m[18];
+                    let step = m[19];
+
+                    if status == 0xEE {
+                        // TouCAN TX timeout: check if the failing 8-byte frame hit an intentional
+                        // wrong-parity self-test cell (like 0x000002FC..0x000002FF on MK60).
+                        // First preserve any contiguous valid CAN prefix received before the cutoff.
+                        if first_miss > 0 {
+                            out.extend_from_slice(&buf[..first_miss * 8]);
+                            cursor += (first_miss as u32) * 8;
+                            bursts += 1;
+                        }
+                        let bad_addr = cursor;
+                        sink(Event::Log(format!(
+                            "  CAN cut off (STATUS=0xEE) at 0x{bad_addr:08X} (prefix {first_miss}/{expected} saved) - reading 8 B over K-line and verifying parity..."
+                        )));
+
+                        // Close CAN while we verify over K-line so periodic traffic doesn't interfere.
+                        br.can_close().ok();
+                        let kline_bytes = match mfg_read_reply(br, bad_addr, 8) {
+                            Some((0x72, kb)) if kb.len() == 8 => kb,
+                            other => {
+                                aborted = Some(format!("STATUS=0xEE at 0x{bad_addr:08X} and K-line 8 B fallback failed ({other:?})"));
+                                break;
+                            }
+                        };
+
+                        let mut mismatches = Vec::new();
+                        if bad_addr < 0x0008_0000 {
+                            if let Some(par_hws) = read_parity_4hw(br, bad_addr) {
+                                for i in 0..4 {
+                                    let hw = u16::from_be_bytes([kline_bytes[i * 2], kline_bytes[i * 2 + 1]]);
+                                    let exp = (hw.count_ones() & 1) as u16;
+                                    if par_hws[i] != exp {
+                                        mismatches.push(format!(
+                                            "0x{:08X} (data=0x{hw:04X}, parity=0x{:04X}, exp={exp})",
+                                            bad_addr + (i as u32) * 2,
+                                            par_hws[i]
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+
+                        if mismatches.is_empty() {
+                            aborted = Some(format!(
+                                "TouCAN TX timeout (STATUS=0xEE) at 0x{bad_addr:08X} with valid parity - genuine CAN bus/ACK failure (check CAN-H/CAN-L & 120 ohm)."
+                            ));
+                            break;
+                        }
+
+                        sink(Event::Log(format!(
+                            "  confirmed intentional parity-test cell(s): {} - saved 8 B via K-line.",
+                            mismatches.join(", ")
+                        )));
+                        out.extend_from_slice(&kline_bytes);
+                        cursor += 8;
+
+                        if cursor >= end {
+                            burst_ok = true;
+                            break;
+                        }
+
+                        // Try zero-KL15 software recovery FIRST (clear EF8200/EF8500 + ASIC QSPI 0x9299/0x4EC0 + unhalt TouCAN).
+                        sink(Event::Log("  trying zero-KL15 software CAN recovery (clear parity latches + ASIC QSPI 0x9299/0x4EC0)...".into()));
+                        br.set_timeout(Duration::from_millis(20));
+                        run_parity_clear(br);
+                        stage(br);
+    if let Some(loaded) = can_loaded {
+        if !write_verify_params(br, loaded) {
+            mfg_session_teardown(br, sink);
+            anyhow::bail!("mfg can-dump: failed to write CAN_VERIFY_JUMP_ASM params to MBOX+0x24..0x2F.");
+        }
+    }
+                        let resume_args = [cursor, end, pace, burst_frames];
+                        let mut args_ok = true;
+                        for (i, &val) in resume_args.iter().enumerate() {
+                            if write_word_verified(br, mbox + (i as u32) * 4, val) != val {
+                                args_ok = false;
+                                break;
+                            }
+                        }
+                        let mut sw_recovered = false;
+                        if args_ok && br.can_open(false).is_ok() {
+                            br.set_timeout(Duration::from_millis(2));
+                            let check_t0 = Instant::now();
+                            while check_t0.elapsed() < Duration::from_millis(40) {
+                                if let Ok(Some(f)) = br.poll() {
+                                    if f.cmd == proto::EVT_CAN_RX {
+                                        sw_recovered = true;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        if sw_recovered {
+                            sink(Event::Log("  zero-KL15 software CAN recovery SUCCEEDED - resuming without ignition cycle!".into()));
+                            br.drain_ready();
+                            burst_ok = true;
+                            break;
+                        }
+
+                        // Software clear didn't restore CAN traffic; fall back to KL15 relay re-entry if available.
+                        br.can_close().ok();
+                        br.set_timeout(Duration::from_millis(20));
+                        if auto_ign {
+                            aborted = Some(format!(
+                                "parity-test cell at 0x{bad_addr:08X} saved via K-line, but software CAN recovery did not restore bus traffic (KL15 cycle needed)"
+                            ));
+                            break;
+                        }
+                        sink(Event::Log("  software clear did not restore CAN traffic; falling back to KL15 re-entry...".into()));
+                        let prev_keep = keep_session_alive();
+                        set_keep_session_alive(false);
+                        let reentered = mfg_enter(br, off_ms, threshold_mv, first_delay, attempts, sel, baud, fmt, false, sink)?;
+                        set_keep_session_alive(prev_keep);
+                        if reentered.is_none() {
+                            aborted = Some("KL15 re-entry after parity-test cell failed".into());
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(200));
+                        let _ = mfg_tx_one_quiet(br, &raise3);
+                        stage(br);
+    if let Some(loaded) = can_loaded {
+        if !write_verify_params(br, loaded) {
+            mfg_session_teardown(br, sink);
+            anyhow::bail!("mfg can-dump: failed to write CAN_VERIFY_JUMP_ASM params to MBOX+0x24..0x2F.");
+        }
+    }
+                        for (i, &val) in resume_args.iter().enumerate() {
+                            let seen_w = write_word_verified(br, mbox + (i as u32) * 4, val);
+                            if seen_w != val {
+                                aborted = Some(format!("post-parity arg{i} rewrite failed (0x{seen_w:08X})"));
+                                break;
+                            }
+                        }
+                        if aborted.is_some() {
+                            break;
+                        }
+                        br.can_open(false)?;
+                        br.set_timeout(Duration::from_millis(2));
+                        std::thread::sleep(Duration::from_millis(20));
+                        br.drain_ready();
+                        burst_ok = true;
+                        break;
+                    }
+
+                    if got == 0 {
+                        sink(Event::Log(format!(
+                            "  burst @0x{cursor:08X}: got 0/{expected} (kline_rx={kline_rx} MBOX[cur=0x{cur:08X} st=0x{status:02X} cnt={cnt} done={done} step={step}], attempt {})",
+                            attempt + 1
+                        )));
+                        if status != 0x55 {
+                            sink(Event::Log(format!("  burst @0x{cursor:08X}: STATUS=0x{status:02X}, re-staging stub...")));
+                            stage(br);
+    if let Some(loaded) = can_loaded {
+        if !write_verify_params(br, loaded) {
+            mfg_session_teardown(br, sink);
+            anyhow::bail!("mfg can-dump: failed to write CAN_VERIFY_JUMP_ASM params to MBOX+0x24..0x2F.");
+        }
+    }
+                        }
+                    } else if cnt == 0 {
+                        // MK60 ~5.5 ms slice aborted the stub before burst_done (or a late-burst parity
+                        // trip ran out of slice before writing 0xEE): keep the contiguous valid prefix
+                        // and advance cursor straight to the exact failing frame!
+                        if first_miss > 0 {
+                            out.extend_from_slice(&buf[..first_miss * 8]);
+                            cursor += (first_miss as u32) * 8;
+                            bursts += 1;
+                            if cursor >= end {
+                                burst_ok = true;
+                                break;
+                            }
+                        }
+                        if step != 2 {
+                            let new_burst = (got.saturating_sub(2)).max(4) as u32;
+                            if new_burst < burst_frames {
+                                burst_frames = new_burst;
+                                let _ = mfg_tx_one_quiet(br, &exec_write_word(mbox + 12, burst_frames));
+                            }
+                        }
+                        sink(Event::Log(format!(
+                            "  burst @0x{cursor:08X}: slice cutoff after {first_miss}/{expected} frames (MBOX[cnt=0 step={step}], attempt {}), advancing to 0x{cursor:08X}...",
+                            attempt + 1
+                        )));
+                        // Rewind/set arg0 to the new cursor and immediately break to re-run from cursor
+                        // with a fresh expected count.
+                        let _ = mfg_tx_one_quiet(br, &exec_write_word(mbox, cursor));
+                        burst_ok = true;
+                        break;
+                    } else {
+                        // Stub finished (cnt > 0) but frames dropped on the ESP32/USB link: gently bump pace.
+                        pace = (pace + 100).min(2000);
+                        let _ = mfg_tx_one_quiet(br, &exec_write_word(mbox + 8, pace));
+                        sink(Event::Log(format!(
+                            "  burst @0x{cursor:08X}: link drop {got}/{expected} (first_miss={first_miss} last_seen={last_seen} MBOX[cnt={cnt} step={step}], attempt {}), bumping pace={pace}...",
+                            attempt + 1
+                        )));
+                    }
+                }
+            } else {
+                sink(Event::Log(format!(
+                    "  burst @0x{cursor:08X}: got {got}/{expected} (kline_rx={kline_rx} MBOX[read={mb:?}], attempt {})",
+                    attempt + 1
+                )));
+            }
+            // Rewind arg0 back to this burst's cursor before retrying.
+            let _ = mfg_tx_one_quiet(br, &exec_write_word(mbox, cursor));
+        }
+
+        if aborted.is_some() {
+            break;
+        }
+        if !burst_ok {
+            aborted = Some(format!("burst @0x{cursor:08X} failed after {MAX_RETRIES} retries"));
+            break;
+        }
+
+        let done_bytes = (cursor - addr).min(len);
+        sink(Event::Progress { done: done_bytes, total: len });
+        if done_bytes >= next_log || cursor >= end {
+            let secs = t0.elapsed().as_secs_f64().max(0.001);
+            let kbps = (done_bytes as f64) / 1024.0 / secs;
+            let rem_s = if done_bytes > 0 { ((len - done_bytes) as f64) / ((done_bytes as f64) / secs) } else { 0.0 };
+            sink(Event::Log(format!(
+                "  0x{cursor:08X}/0x{end:08X} - {done_bytes}/{len} B | {kbps:.1} KB/s | ETA {:.1}s ({retries} retries)",
+                rem_s
+            )));
+            next_log = done_bytes + 16 * 1024;
+        }
+    }
+    }
+
+    br.set_timeout(Duration::from_millis(20));
+    br.can_close().ok();
+    mfg_session_teardown(br, sink);
+
+    if out.len() > len as usize {
+        out.truncate(len as usize);
+    }
+    let secs = t0.elapsed().as_secs_f64().max(0.001);
+    let kbps = (out.len() as f64) / 1024.0 / secs;
+    if let Some(reason) = aborted {
+        sink(Event::Log(format!(
+            "mfg can-dump stopped early: {} / {len} B in {secs:.2}s ({kbps:.1} KB/s, {bursts} bursts, {retries} retries) - {reason}",
+            out.len()
+        )));
+    } else {
+        sink(Event::Log(format!(
+            "mfg can-dump DONE: {} B from 0x{addr:08X} in {secs:.2}s ({kbps:.1} KB/s, {bursts} bursts, {retries} retries, final pace={pace}).",
+            out.len()
+        )));
+    }
     Ok(out)
 }
 
@@ -3617,5 +5639,52 @@ mod tests {
         // the pre-clear write is a 0xA5 'T' to absolute scratch, inside SRAM.
         let w = exec_write_frame(EXEC_MARK, &[0x00]);
         assert_eq!(w, mfg_build_frame(b"\xA5T00401400\x00"));
+    }
+
+    #[test]
+    fn can_dump_asm_assembles_and_fits() {
+        let code = crate::masm::assemble(super::CAN_DUMP_ASM).expect("CAN_DUMP_ASM must assemble");
+        assert!(code.len() <= 200, "CAN_DUMP_ASM grew unexpectedly: {} B", code.len());
+        assert_eq!(&code[code.len() - 2..], &[0x00, 0xCF]); // ends in jmp r15
+        let mut combined = mcore_build_u32(5, 6, super::MBOX_ADDR);
+        combined.extend_from_slice(&code);
+        // Fits comfortably inside 820.3's 312-byte code room (desc=0x4011AA -> 0x4012E8)
+        assert!(combined.len() <= 312, "combined stub {} B exceeds 820.3 limit", combined.len());
+
+        let par = crate::masm::assemble(super::PARITY_READ_ASM).expect("PARITY_READ_ASM must assemble");
+        assert_eq!(&par[par.len() - 2..], &[0x00, 0xCF]);
+        assert!(par.len() + 14 <= 312, "PARITY_READ_ASM {} B exceeds 820.3 limit", par.len());
+
+        let clr = crate::masm::assemble(super::PARITY_CLEAR_ASM).expect("PARITY_CLEAR_ASM must assemble");
+        assert_eq!(&clr[clr.len() - 2..], &[0x00, 0xCF]);
+        assert!(clr.len() + 14 <= 312, "PARITY_CLEAR_ASM {} B exceeds 820.3 limit", clr.len());
+
+        let stm = crate::masm::assemble(super::CAN_STREAM_ASM).expect("CAN_STREAM_ASM must assemble");
+        assert_eq!(&stm[stm.len() - 2..], &[0x00, 0xCF]);
+        assert!(stm.len() + 14 <= 358, "CAN_STREAM_ASM {} B (+14 B) exceeds 0xA6 L-append 358 B limit", stm.len());
+        assert!(stm.len() <= super::CAN_STREAM_LOAD_MAX, "CAN_STREAM_ASM {} B exceeds {} B CAN load window", stm.len(), super::CAN_STREAM_LOAD_MAX);
+
+        let ldr = crate::masm::assemble(super::CAN_LOADER_ASM).expect("CAN_LOADER_ASM must assemble");
+        assert_eq!(&ldr[ldr.len() - 2..], &[0x00, 0xCF]);
+        assert!(ldr.len() + 14 <= 312, "CAN_LOADER_ASM {} B (+14 B) exceeds 820.3 312 B limit", ldr.len());
+
+        let jmp = crate::masm::assemble(super::CAN_VERIFY_JUMP_ASM).expect("CAN_VERIFY_JUMP_ASM must assemble");
+        assert_eq!(&jmp[jmp.len() - 2..], &[0x00, 0xCF]);
+        assert!(jmp.len() + 14 <= 80, "CAN_VERIFY_JUMP_ASM {} B unexpectedly large", jmp.len());
+
+        let ffs = crate::masm::assemble(super::FF_SCAN_ASM).expect("FF_SCAN_ASM must assemble");
+        assert_eq!(&ffs[ffs.len() - 2..], &[0x00, 0xCF]);
+        assert!(ffs.len() + 14 <= 64, "FF_SCAN_ASM {} B unexpectedly large", ffs.len());
+    }
+
+    #[test]
+    fn fw_update_alert_version_logic() {
+        assert!(crate::proto::EXPECTED_FW_VER >= 0x0016);
+        assert!(super::fw_update_alert_needed(0x0015, 0x0016, None));
+        assert!(!super::fw_update_alert_needed(0x0016, 0x0016, None));
+        assert!(!super::fw_update_alert_needed(0x0017, 0x0016, None));
+        // Dismissed for 0x0016 silences 0x0016, but a future 0x0017 re-alerts automatically.
+        assert!(!super::fw_update_alert_needed(0x0015, 0x0016, Some(0x0016)));
+        assert!(super::fw_update_alert_needed(0x0015, 0x0017, Some(0x0016)));
     }
 }

@@ -1044,16 +1044,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "e46-mk60-tool-flash"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "e46-mk60-tool-core",
+ "espflash",
+ "serialport",
+ "sha2 0.10.9",
+]
+
+[[package]]
 name = "e46-mk60-tool-gui"
 version = "0.1.0"
 dependencies = [
  "anyhow",
  "e46-mk60-tool-core",
+ "e46-mk60-tool-flash",
  "eframe",
- "espflash",
  "rfd",
  "serialport",
- "sha2 0.10.9",
 ]
 
 [[package]]

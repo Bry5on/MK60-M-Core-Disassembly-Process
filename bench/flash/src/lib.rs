@@ -392,6 +392,43 @@ pub fn set_backup_name(image: &Path, name: &str) -> Result<()> {
     Ok(())
 }
 
+/// Rename a backup inside `backups_dir` (moving its sidecar too) or export a copy elsewhere
+/// while keeping the managed backup in `backups_dir` with the chosen stem as its display name.
+pub fn rename_or_export_backup(image: &Path, dest: &Path) -> Result<PathBuf> {
+    let stem = dest
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .map(str::trim)
+        .unwrap_or("");
+    let same_dir = image.parent().is_some() && image.parent() == dest.parent();
+    if same_dir {
+        let mut target = dest.to_path_buf();
+        if target.extension().and_then(|s| s.to_str()) != Some("bin") {
+            target.set_extension("bin");
+        }
+        if target != image {
+            std::fs::rename(image, &target)
+                .with_context(|| format!("renaming backup to {}", target.display()))?;
+            let old_sc = sidecar_path(image);
+            let new_sc = sidecar_path(&target);
+            if old_sc.exists() {
+                std::fs::rename(&old_sc, &new_sc).ok();
+            }
+        }
+        if !stem.is_empty() {
+            set_backup_name(&target, stem)?;
+        }
+        Ok(target)
+    } else {
+        std::fs::copy(image, dest)
+            .with_context(|| format!("copying backup to {}", dest.display()))?;
+        if !stem.is_empty() {
+            set_backup_name(image, stem).ok();
+        }
+        Ok(dest.to_path_buf())
+    }
+}
+
 /// Delete a backup image and its sidecar.
 pub fn delete_backup(image: &Path) -> Result<()> {
     std::fs::remove_file(image).with_context(|| format!("deleting {}", image.display()))?;

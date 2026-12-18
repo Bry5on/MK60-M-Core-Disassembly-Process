@@ -12,7 +12,7 @@
 // keep it in debug builds so panics/logs are visible while developing. No-op on macOS/Linux.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-mod flash;
+use e46_mk60_tool_flash as flash;
 
 use eframe::egui;
 use e46_mk60_tool_core::bridge::{Bridge, Info, LinkKind};
@@ -75,6 +75,7 @@ enum Action {
 struct StatusReading {
     connected: bool,
     fw: String,
+    fw_num: Option<u16>,
     board: String,
     ign: Option<bool>,
     ign_mv: Option<u16>,
@@ -206,6 +207,7 @@ struct App {
     exec_args: String,        // mfg exec Loop: hex arg words - LO, HI (START/END auto-derived; optional 3rd/4th override)
     scan_ms: String, // duration (ms) for Sniff + Wake-decode
     nvm_restore_base: String, // base address for "Restore NVM from file"
+    slow_dump: bool,          // Dump Binary: use legacy K-line 0xA4 'U' read instead of fast CAN stream
     truncated_dump: bool, // Dump Binary: stop at the data top (skip the erased 0xFF tail) instead of the full window
 
     progress: Option<(u32, u32)>,
@@ -219,8 +221,10 @@ struct App {
 
     backups: Vec<flash::BackupEntry>,
     restore_sel: usize,
-    naming: Option<PathBuf>, // backup awaiting a name (modal open)
-    name_buf: String,
+    fw_alert_board: Option<u16>, // outdated Gauge.S FW version awaiting native alert
+    fw_alert_shown: bool,        // already alerted once this session (unless board upgrades/changes)
+    started_at: Instant,         // defer startup modal until the main window is visibly rendered
+    frames_drawn: u32,
     repaint_until: Instant, // force repaints briefly after dialogs/ops (clears paint artifacts)
     cancel: Arc<AtomicBool>, // cooperative stop for the dump loop
     // The single persistent serial connection, shared and serialized across all workers (see Conn).
@@ -329,6 +333,7 @@ impl Default for App {
             exec_args: "0x00000000, 0x000000FF".into(),
             scan_ms: "3000".into(),
             nvm_restore_base: "0x000".into(),
+            slow_dump: false,
             truncated_dump: false,
             progress: None,
             dump_t0: None,
@@ -339,8 +344,10 @@ impl Default for App {
             log: vec!["Ready. Connect a K+DCAN Cable or a Gauge.S.".into()],
             backups: flash::list_backups(),
             restore_sel: 0,
-            naming: None,
-            name_buf: String::new(),
+            fw_alert_board: None,
+            fw_alert_shown: false,
+            started_at: Instant::now(),
+            frames_drawn: 0,
             repaint_until: Instant::now(),
             cancel: Arc::new(AtomicBool::new(false)),
             ka_cmd: None,
@@ -725,6 +732,19 @@ impl App {
                         self.fw = s.fw;
                         self.board = s.board;
                     }
+                    if let Some(fw_ver) = s.fw_num {
+                        if fw_ver >= e46_mk60_tool_core::proto::EXPECTED_FW_VER {
+                            self.fw_alert_board = None;
+                            self.fw_alert_shown = false;
+                        } else if !self.link.is_cable()
+                            && !self.busy
+                            && !self.fw_alert_shown
+                            && ops::should_alert_fw_update(fw_ver)
+                        {
+                            self.fw_alert_board = Some(fw_ver);
+                            self.fw_alert_shown = true;
+                        }
+                    }
                     self.ign = s.ign;
                     self.ign_mv = s.ign_mv;
                     self.batt = s.batt;
@@ -765,6 +785,13 @@ impl App {
                             i.board,
                             e46_mk60_tool_core::bridge::reset_reason_str(i.reset_reason)
                         ));
+                        if i.fw >= e46_mk60_tool_core::proto::EXPECTED_FW_VER {
+                            self.fw_alert_board = None;
+                            self.fw_alert_shown = false;
+                        } else if !self.fw_alert_shown && ops::should_alert_fw_update(i.fw) {
+                            self.fw_alert_board = Some(i.fw);
+                            self.fw_alert_shown = true;
+                        }
                     }
                     None => {
                         self.connected = false;
@@ -774,8 +801,27 @@ impl App {
                 Msg::DumpData(data) => self.save_dump(data),
                 Msg::BackupSaved(path) => {
                     self.refresh_backups();
-                    self.name_buf = String::new();
-                    self.naming = Some(path); // open the "name this backup" modal
+                    self.kick_repaint();
+                    let mut dlg = rfd::FileDialog::new()
+                        .set_title("Save / Name Gauge.S Backup")
+                        .add_filter("Flash backup", &["bin"]);
+                    if let Some(dir) = path.parent() {
+                        dlg = dlg.set_directory(dir);
+                    }
+                    if let Some(name) = path.file_name().and_then(|s| s.to_str()) {
+                        dlg = dlg.set_file_name(name);
+                    }
+                    if let Some(dest) = dlg.save_file() {
+                        match flash::rename_or_export_backup(&path, &dest) {
+                            Ok(saved) => {
+                                self.log(format!("Saved backup as {}.", saved.display()));
+                                self.refresh_backups();
+                            }
+                            Err(e) => self.log(format!("Could not save backup name: {e}")),
+                        }
+                    } else {
+                        self.log(format!("Kept backup at {}.", path.display()));
+                    }
                 }
                 Msg::Done(res) => {
                     match &res {
@@ -883,9 +929,14 @@ impl App {
                 })
                 .unwrap_or(0.0);
             let eta = if rate > 1.0 { ((total - done) as f32 / rate) as u64 } else { 0 };
+            let rate_str = if rate >= 1024.0 {
+                format!("{:.1} KB/s", rate / 1024.0)
+            } else {
+                format!("{rate:.0} B/s")
+            };
             ui.label(
                 egui::RichText::new(format!(
-                    "0x{done:05X} / 0x{total:05X}   {done} / {total} bytes   {rate:.0} B/s   ETA {}m{:02}s",
+                    "0x{done:05X} / 0x{total:05X}   {done} / {total} bytes   {rate_str}   ETA {}m{:02}s",
                     eta / 60,
                     eta % 60
                 ))
@@ -1183,6 +1234,7 @@ fn read_status(br: &mut Bridge, link: LinkKind) -> StatusReading {
                 Ok(Some(info)) => {
                     s.connected = true;
                     s.fw = format!("0x{:04X}", info.fw);
+                    s.fw_num = Some(info.fw);
                     s.board = format!("V{}", info.board);
                 }
                 _ => return s,
@@ -1490,27 +1542,46 @@ impl eframe::App for App {
             // ---- DUMP ----
             ui.add_space(12.0);
             ui.label(egui::RichText::new("DUMP").weak().small());
-            // One click dumps the whole E46 MK60 flash window 0x0..0x60000 - no address/length input. Enters the
-            // mfg session via the relay / on-car A5 edge (Gauge.S) or the knock / ignition-cycle (K+DCAN cable),
-            // confirms the known top with a quick boundary check, then reads to 0x60000 (or the data top if
-            // "Truncated Dump" is checked). MK60-only: the 0x60000 bound is fixed for this family.
+            // One click dumps the whole E46 MK60 flash window (384 KB or 512 KB, auto-sized) - no address/length
+            // input. On Gauge.S, uses the fast 500 kbps CAN stream (~23 s) by default unless "Slow" is checked
+            // (legacy K-line 0xA4 'U'). K+DCAN cables always use K-line. Both paths honor "Truncated Dump" and
+            // "Cycle Ignition Manually".
+            let use_can = !cable && !self.slow_dump;
+            let dump_hover = if use_can {
+                "Dump the MK60 flash window into a .bin via the fast 500 kbps CAN stream (~23 s for 384 KB), auto-sizing 384 KB vs 512 KB. Check \"Slow\" to use legacy K-line instead, or \"Truncated Dump\" to stop at the data top. Progress shows in the right pane; cancel with the top-bar X."
+            } else {
+                "Dump the whole E46 MK60 flash window 0x0..0x60000 via legacy K-line 0xA4 'U' into a .bin, including the erased 0xFF tail. Check \"Truncated Dump\" to stop at the data top instead. Progress shows in the right pane; cancel with the top-bar X."
+            };
             if ui.add_enabled(idle_k, egui::Button::new("Dump Binary").min_size(big))
-                .on_hover_text("Dump the whole E46 MK60 flash window 0x0..0x60000 via 0xA4 'U' into a .bin, including the erased 0xFF tail (so nothing's missed). A quick boundary check confirms the known top first. Check \"Truncated Dump\" to stop at the data top instead. Progress shows in the right pane; cancel with the top-bar X.")
+                .on_hover_text(dump_hover)
                 .clicked()
             {
                 let truncated = self.truncated_dump;
-                self.log(if truncated {
-                    "Dump Binary: boundary check, then dumping 0x0 to the data top (truncated). Cancel with the top-bar X."
-                } else {
-                    "Dump Binary: boundary check, then dumping the full flash window 0x0..0x60000. Cancel with the top-bar X."
+                self.log(match (use_can, truncated) {
+                    (true, true) => "Dump Binary (CAN fast): auto-sizing data top, then streaming 0x0 to the data top (truncated). Cancel with the top-bar X.",
+                    (true, false) => "Dump Binary (CAN fast): auto-sizing flash window, then streaming full binary over 500 kbps CAN. Cancel with the top-bar X.",
+                    (false, true) => "Dump Binary (K-line slow): boundary check, then dumping 0x0 to the data top (truncated). Cancel with the top-bar X.",
+                    (false, false) => "Dump Binary (K-line slow): boundary check, then dumping the full flash window 0x0..0x60000. Cancel with the top-bar X.",
                 });
                 let cancel = self.cancel.clone();
                 self.start(Action::MfgDump, move |br, tx| {
                     let mut sink = |e: Event| { let _ = tx.send(Msg::Event(e)); };
-                    let data = ops::mfg_dump_fw(br, 500, 10000, 40, 4, truncated, auto_ign, &cancel, &mut sink)?;
+                    let data = if use_can {
+                        ops::mfg_can_dump(
+                            br, 500, 10000, 40, 4, b'0', 4800, 1, auto_ign,
+                            0, 0, truncated, 0x80000, 0, 24, true, &cancel, &mut sink,
+                        )?
+                    } else {
+                        ops::mfg_dump_fw(br, 500, 10000, 40, 4, truncated, auto_ign, &cancel, &mut sink)?
+                    };
                     let _ = tx.send(Msg::DumpData(data));
                     Ok(())
                 });
+            }
+            // Slow (Gauge.S only): fall back to legacy K-line 0xA4 'U' readout instead of fast 500 kbps CAN.
+            if !cable {
+                ui.add_enabled(idle_k, egui::Checkbox::new(&mut self.slow_dump, "Slow"))
+                    .on_hover_text("Use the legacy K-line 0xA4 'U' readout (~15-20 min) instead of the fast 500 kbps CAN stream (~23 s). Useful if CAN isn't wired.");
             }
             // Truncated Dump: stop at the top of real data (skip the erased 0xFF tail) - faster, but may miss
             // data in the upper flash on some variant. Enabling it pops a warning (native dialog, like the
@@ -1891,7 +1962,7 @@ impl eframe::App for App {
                                     // ONE shared entry: ops::mfg_loop_run owns the save/sweep/none behavior AND
                                     // its fault policy (derived from loop_data). SaveBin returns the collected
                                     // bytes -> Save dialog; sweep/none log via sink and return empty.
-                                    let out = ops::mfg_loop_run(br, 500, 10000, 40, 4, b'0', 4800, 1, auto_ign, &code, &args, loop_data, &mut sink)?;
+                                    let out = ops::mfg_loop_run(br, 500, 10000, 40, 4, b'0', 4800, 1, auto_ign, &code, &args, loop_data, false, &mut sink)?;
                                     if loop_data == LoopSink::SaveBin {
                                         let _ = tx.send(Msg::DumpData(out));
                                     }
@@ -1917,7 +1988,7 @@ impl eframe::App for App {
                                 ));
                                 self.start(Action::MfgExecRoutine, move |br, tx| {
                                     let mut sink = |e: Event| { let _ = tx.send(Msg::Event(e)); };
-                                    ops::mfg_exec_routine(br, 500, 10000, 40, 4, b'0', 4800, 1, auto_ign, &code, no_mailbox, &args, verbose, &mut sink)
+                                    ops::mfg_exec_routine(br, 500, 10000, 40, 4, b'0', 4800, 1, auto_ign, &code, no_mailbox, &args, false, verbose, &mut sink)
                                 });
                             }
                             Err(e) => self.log(format!("mfg exec-routine: {e} (args: 0xXXXX, 0xXXXX, ... up to 4 - not run).")),
@@ -2068,47 +2139,36 @@ impl eframe::App for App {
             });
         });
 
-        // "Name this backup" modal - shown after a standalone backup completes.
-        if let Some(path) = self.naming.clone() {
-            let mut decision: Option<bool> = None; // Some(true)=save, Some(false)=skip
-            egui::Window::new("Name this backup")
-                .collapsible(false)
-                .resizable(false)
-                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-                .show(ctx, |ui| {
-                    ui.label(
-                        egui::RichText::new(
-                            path.file_name().and_then(|s| s.to_str()).unwrap_or("backup"),
-                        )
-                        .monospace()
-                        .small(),
-                    );
-                    ui.add_space(4.0);
-                    let edit = ui.add(
-                        egui::TextEdit::singleline(&mut self.name_buf)
-                            .hint_text("e.g. stock Gauge.S firmware")
-                            .desired_width(240.0),
-                    );
-                    let entered =
-                        edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                    ui.add_space(6.0);
-                    ui.horizontal(|ui| {
-                        if ui.button("Save name").clicked() || entered {
-                            decision = Some(true);
-                        }
-                        if ui.button("Skip").clicked() {
-                            decision = Some(false);
-                        }
-                    });
-                });
-            if let Some(save) = decision {
-                if save {
-                    if let Err(e) = flash::set_backup_name(&path, &self.name_buf) {
-                        self.log(format!("Could not rename the backup. {e}"));
-                    }
-                    self.refresh_backups();
+        // Gauge.S firmware update alert - wait until the main window has visibly rendered before blocking
+        // the UI thread with a native modal dialog.
+        self.frames_drawn = self.frames_drawn.saturating_add(1);
+        if self.fw_alert_board.is_some() {
+            if self.frames_drawn < 5 || self.started_at.elapsed() < Duration::from_millis(500) {
+                ctx.request_repaint_after(Duration::from_millis(100));
+            } else if let Some(board_fw) = self.fw_alert_board.take() {
+                use rfd::{MessageButtons as B, MessageDialog as D, MessageDialogResult as R, MessageLevel as L};
+                let exp = e46_mk60_tool_core::proto::EXPECTED_FW_VER;
+                self.kick_repaint();
+                let res = D::new()
+                    .set_level(L::Info)
+                    .set_title("Gauge.S firmware update available")
+                    .set_description(format!(
+                        "Your Gauge.S is running firmware 0x{board_fw:04X}, while this tool expects >= 0x{exp:04X}.\n\n\
+                         Update to the bundled firmware now?"
+                    ))
+                    .set_buttons(B::YesNoCancelCustom(
+                        "Update Now".into(),
+                        "Continue".into(),
+                        "Don't Show Again".into(),
+                    ))
+                    .show();
+                match res {
+                    R::Yes => self.flash_clicked(),
+                    R::Custom(ref s) if s == "Update Now" => self.flash_clicked(),
+                    R::Cancel => ops::dismiss_fw_alert(exp),
+                    R::Custom(ref s) if s == "Don't Show Again" => ops::dismiss_fw_alert(exp),
+                    _ => {}
                 }
-                self.naming = None;
             }
         }
 

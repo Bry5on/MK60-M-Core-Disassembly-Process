@@ -4,7 +4,7 @@
 // Frame: SYNC(0x55) | CMD | LEN(u16 LE) | PAYLOAD | CRC16(LE, CCITT-FALSE over CMD+LEN+PAYLOAD)
 
 #define PROTO_SYNC 0x55
-#define FW_VER     0x0015
+#define FW_VER     0x0017 // 0x0017: 64B-batched/paced CAN USB-CDC TX + chunked reliable TX + CDC stall recovery
 
 // host -> dongle
 #define CMD_PING        0x01

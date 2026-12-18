@@ -6,6 +6,8 @@ use anyhow::Result;
 use clap::{Parser, Subcommand, ValueEnum};
 use e46_mk60_tool_core::bridge::{Bridge, LinkKind};
 use e46_mk60_tool_core::ops::{self, Event};
+use e46_mk60_tool_flash as flash;
+use std::io::{IsTerminal, Write};
 use std::time::Duration;
 
 /// Which physical link drives the K-line.
@@ -48,6 +50,9 @@ struct Cli {
     /// For dumping a module in the car where the key switches KL15. Ignored on a K+DCAN cable.
     #[arg(long, global = true)]
     on_car: bool,
+    /// Skip the Gauge.S firmware-version update check on startup.
+    #[arg(long, global = true)]
+    no_fw_check: bool,
     #[command(subcommand)]
     cmd: Cmd,
 }
@@ -74,6 +79,13 @@ impl DataMode {
 enum Cmd {
     /// Ping the dongle, print firmware/board info
     Ping,
+    /// Flash the bundled MK60 bench firmware onto a Gauge.S board via espflash (backs up first by default).
+    #[command(name = "flash-fw")]
+    FlashFw {
+        /// Skip backing up the existing firmware before flashing (overwrites without saving).
+        #[arg(long)]
+        no_backup: bool,
+    },
     /// Listen-only: print the unique CAN ids seen
     Sniff {
         #[arg(long, default_value_t = 3000)]
@@ -263,6 +275,10 @@ enum Cmd {
         /// Keep the mfg session live and reuse it (skip the ignition knock when a session is already up).
         #[arg(long)]
         keep_alive: bool,
+        /// Force legacy K-line 0xA6 staging instead of the default 500 kbps CAN code loader (useful if
+        /// the routine itself touches upper SRAM 0x00401400..0x004016FF or CAN is unwired).
+        #[arg(long)]
+        kline_stage: bool,
         /// Log the full per-frame K/L/K/O staging transcript (each frame + reply) instead of the one-line
         /// summary. For debugging a stage failure; off by default.
         #[arg(long)]
@@ -305,6 +321,50 @@ enum Cmd {
         /// Keep the mfg session live and reuse it (skip the ignition knock when a session is already up).
         #[arg(long)]
         keep_alive: bool,
+        /// Force legacy K-line 0xA6 staging instead of the default 500 kbps CAN code loader (useful if
+        /// the routine itself touches upper SRAM 0x00401400..0x004016FF or CAN is unwired).
+        #[arg(long)]
+        kline_stage: bool,
+    },
+    /// mfg-can-dump: high-speed 500 kbps TouCAN memory dump via Gauge.S (K-line stages + triggers 1 KB
+    /// bursts on MB15 / IDs 0x700..0x77F while Gauge.S ACKs and captures CAN frames). ~100x+ faster than K-line.
+    #[command(name = "mfg-can-dump")]
+    MfgCanDump {
+        /// Start address (hex, halfword-aligned; default 0x00000000).
+        #[arg(long, default_value = "0x00000000", value_parser = parse_hex32)]
+        addr: u32,
+        /// Byte length to dump (hex; 0/omitted = auto-size full flash 384 KB vs 512 KB). Ignored with --auto.
+        #[arg(long, default_value_t = 0, value_parser = parse_hex32)]
+        len: u32,
+        /// Auto-size truncated: backward-scan from --ceiling to stop at the top of real non-0xFF data.
+        #[arg(long)]
+        auto: bool,
+        /// Where --auto backward scan starts (hex; default 0x80000, safely below the 0x100000 parity mirror).
+        #[arg(long, default_value = "0x80000", value_parser = parse_hex32)]
+        ceiling: u32,
+        /// Output .bin file path.
+        #[arg(long, default_value = "can_dump.bin")]
+        out: String,
+        /// Inter-frame spin-wait count on the MK60 (default 0; auto-bumps on link drops).
+        #[arg(long, default_value_t = 0)]
+        pace: u32,
+        /// Frames per 7ms slice / burst (1..128; default 24 = 192 B/tick -> ~24-27 KB/s in stream mode).
+        #[arg(long, default_value_t = 24)]
+        burst: u32,
+        /// Disable continuous 7ms-tick VBR streaming and use per-burst K-line triggering instead.
+        #[arg(long)]
+        no_stream: bool,
+        #[arg(long, default_value_t = 500)]
+        off_ms: u64,
+        #[arg(long, default_value_t = 10000)]
+        threshold_mv: u16,
+        #[arg(long, default_value_t = 40)]
+        first_delay: u64,
+        #[arg(long, default_value_t = 4)]
+        attempts: u64,
+        /// Keep the mfg session live and reuse it after the dump finishes.
+        #[arg(long)]
+        keep_alive: bool,
     },
     /// Assemble M-CORE assembly to hex bytes (offline; no device). The local assembler behind
     /// `mfg-exec-routine --asm`; also the primitive the masm-bless Ghidra harness uses.
@@ -328,9 +388,96 @@ fn parse_hex32(s: &str) -> Result<u32, std::num::ParseIntError> {
 fn parse_hex16(s: &str) -> Result<u16, std::num::ParseIntError> {
     u16::from_str_radix(s.trim_start_matches("0x"), 16)
 }
+fn cli_flash_fw(port_override: Option<&str>, no_backup: bool) -> Result<()> {
+    let exp = e46_mk60_tool_core::proto::EXPECTED_FW_VER;
+    println!("Gauge.S firmware flasher (bundled version: 0x{exp:04X})");
+    let interactive = std::io::stdin().is_terminal();
+
+    let backup_first = if no_backup {
+        false
+    } else if interactive {
+        eprint!("Back up the existing Gauge.S firmware first? (recommended) [Y/n]: ");
+        let _ = std::io::stderr().flush();
+        let mut line = String::new();
+        std::io::stdin().read_line(&mut line)?;
+        match line.trim().to_ascii_lowercase().as_str() {
+            "" | "y" | "yes" => true,
+            "n" | "no" => {
+                eprint!("Overwrite WITHOUT a backup? This cannot be undone. [y/N]: ");
+                let _ = std::io::stderr().flush();
+                let mut confirm = String::new();
+                std::io::stdin().read_line(&mut confirm)?;
+                if !matches!(confirm.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
+                    println!("Cancelled.");
+                    return Ok(());
+                }
+                false
+            }
+            _ => {
+                println!("Cancelled.");
+                return Ok(());
+            }
+        }
+    } else {
+        true
+    };
+
+    if interactive {
+        println!("\nPut the Gauge.S in ROM download mode:");
+        println!("  Hold BOOT, tap RST (or re-plug power while holding BOOT), then release BOOT.");
+        eprint!("Press Enter once in download mode (Ctrl-C to cancel)... ");
+        let _ = std::io::stderr().flush();
+        let mut ready = String::new();
+        std::io::stdin().read_line(&mut ready)?;
+    }
+
+    let port = match port_override {
+        Some(p) => p.to_string(),
+        None => flash::detect_port()?,
+    };
+    let mut last_pct: usize = usize::MAX;
+    let mut sink = |ev: flash::FlashEvent| match ev {
+        flash::FlashEvent::Log(s) => {
+            if last_pct != usize::MAX {
+                eprintln!();
+                last_pct = usize::MAX;
+            }
+            println!("{s}");
+        }
+        flash::FlashEvent::Progress { done, total } if total > 0 => {
+            let pct = done * 100 / total;
+            if pct != last_pct && (pct % 5 == 0 || pct == 100) {
+                eprint!("\r  progress: {pct:3}% ({done}/{total} B)");
+                let _ = std::io::stderr().flush();
+                last_pct = pct;
+            }
+        }
+        _ => {}
+    };
+
+    if backup_first {
+        let (path, board) = flash::backup_then_flash(&port, &mut sink)?;
+        if last_pct != usize::MAX {
+            eprintln!();
+        }
+        println!("Backed up to {} and flashed {} (FW 0x{exp:04X}).", path.display(), board.label());
+    } else {
+        let board = flash::flash(&port, &mut sink)?;
+        if last_pct != usize::MAX {
+            eprintln!();
+        }
+        println!("Flashed {} (FW 0x{exp:04X}).", board.label());
+    }
+    println!("Tap RST (or replug USB) to boot the new firmware.");
+    Ok(())
+}
+
 fn main() -> Result<()> {
     let cli = Cli::parse();
-    // Offline commands that need no device.
+    // Offline / ROM-bootloader commands that don't open the serial bridge protocol.
+    if let Cmd::FlashFw { no_backup } = cli.cmd {
+        return cli_flash_fw(cli.port.as_deref(), no_backup);
+    }
     if let Cmd::Masm { asm, asm_file, out } = &cli.cmd {
         let src = match (asm, asm_file) {
             (Some(a), None) => a.clone(),
@@ -345,12 +492,67 @@ fn main() -> Result<()> {
         }
         return Ok(());
     }
+    if matches!(cli.cmd, Cmd::MfgCanDump { .. }) && cli.link != Link::Gauges {
+        anyhow::bail!(
+            "mfg-can-dump requires --link gauges (Gauge.S); K+DCAN cables do not support simultaneous K-line + CAN. Use `mfg-dump` instead."
+        );
+    }
     let mut br = Bridge::open_kind(cli.port.as_deref(), cli.baud, cli.link.into())?;
     let cable = cli.link == Link::Kdcan; // cable mfg ops auto-respond to the ignition edge by default
     // External-ignition-edge entry: the cable always edge-triggers; the Gauge.S does so only with --on-car
     // (otherwise it drives the relay). Fed to the mfg ops as their `auto_ign` argument.
     let ext_edge = cable || cli.on_car;
     br.set_trace(cli.raw);
+
+    // Check Gauge.S firmware version before running commands (skipped on K+DCAN, `ping`, or `--no-fw-check`).
+    if !cable && !cli.no_fw_check && !matches!(cli.cmd, Cmd::Ping) {
+        if let Ok(Some(info)) = br.ping() {
+            if ops::should_alert_fw_update(info.fw) {
+                let exp = e46_mk60_tool_core::proto::EXPECTED_FW_VER;
+                if std::io::stdin().is_terminal() {
+                    const TIMEOUT_SECS: u64 = 30;
+                    eprintln!("Gauge.S firmware is 0x{:04X} (expected >= 0x{exp:04X}).", info.fw);
+                    eprintln!("  [u] Update firmware now");
+                    eprintln!("  [c] Continue without updating (default)");
+                    eprintln!("  [d] Continue and don't show again for 0x{exp:04X}");
+                    eprintln!("  [q] Quit");
+                    eprint!("Choice [u/C/d/q] (auto-continues after {TIMEOUT_SECS}s): ");
+                    let _ = std::io::stderr().flush();
+
+                    let (tx, rx) = std::sync::mpsc::channel();
+                    std::thread::spawn(move || {
+                        let mut line = String::new();
+                        if std::io::stdin().read_line(&mut line).is_ok() {
+                            let _ = tx.send(line);
+                        }
+                    });
+                    match rx.recv_timeout(Duration::from_secs(TIMEOUT_SECS)) {
+                        Ok(line) => match line.trim().to_ascii_lowercase().as_str() {
+                            "u" | "update" => {
+                                drop(br); // release serial port before espflash opens it
+                                return cli_flash_fw(cli.port.as_deref(), false);
+                            }
+                            "" | "c" | "continue" => {}
+                            "d" | "dismiss" => {
+                                ops::dismiss_fw_alert(exp);
+                                eprintln!("Dismissed update alert until a version newer than 0x{exp:04X} ships.");
+                            }
+                            "q" | "quit" => return Ok(()),
+                            _ => return Ok(()),
+                        },
+                        Err(_) => {
+                            eprintln!("\nTimed out after {TIMEOUT_SECS}s - continuing without updating.");
+                        }
+                    }
+                } else {
+                    eprintln!(
+                        "WARNING: Gauge.S firmware is 0x{:04X} (expected >= 0x{exp:04X}); run `e46-mk60-tool flash-fw` to update or pass --no-fw-check to silence.",
+                        info.fw
+                    );
+                }
+            }
+        }
+    }
 
     // CLI event sink: print log lines; progress/CAN are summarized per-command instead.
     let mut log = |e: Event| {
@@ -362,14 +564,24 @@ fn main() -> Result<()> {
     let can = cli.can; // global KWP transport: false = K-line (E46), true = CAN ISO-TP (E5/E9x)
     match cli.cmd {
         Cmd::Ping => match br.ping()? {
-            Some(info) => println!(
-                "dongle up: fw 0x{:04X}, board V{}, last reset: {}",
-                info.fw,
-                info.board,
-                e46_mk60_tool_core::bridge::reset_reason_str(info.reset_reason)
-            ),
+            Some(info) => {
+                println!(
+                    "dongle up: fw 0x{:04X}, board V{}, last reset: {}",
+                    info.fw,
+                    info.board,
+                    e46_mk60_tool_core::bridge::reset_reason_str(info.reset_reason)
+                );
+                let exp = e46_mk60_tool_core::proto::EXPECTED_FW_VER;
+                if !cli.no_fw_check && info.fw < exp {
+                    println!(
+                        "NOTE: newer Gauge.S firmware 0x{exp:04X} is available (on-board: 0x{:04X}). Run `e46-mk60-tool flash-fw` or use the GUI to update.",
+                        info.fw
+                    );
+                }
+            }
             None => println!("no reply from dongle"),
         },
+        Cmd::FlashFw { .. } => unreachable!("flash-fw is handled before the bridge opens"),
         Cmd::Sniff { ms } => {
             let ids = ops::sniff(&mut br, Duration::from_millis(ms), &mut log)?;
             println!(
@@ -415,7 +627,7 @@ fn main() -> Result<()> {
             std::fs::write(&out, &data)?;
             log(Event::Log(format!("wrote {} bytes to {out}", data.len())));
         }
-        Cmd::MfgExecRoutine { asm, asm_file, routine, no_mailbox_setup, args, off_ms, threshold_mv, first_delay, attempts, keep_alive, verbose } => {
+        Cmd::MfgExecRoutine { asm, asm_file, routine, no_mailbox_setup, args, off_ms, threshold_mv, first_delay, attempts, keep_alive, kline_stage, verbose } => {
             let asm_src = match asm_file {
                 Some(ref p) => Some(std::fs::read_to_string(p)?),
                 None => asm,
@@ -432,9 +644,9 @@ fn main() -> Result<()> {
                 None => Vec::new(),
             };
             ops::set_keep_session_alive(keep_alive);
-            ops::mfg_exec_routine(&mut br, off_ms, threshold_mv, first_delay, attempts, b'0', 4800, 1, ext_edge, &code, no_mailbox_setup, &arg_words, verbose, &mut log)?
+            ops::mfg_exec_routine(&mut br, off_ms, threshold_mv, first_delay, attempts, b'0', 4800, 1, ext_edge, &code, no_mailbox_setup, &arg_words, kline_stage, verbose, &mut log)?
         }
-        Cmd::MfgLoop { asm, asm_file, routine, args, data, out, off_ms, threshold_mv, first_delay, attempts, keep_alive } => {
+        Cmd::MfgLoop { asm, asm_file, routine, args, data, out, off_ms, threshold_mv, first_delay, attempts, keep_alive, kline_stage } => {
             let asm_src = match asm_file {
                 Some(ref p) => Some(std::fs::read_to_string(p)?),
                 None => asm,
@@ -451,7 +663,7 @@ fn main() -> Result<()> {
             };
             ops::set_keep_session_alive(keep_alive);
             // Shared with the GUI: one entry point owns the save/sweep/none consumer + its fault policy.
-            let bytes = ops::mfg_loop_run(&mut br, off_ms, threshold_mv, first_delay, attempts, b'0', 4800, 1, ext_edge, &code, &arg_words, data.to_loop_data(), &mut log)?;
+            let bytes = ops::mfg_loop_run(&mut br, off_ms, threshold_mv, first_delay, attempts, b'0', 4800, 1, ext_edge, &code, &arg_words, data.to_loop_data(), kline_stage, &mut log)?;
             if matches!(data, DataMode::Save) {
                 if bytes.is_empty() {
                     log(Event::Log("dump produced no data - nothing to save.".into()));
@@ -459,6 +671,20 @@ fn main() -> Result<()> {
                     std::fs::write(&out, &bytes)?;
                     log(Event::Log(format!("wrote {} bytes to {out}", bytes.len())));
                 }
+            }
+        }
+        Cmd::MfgCanDump { addr, len, auto, ceiling, out, pace, burst, no_stream, off_ms, threshold_mv, first_delay, attempts, keep_alive } => {
+            ops::set_keep_session_alive(keep_alive);
+            let cancel = std::sync::atomic::AtomicBool::new(false);
+            let bytes = ops::mfg_can_dump(
+                &mut br, off_ms, threshold_mv, first_delay, attempts, b'0', 4800, 1, ext_edge,
+                addr, len, auto, ceiling, pace, burst, !no_stream, &cancel, &mut log,
+            )?;
+            if bytes.is_empty() {
+                log(Event::Log("mfg-can-dump produced no data - nothing to save.".into()));
+            } else {
+                std::fs::write(&out, &bytes)?;
+                log(Event::Log(format!("wrote {} bytes to {out}", bytes.len())));
             }
         }
         Cmd::DumpNvm => ops::dump_nvm(&mut br, &mut log)?,

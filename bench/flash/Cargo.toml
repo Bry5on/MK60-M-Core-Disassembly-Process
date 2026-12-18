@@ -1,0 +1,12 @@
+[package]
+name = "e46-mk60-tool-flash"
+version = "0.1.0"
+edition = "2021"
+description = "Gauge.S ESP32/ESP32-S3 firmware flash/backup/restore via espflash, shared by CLI and GUI."
+
+[dependencies]
+e46-mk60-tool-core = { path = "../core" }
+anyhow = "1"
+espflash = { version = "4.7", default-features = false, features = ["serialport"] }
+serialport = "4"
+sha2 = "0.10"

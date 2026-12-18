@@ -6,5 +6,6 @@ description = "E46 MK60 Tool — arms the CCP slave over K-line and dumps memory
 
 [dependencies]
 e46-mk60-tool-core = { path = "../core" }
+e46-mk60-tool-flash = { path = "../flash" }
 clap = { version = "4", features = ["derive"] }
 anyhow = "1"
