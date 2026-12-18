@@ -256,6 +256,45 @@ numbers, and do not treat the dimple as pin 1, until a power-off continuity
 check establishes the numbering. The `SC5500xx` parts are custom masks, not
 catalog MMC2114s, so those numbers stay an edge hint only.
 
+**Related ATE mask measurements (R50 Mini MK60, `SC550080`, 2026-12-09/10):**
+These readings are from the R50 Mini MK60, not from the E46 MK60 818.3 (M3).
+They are recorded because they test whether the MMC2114 100-pin table can be
+used as a pin map for an ATE `SC5500xx` mask. The Mini MCU is `SC550080`.
+The 813.3 M3 MCU is `SC550037MFU33`. The 818.3 MCU marking is still
+unconfirmed from a clear photo. Do not copy Mini dimple-counts onto the
+818.3 as if they were measured there. Pin numbers in this subsection are
+counted from the corner dimple on the Mini.
+
+- Dimple-count pin 9 was traced to the Vpp diode and read 4.99 V
+  (2026-12-09).
+- Dimple-count pins 96 and 97 both measured as ground (2026-12-10). On the
+  MMC2107 and MMC2114 100-pin catalog, pin 96 is ground and pin 97 is a
+  supply.
+
+The only public M·CORE parts in a 100-pin QFP are MMC2107 and
+MMC2114/MMC2113/MMC2112. Those four share one 100-pin layout except pins
+59, 85 and 88 (MMC2107 Table 4-1; MMC2114/D Rev.1 Table 4-1). Comparing
+the two Mini readings against that layout, across every starting pin and
+both directions, found no alignment that places both the pin-9 Vpp
+reading and the two adjacent grounds. The +50 count that puts catalog
+Vpp (pin 59) on dimple-count pin 9 puts catalog pins 46 and 47
+(RXD2/TXD1) on dimple-count 96 and 97, not ground. Lining the catalog
+adjacent grounds 88 and 89 up with dimple-count 96 and 97 does not keep
+Vpp on dimple-count pin 9.
+
+The catalog 100-pin debug numbers (TCLK 92, TDI 93, TDO 94, TMS 95,
+TRST 98, DE 99, RESET 83) therefore stay an orientation hint only. They
+are not a verified map of the ATE mask, and they are not a verified map
+of the 818.3. The public M·CORE QFPs checked here keep the six
+JTAG/OnCE signals in one cluster. That is a catalog pattern, not a
+measurement on this board.
+
+A continuity check of whether dimple-count pins 36 and 37 on the Mini
+reach the crystal has not been reported. Until a power-off continuity
+check or a read-only IDCODE/BYPASS scan identifies the debug pins, do
+not attach a probe from either the catalog numbers or the +50
+hypothesis. No erase, no program, and no write probe.
+
 **First read-only TAP checks (catalog MMC2114 reference) [C]:** This subsection
 is MMC2114/D Rev.1 (April 2002) only — Section 22 and Appendix A.4.2, same
 manual as the connector and Table 3-1. The board MCU is the Temic/ATE
