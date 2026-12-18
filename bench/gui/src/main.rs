@@ -1548,7 +1548,7 @@ impl eframe::App for App {
             // "Cycle Ignition Manually".
             let use_can = !cable && !self.slow_dump;
             let dump_hover = if use_can {
-                "Dump the MK60 flash window into a .bin via the fast 500 kbps CAN stream (~23 s for 384 KB), auto-sizing 384 KB vs 512 KB. Check \"Slow\" to use legacy K-line instead, or \"Truncated Dump\" to stop at the data top. Progress shows in the right pane; cancel with the top-bar X."
+                "Dump the MK60 flash window into a .bin via the fast 500 kbps CAN stream (~21 s for 384 KB), auto-sizing 256 / 384 / 512 KB. Check \"Slow\" to use legacy K-line instead, or \"Truncated Dump\" to stop at the data top. Progress shows in the right pane; cancel with the top-bar X."
             } else {
                 "Dump the whole E46 MK60 flash window 0x0..0x60000 via legacy K-line 0xA4 'U' into a .bin, including the erased 0xFF tail. Check \"Truncated Dump\" to stop at the data top instead. Progress shows in the right pane; cancel with the top-bar X."
             };

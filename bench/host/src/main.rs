@@ -333,7 +333,7 @@ enum Cmd {
         /// Start address (hex, halfword-aligned; default 0x00000000).
         #[arg(long, default_value = "0x00000000", value_parser = parse_hex32)]
         addr: u32,
-        /// Byte length to dump (hex; 0/omitted = auto-size full flash 384 KB vs 512 KB). Ignored with --auto.
+        /// Byte length to dump (hex; 0/omitted = auto-size full flash 256 / 384 / 512 KB). Ignored with --auto.
         #[arg(long, default_value_t = 0, value_parser = parse_hex32)]
         len: u32,
         /// Auto-size truncated: backward-scan from --ceiling to stop at the top of real non-0xFF data.
