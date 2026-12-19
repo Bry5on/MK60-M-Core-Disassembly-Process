@@ -2828,7 +2828,7 @@ pub fn mfg_loop_run(
 /// Built-in 146-byte M-CORE TouCAN (0x00FFFC80, MB15 @ 0x00FFFDF0) burst dumper stub.
 /// Runs in pure User mode (TCNMCR.SUPV=0) with interrupts unmasked so the MK60's timer/watchdog ISRs
 /// stay happy. Streams up to `arg3` (default 128 = 1024 B) 8-byte CAN 2.0A frames per `0xA6 'O'` exec
-/// on IDs `0x700..(0x700 + N - 1)`, using the low 7 ID bits as a zero-overhead sequence number.
+/// on IDs `0x680..(0x680 + N - 1)` (`0x680..0x69F`), using the low 5 ID bits as a zero-overhead sequence number.
 /// Bounded TX timeout (~11 ms) cancels MB15 and writes `STATUS = 0xEE` if no CAN node ACKs.
 pub const CAN_DUMP_ASM: &str = r#"
 # Pure User mode (TCNMCR.SUPV=0, interrupts stay enabled). Preserve callee-saved r8..r15.
@@ -2851,7 +2851,7 @@ bt     have_max
 bgeni  r6, 7
 have_max:
 
-# r7 = 0x00FFFDF0 (TouCAN MB15), r12 = 0x0088 (inactive), r13 = 0x00C8 (TX once), r11 = 0xE000 (0x700<<5)
+# r7 = 0x00FFFDF0 (TouCAN MB15), r12 = 0x0088 (inactive), r13 = 0x00C8 (TX once), r11 = 0xD000 (0x680<<5)
 bmaski r7, 24
 bclri  r7, 9
 movi   r1, 15
@@ -2860,8 +2860,8 @@ bgeni  r12, 7
 addi   r12, 8
 mov    r13, r12
 bseti  r13, 6
-movi   r11, 7
-lsli   r11, 13
+movi   r11, 0x68
+lsli   r11, 9
 st.h   r8, (r7, 4)
 
 tx_loop:
@@ -3131,7 +3131,8 @@ jmp    r15
 /// Continuous 7ms-tick VBR-assisted TouCAN streamer. Installed ONCE via `0xA6 'O'`: copies the
 /// 64-entry vector table to 1 KB-aligned free SRAM (`0x00401400`), wraps `vec[60]` to detect the
 /// MK60's universal 3-instruction 7ms idle spin (`A7 01; 22 57; E7 FD`), and streams up to
-/// `max_per_tick` 8-byte CAN frames per 7ms tick on IDs `0x700 | ((cursor >> 3) & 0x7F)` with
+/// `max_per_tick` 8-byte CAN frames per 7ms tick on IDs `0x680 | ((cursor >> 3) & 0x1F)` (`0x680..0x69F`,
+/// outside all E46/R50 PT-CAN, MSS54 `0x7xx` telemetry, and OBD-II `0x7DF..0x7EF` IDs) with
 /// zero per-burst K-line triggers (~24-28 KB/s, ~15s for 384 KB). Automatically restores
 /// `VBR = 0x00000000` on range completion (`STATUS=0xAA`) or TouCAN TX timeout (`STATUS=0xEE`).
 pub const CAN_STREAM_ASM: &str = r#"
@@ -3200,8 +3201,17 @@ st.w   r15, (r5, 20)
 bsr    setup_body
 
 stream_entry:
+subi   r0, 32
 subi   r0, 8
 st.w   r1, (r0, 0)
+st.w   r3, (r0, 4)
+st.w   r4, (r0, 8)
+st.w   r5, (r0, 12)
+st.w   r6, (r0, 16)
+st.w   r11, (r0, 20)
+st.w   r12, (r0, 24)
+st.w   r13, (r0, 28)
+st.w   r14, (r0, 32)
 bgeni  r5, 22
 movi   r1, 0x12
 lsli   r1, 8
@@ -3224,10 +3234,10 @@ movi   r1, 0
 st.h   r1, (r7, 4)
 mov    r11, r3
 lsri   r11, 3
-movi   r1, 0x7F
+movi   r1, 0x1F
 and    r11, r1
-movi   r1, 7
-lsli   r1, 8
+movi   r1, 0x68
+lsli   r1, 4
 or     r11, r1
 lsli   r11, 5
 s_tx_loop:
@@ -3250,7 +3260,7 @@ st.h   r1, (r7, 10)
 ld.h   r1, (r3, 6)
 st.h   r1, (r7, 12)
 st.h   r13, (r7, 0)
-bgeni  r14, 11
+bgeni  r14, 12
 s_wait_tx:
 ld.h   r1, (r7, 0)
 btsti  r1, 6
@@ -3273,7 +3283,7 @@ s_tx_ok:
 addi   r3, 8
 st.w   r3, (r5, 0)
 addi   r11, 32
-bclri  r11, 12
+bclri  r11, 10
 subi   r6, 1
 br     s_tx_loop
 s_range_done:
@@ -3288,10 +3298,19 @@ mfcr   r1, psr
 bclri  r1, 31
 mtcr   r1, psr
 s_tick_done:
-ld.w   r6, (r5, 20)
+ld.w   r7, (r5, 20)
 ld.w   r1, (r0, 0)
+ld.w   r3, (r0, 4)
+ld.w   r4, (r0, 8)
+ld.w   r5, (r0, 12)
+ld.w   r6, (r0, 16)
+ld.w   r11, (r0, 20)
+ld.w   r12, (r0, 24)
+ld.w   r13, (r0, 28)
+ld.w   r14, (r0, 32)
+addi   r0, 32
 addi   r0, 8
-jmp    r6
+jmp    r7
 
 setup_body:
 st.w   r15, (r5, 28)
@@ -3334,10 +3353,9 @@ jmp    r15
 "#;
 
 /// Pure User-mode TouCAN MB15 chunked code loader (~274 B).
-/// Receives sequence-tagged 8-byte CAN frames on IDs `0x780 | ((dst >> 3) & 0x3F)` (`0x780..0x7BF`,
-/// filtered in software since `RX15MASK == 0` on MK60 so out-of-order/dropped frames on a busy car
-/// bus can never shift the payload), stores them to `arg0` (`dst`), accumulates a 16-bit halfword
-/// sum in `arg2`, and handshakes each chunk with `0x7E1` `"RY"` (READY) and `"OK"` (`[dst, sum16]`).
+/// Receives sequence-tagged 8-byte CAN frames on IDs `0x680 | ((dst >> 3) & 0x1F)` (`0x680..0x69F`,
+/// outside all E46/R50 PT-CAN, MSS54 `0x7xx` telemetry, and OBD-II IDs), stores them to `arg0` (`dst`),
+/// accumulates a 16-bit halfword sum in `arg2`, and handshakes each chunk with `0x6C1` `"RY"` (READY) and `"OK"` (`[dst, sum16]`).
 pub const CAN_LOADER_ASM: &str = r#"
 subi   r0, 32
 .hword 0x0078
@@ -3354,7 +3372,7 @@ movi   r1, 0x59
 lsli   r1, 2
 addi   r1, 2
 subu   r11, r1
-movi   r12, 0x7E
+movi   r12, 0x6C
 lsli   r12, 9
 addi   r12, 32
 movi   r13, 0x40
@@ -3364,7 +3382,7 @@ movi   r1, 0x52
 lsli   r1, 8
 movi   r14, 0x59
 or     r1, r14
-bsr    tx_7e1
+bsr    tx_6c1
 cmpnei r14, 0
 bt     rdy_ok
 movi   r1, 0x77
@@ -3374,9 +3392,9 @@ br     ldr_exit
 rdy_ok:
 mov    r10, r3
 lsri   r10, 3
-movi   r1, 0x3F
+movi   r1, 0x1F
 and    r10, r1
-movi   r1, 0x78
+movi   r1, 0x68
 lsli   r1, 4
 or     r10, r1
 lsli   r10, 5
@@ -3427,7 +3445,7 @@ addu   r8, r1
 addi   r3, 8
 subi   r6, 1
 addi   r10, 32
-bclri  r10, 11
+bclri  r10, 10
 ld.h   r1, (r11, 0)
 movi   r1, 0
 st.h   r1, (r7, 0)
@@ -3452,14 +3470,14 @@ movi   r1, 0x4F
 lsli   r1, 8
 movi   r14, 0x4B
 or     r1, r14
-bsr    tx_7e1
+bsr    tx_6c1
 movi   r1, 0
 st.h   r1, (r7, 0)
 ldr_exit:
 .hword 0x0068
 addi   r0, 32
 jmp    r15
-tx_7e1:
+tx_6c1:
 st.h   r9, (r7, 0)
 st.h   r12, (r7, 2)
 st.h   r1, (r7, 12)
@@ -3562,8 +3580,8 @@ st.h   r1, (r5, 16)
 jmp    r15
 "#;
 
-const CAN_LOAD_RX_BASE: u16 = 0x780; // sequence-tagged: 0x780 | ((addr >> 3) & 0x3F)
-const CAN_LOAD_ACK_ID: u16 = 0x7E1;
+const CAN_LOAD_RX_BASE: u16 = 0x680; // sequence-tagged: 0x680 | ((addr >> 3) & 0x1F)
+const CAN_LOAD_ACK_ID: u16 = 0x6C1;
 /// Top 12 bytes of the 6 KB SRAM window: `[entry_addr, padded_len, expected_sum16]` for `CAN_VERIFY_JUMP_ASM`.
 const CAN_VERIFY_HDR_ADDR: u32 = 0x0040_16F4;
 /// Load address for `CAN_STREAM_ASM` (`0x00401400..0x004014FF` holds the copied VBR vector table).
@@ -3982,7 +4000,7 @@ fn can_upload_payload(
         if br.kline_tx(&lo_exec).is_err() {
             break;
         }
-        // Wait up to 80 ms for MK60 READY frame (0x7E1: [dst_u32, sum16_u16, 0x5259 ("RY")])
+        // Wait up to 80 ms for MK60 READY frame (0x6C1: [dst_u32, sum16_u16, 0x5259 ("RY")])
         let rdy_t0 = Instant::now();
         let mut ready = false;
         while rdy_t0.elapsed() < Duration::from_millis(80) {
@@ -4005,18 +4023,18 @@ fn can_upload_payload(
             continue;
         }
 
-        // Transmit up to CHUNK_FRAMES (4) sequence-tagged frames (0x780 | ((addr >> 3) & 0x3F))
+        // Transmit up to CHUNK_FRAMES (4) sequence-tagged frames (0x680 | ((addr >> 3) & 0x1F))
         // back-to-back: fits in TWAI's 5-frame TX queue with zero sleep (~1.0 ms on 500 kbps).
         let start_off = (cur - dst_addr) as usize;
         let frames_left = ((end_addr - cur) / 8).min(CHUNK_FRAMES) as usize;
         for i in 0..frames_left {
             let off = start_off + i * 8;
             let frame_addr = cur + (i as u32) * 8;
-            let seq_id = CAN_LOAD_RX_BASE | (((frame_addr >> 3) & 0x3F) as u16);
+            let seq_id = CAN_LOAD_RX_BASE | (((frame_addr >> 3) & 0x1F) as u16);
             let _ = br.can_tx(seq_id, &padded[off..off + 8]);
         }
 
-        // Wait up to 50 ms for MK60 ACK frame (0x7E1: [new_dst_u32, sum16_u16, 0x4F4B ("OK")])
+        // Wait up to 50 ms for MK60 ACK frame (0x6C1: [new_dst_u32, sum16_u16, 0x4F4B ("OK")])
         let ack_t0 = Instant::now();
         let mut acked = false;
         while ack_t0.elapsed() < Duration::from_millis(50) {
@@ -4093,7 +4111,7 @@ fn can_upload_payload(
 }
 
 /// High-speed 500 kbps TouCAN memory dumper via Gauge.S (K-line stages + triggers bursts;
-/// CAN MB15 @ 0x00FFFDF0 streams 8-byte frames on IDs 0x700..0x77F with automatic burst retry
+/// CAN MB15 @ 0x00FFFDF0 streams 8-byte frames on IDs 0x680..0x69F with automatic burst retry
 /// and generic STATUS=0xEE parity-self-test verification + K-line fallback).
 ///
 /// Auto-sizing (when `len == 0` or `auto_truncate == true`): enters the mfg session ONCE and reuses
@@ -4347,11 +4365,14 @@ pub fn mfg_can_dump(
     let t0 = Instant::now();
     let mut aborted: Option<String> = None;
 
-    const CAN_BASE_ID: u16 = 0x700;
+    const CAN_BASE_ID: u16 = 0x680;
+    const CAN_ID_SLOTS: u16 = 32;
     const MAX_RETRIES: u32 = 6;
 
     if stream {
         let mut seg_retries: u32 = 0;
+        let mut bus_ee_retries: u32 = 0;
+        let mut last_bus_ee_addr: u32 = u32::MAX;
         let stop_mk60_stream = |br: &mut Bridge| {
             br.can_close().ok();
             br.set_timeout(Duration::from_millis(20));
@@ -4383,10 +4404,10 @@ pub fn mfg_can_dump(
                     if f.cmd == proto::EVT_CAN_RX && f.payload.len() >= 11 {
                         let id = (f.payload[0] as u16) | ((f.payload[1] as u16) << 8);
                         let dlc = f.payload[2] as usize;
-                        if dlc == 8 && id >= CAN_BASE_ID && id < CAN_BASE_ID + 128 {
+                        if dlc == 8 && id >= CAN_BASE_ID && id < CAN_BASE_ID + CAN_ID_SLOTS {
                             let seq = (id - CAN_BASE_ID) as u32;
-                            let exp = (cursor >> 3) & 0x7F;
-                            let prev = (cursor.wrapping_sub(8) >> 3) & 0x7F;
+                            let exp = (cursor >> 3) & ((CAN_ID_SLOTS - 1) as u32);
+                            let prev = (cursor.wrapping_sub(8) >> 3) & ((CAN_ID_SLOTS - 1) as u32);
                             if seq == exp {
                                 out.extend_from_slice(&f.payload[3..11]);
                                 cursor += 8;
@@ -4498,11 +4519,24 @@ pub fn mfg_can_dump(
                             }
                         }
                         if mismatches.is_empty() {
-                            aborted = Some(format!(
-                                "TouCAN TX timeout (STATUS=0xEE) at 0x{bad_addr:08X} with valid parity - genuine CAN bus/ACK failure."
-                            ));
-                            break;
-                        }
+                            if bad_addr != last_bus_ee_addr {
+                                last_bus_ee_addr = bad_addr;
+                                bus_ee_retries = 0;
+                            }
+                            bus_ee_retries += 1;
+                            if bus_ee_retries <= 3 {
+                                sink(Event::Log(format!(
+                                    "  transient CAN arbitration timeout at 0x{bad_addr:08X} (parity valid) - retrying stream ({bus_ee_retries}/3)..."
+                                )));
+                                std::thread::sleep(Duration::from_millis(50));
+                                // Fall through to lines below to re-stage descriptor, re-arm args, open CAN, and retry.
+                            } else {
+                                aborted = Some(format!(
+                                    "TouCAN TX timeout (STATUS=0xEE) at 0x{bad_addr:08X} with valid parity after 3 retries - genuine CAN bus/ACK failure."
+                                ));
+                                break;
+                            }
+                        } else {
                         sink(Event::Log(format!(
                             "  confirmed parity-mismatch cell(s): {} - saved 8 B via K-line.",
                             mismatches.join(", ")
@@ -4590,8 +4624,8 @@ pub fn mfg_can_dump(
                         }
                         aborted = Some("zero-KL15 software CAN recovery did not restore bus traffic in stream mode".into());
                         break;
-                    }
-                    if status == 0xCC {
+                        }
+                    } else if status == 0xCC {
                         let actual_sum = u32::from_be_bytes([m[20], m[21], m[22], m[23]]) & 0xFFFF;
                         sink(Event::Log(format!(
                             "  stream @0x{cursor:08X}: payload checksum mismatch at 0x{stream_load_addr:08X} (got 0x{actual_sum:04X}) - re-uploading over CAN..."
@@ -4635,7 +4669,7 @@ pub fn mfg_can_dump(
             aborted = Some("cancelled".into());
             break;
         }
-        let expected = (((end - cursor) / 8) as usize).min(burst_frames as usize);
+        let expected = (((end - cursor) / 8) as usize).min((burst_frames as usize).min(CAN_ID_SLOTS as usize));
         let mut burst_ok = false;
 
         for attempt in 0..=MAX_RETRIES {

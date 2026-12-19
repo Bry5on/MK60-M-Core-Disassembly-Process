@@ -327,7 +327,7 @@ enum Cmd {
         kline_stage: bool,
     },
     /// mfg-can-dump: high-speed 500 kbps TouCAN memory dump via Gauge.S (K-line stages + triggers 1 KB
-    /// bursts on MB15 / IDs 0x700..0x77F while Gauge.S ACKs and captures CAN frames). ~100x+ faster than K-line.
+    /// bursts on MB15 / IDs 0x680..0x69F while Gauge.S ACKs and captures CAN frames). ~100x+ faster than K-line.
     #[command(name = "mfg-can-dump")]
     MfgCanDump {
         /// Start address (hex, halfword-aligned; default 0x00000000).
