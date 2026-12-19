@@ -76,6 +76,121 @@ pub fn set_oncar_lead(ms: u64) {
     LAST_GOOD_ONCAR_LEAD_MS.store(ms, Ordering::Relaxed);
 }
 
+/// MK60 `mfg_test_cycle` `sel` byte -> post-knock `SCI1` baud ladder (verified from `0x1B028` +
+/// `0x1B8D4` on 817.3 and `0x0FA7C` on 862.3, divisor table at `0x3E004` / `0x1CFF6`, `f_sys = 28 MHz`):
+///   '6' -> div  8 = 109,375 (exact on Gauge.S ESP32; skipped on K+DCAN cables)
+///   '5' -> div 15 =  58,333 (+1.3% vs 57600)
+///   '4' -> div 23 =  38,043 (-0.9% vs 38400)
+///   '3' -> div 46 =  19,022 (-0.9% vs 19200)
+///   '1' -> div 91 =   9,615 (+0.2% vs  9600)
+///   '0' -> div 182 =  4,808 (+0.2% vs  4800, no baud switch)
+const MFG_BAUD_LADDER: &[(u8, u32)] = &[
+    (b'6', 109_375),
+    (b'5', 57_600),
+    (b'4', 38_400),
+    (b'3', 19_200),
+    (b'1', 9_600),
+    (b'0', 4_800),
+];
+
+/// Highest post-knock K-line mfg baud verified stable on this link (0 = not yet learned).
+/// Sticky within the process so mid-dump re-entries or repeated GUI ops jump straight to the
+/// highest working baud without re-probing unstable speeds.
+static LAST_GOOD_MFG_BAUD: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+fn mfg_sel_post_baud(sel: u8, knock_baud: u32) -> u32 {
+    match sel {
+        b'6' => 109_375,
+        b'5' => 57_600,
+        b'4' => 38_400,
+        b'3' => 19_200,
+        b'1' => 9_600,
+        _ => knock_baud,
+    }
+}
+
+/// Ordered `(sel, post_baud)` candidates to try when entering an mfg session.
+/// When `sel == b'0'` (the default across all CLI & GUI ops), starts at the highest baud on
+/// `MFG_BAUD_LADDER` (or `LAST_GOOD_MFG_BAUD` if already learned) and descends to 4800 baud.
+/// Non-standard `109,375` is skipped on K+DCAN cables (starts at standard `57,600`).
+/// An explicit non-'0' `sel` pins that single choice.
+fn mfg_baud_candidates(sel: u8, knock_baud: u32, is_cable: bool) -> Vec<(u8, u32)> {
+    if sel != b'0' {
+        return vec![(sel, mfg_sel_post_baud(sel, knock_baud))];
+    }
+    let ladder: Vec<(u8, u32)> = MFG_BAUD_LADDER
+        .iter()
+        .copied()
+        .filter(|&(_, b)| !(is_cable && b == 109_375))
+        .collect();
+    let sticky = LAST_GOOD_MFG_BAUD.load(Ordering::Relaxed);
+    let start_idx = if sticky != 0 {
+        ladder.iter().position(|&(_, b)| b == sticky).unwrap_or(0)
+    } else {
+        0
+    };
+    ladder[start_idx..].to_vec()
+}
+
+/// Switch our K-line UART to `post_baud` after MK60 accepts `try_sel` ('j' at 4800 baud) and
+/// verify stability with 3 consecutive identical checksummed 16-byte `0xA4 'U'` reads of
+/// `0x00000000`. Returns `true` if stable (recording `LAST_GOOD_MFG_BAUD`), or `false` if the
+/// link cannot sustain `post_baud` cleanly so `mfg_enter` can descend to the next baud.
+fn mfg_switch_and_verify_baud(
+    br: &mut Bridge,
+    try_sel: u8,
+    knock_baud: u32,
+    post_baud: u32,
+    fmt: u8,
+    sink: Sink,
+) -> bool {
+    if post_baud == knock_baud {
+        LAST_GOOD_MFG_BAUD.store(post_baud, Ordering::Relaxed);
+        return true;
+    }
+    // Wait for MK60 to finish shifting 'j' at 4800 baud and execute its SCI1 baud switch (0x1B8AA).
+    std::thread::sleep(Duration::from_millis(25));
+    if br.kline_open_fmt(post_baud, fmt).is_err() {
+        sink(Event::Log(format!(
+            "  K-line baud: failed to open adapter at {post_baud} baud (sel='{}') - stepping down...",
+            try_sel as char
+        )));
+        return false;
+    }
+    let _ = kline_drain_stale(br, Duration::from_millis(8), Duration::from_millis(30));
+    let mut first_sample: Option<Vec<u8>> = None;
+    for _ in 0..3 {
+        match mfg_read_reply_probe(br, 0x0000_0000, 16) {
+            Some((0x72, b)) if b.len() == 16 => {
+                if let Some(ref prev) = first_sample {
+                    if *prev != b {
+                        sink(Event::Log(format!(
+                            "  K-line baud: {post_baud} baud (sel='{}') data mismatch - stepping down...",
+                            try_sel as char
+                        )));
+                        return false;
+                    }
+                } else {
+                    first_sample = Some(b);
+                }
+            }
+            _ => {
+                sink(Event::Log(format!(
+                    "  K-line baud: {post_baud} baud (sel='{}') unstable/no reply - stepping down...",
+                    try_sel as char
+                )));
+                return false;
+            }
+        }
+    }
+    LAST_GOOD_MFG_BAUD.store(post_baud, Ordering::Relaxed);
+    sink(Event::Log(format!(
+        "  K-line baud: {post_baud} baud verified (sel='{}', 3/3 reads OK).",
+        try_sel as char
+    )));
+    true
+}
+
 /// Ask the running op to stop at its next loop boundary (called from the UI thread).
 pub fn request_cancel() {
     CANCEL.store(true, Ordering::Relaxed);
@@ -5685,19 +5800,45 @@ fn oncar_lead_order(first_delay: u64) -> Vec<u64> {
 /// mode) returns None and the caller does a full knock. Cheap: one frame, ~400 ms worst case. This is what
 /// lets a run of keep-alive ops share a single entry.
 fn mfg_try_reuse(br: &mut Bridge, baud: u32, fmt: u8, sink: Sink) -> Option<Vec<u8>> {
-    if br.kline_open_fmt(baud, fmt).is_err() {
-        return None;
+    // Try sticky baud first, then the descending ladder so `--keep-alive` across separate CLI
+    // invocations seamlessly finds a live session at whichever baud was negotiated (57600..4800).
+    let mut probe_bauds: Vec<u32> = Vec::with_capacity(6);
+    let sticky = LAST_GOOD_MFG_BAUD.load(Ordering::Relaxed);
+    if sticky != 0 {
+        probe_bauds.push(sticky);
     }
-    // Clear any stale RX the prior op left queued before probing.
-    let _ = kline_drain_stale(br, Duration::from_millis(40), Duration::from_millis(250));
-    // (1) Must be at level 3 to write. Raise and require the 'f' (0x66) ack. A level-3 ack ALONE is not
-    //     proof the session is usable - the module can still answer 'f' from a half-dead state - so it only
-    //     gates the real test below.
+    for &(_, b) in MFG_BAUD_LADDER {
+        if !probe_bauds.contains(&b) {
+            probe_bauds.push(b);
+        }
+    }
+    if !probe_bauds.contains(&baud) {
+        probe_bauds.push(baud);
+    }
+
     let raise3 = mfg_build_frame(&[0xA3u8, b'3', 0x00, 0x00, b'1', b'6']);
-    let raw = mfg_tx_one(br, &raise3, sink);
-    if !matches!(mfg_parse_reply(&raw, &raise3), Some((0x66, _))) {
-        return None; // not even level 3 - definitely knock fresh
+    let mut matched_raw: Option<Vec<u8>> = None;
+    for &try_baud in &probe_bauds {
+        if br.kline_open_fmt(try_baud, fmt).is_err() {
+            continue;
+        }
+        let _ = kline_drain_stale(br, Duration::from_millis(12), Duration::from_millis(60));
+        if br.kline_tx(&raise3).is_err() {
+            continue;
+        }
+        let raw = kline_capture_mfg_reply(br, &raise3, Duration::from_millis(30), Duration::from_millis(110))
+            .unwrap_or_default();
+        if matches!(mfg_parse_reply(&raw, &raise3), Some((0x66, _))) {
+            LAST_GOOD_MFG_BAUD.store(try_baud, Ordering::Relaxed);
+            let reply: Vec<u8> = if raw.starts_with(&raise3) { raw[raise3.len()..].to_vec() } else { raw.clone() };
+            let pascii: String =
+                reply.iter().map(|&b| if (0x20..0x7f).contains(&b) { b as char } else { '.' }).collect();
+            sink(Event::Log(format!("  {} -> {} ({pascii}) [@{try_baud} baud]", hexs(&raise3), hexs(&reply))));
+            matched_raw = Some(raw);
+            break;
+        }
     }
+    let raw = matched_raw?;
     // (1b) READ-ONLY FAST PATH. A plain 0xA4 read needs only a live level-3 session, not descriptor-exec, so
     //      skip the whole exec-capability probe below. This is what makes fast mmio-sweep fast: reuse costs
     //      the one level-3 ack above, not a full K/L/K/O exec sequence per address. A half-dead session that
@@ -5803,8 +5944,27 @@ fn mfg_enter(
             return Ok(Some(rx));
         }
     }
+    let candidates = mfg_baud_candidates(sel, baud, br.kind().is_cable());
     if br.kind().is_cable() {
-        return mfg_enter_cable(br, first_delay, sel, auto_ign, sink);
+        for (i, &(try_sel, post_baud)) in candidates.iter().enumerate() {
+            if cancel_requested() {
+                return Ok(None);
+            }
+            if candidates.len() > 1 {
+                sink(Event::Log(format!(
+                    "mfg cable entry: targeting {post_baud} baud (sel='{}', step {}/{}).",
+                    try_sel as char, i + 1, candidates.len()
+                )));
+            }
+            let Some(rx) = mfg_enter_cable(br, first_delay, try_sel, auto_ign, sink)? else {
+                return Ok(None);
+            };
+            if mfg_switch_and_verify_baud(br, try_sel, baud, post_baud, fmt, sink) {
+                return Ok(Some(rx));
+            }
+            let _ = br.kline_open_fmt(baud, fmt);
+        }
+        return Ok(None);
     }
     // Gauge.S: learn the firmware version once (it gates the on-device knock) if we haven't pinged yet - the
     // CLI may jump straight to a dump without a status poll having cached it.
@@ -5813,19 +5973,51 @@ fn mfg_enter(
     }
     if auto_ign {
         // On-car: the car owns KL15; wait for the operator's ignition edge (A5) and knock. No relay.
-        return mfg_enter_oncar(br, threshold_mv, first_delay, sel, baud, fmt, sink);
-    }
-    // Bench/relay path: the dongle drives KL15 via the wired relay. If "Cycle Ignition Manually" is CHECKED
-    // in the GUI this branch isn't used (that's on-car, above) - so a silent timeout here usually means the
-    // box is unchecked but no relay is wired (EE->trigger, A5<-switched 12 V).
-    sink(Event::Log(format!("mfg entry: relay (bench) path - cycling KL15 via the wired relay, up to {attempts} attempt(s). (Check \"Cycle Ignition Manually\" for the on-car A5-edge knock instead.)")));
-    for _ in 1..=attempts {
-        if cancel_requested() {
-            break;
+        for (i, &(try_sel, post_baud)) in candidates.iter().enumerate() {
+            if cancel_requested() {
+                return Ok(None);
+            }
+            if candidates.len() > 1 {
+                sink(Event::Log(format!(
+                    "mfg on-car entry: targeting {post_baud} baud (sel='{}', step {}/{}).",
+                    try_sel as char, i + 1, candidates.len()
+                )));
+            }
+            let Some(rx) = mfg_enter_oncar(br, threshold_mv, first_delay, try_sel, baud, fmt, sink)? else {
+                return Ok(None);
+            };
+            if mfg_switch_and_verify_baud(br, try_sel, baud, post_baud, fmt, sink) {
+                return Ok(Some(rx));
+            }
+            sink(Event::Log("  cycle ignition OFF then ON to try the next lower baud rate.".into()));
         }
-        if let Some(rx) = mfg_enter_once(br, off_ms, threshold_mv, first_delay, sel, baud, fmt)? {
+        return Ok(None);
+    }
+    // Bench/relay path: the dongle drives KL15 via the wired relay. Auto-descend from the highest
+    // K-line baud down to 4800 until 3 consecutive reads verify cleanly.
+    sink(Event::Log(format!("mfg entry: relay (bench) path - cycling KL15 via the wired relay, up to {attempts} attempt(s). (Check \"Cycle Ignition Manually\" for the on-car A5-edge knock instead.)")));
+    for &(try_sel, post_baud) in &candidates {
+        let mut entered: Option<Vec<u8>> = None;
+        for _ in 1..=attempts {
+            if cancel_requested() {
+                br.relay_set(false).ok();
+                return Ok(None);
+            }
+            if let Some(rx) = mfg_enter_once(br, off_ms, threshold_mv, first_delay, try_sel, baud, fmt)? {
+                entered = Some(rx);
+                break;
+            }
+        }
+        let Some(rx) = entered else {
+            // Knock itself failed across all attempts (not a post-switch baud error) - stop here.
+            break;
+        };
+        if mfg_switch_and_verify_baud(br, try_sel, baud, post_baud, fmt, sink) {
             return Ok(Some(rx));
         }
+        // Unstable at post_baud - drop KL15 cleanly before trying the next lower baud.
+        br.kline_close().ok();
+        br.relay_set(false).ok();
     }
     br.relay_set(false).ok();
     Ok(None)
@@ -6622,5 +6814,23 @@ mod tests {
         let mut partial_read = req.clone();
         partial_read.extend_from_slice(&[0x22, 0xE4, 0x72, 0x01, 0xE4, 0xE5]); // len=34, only 6 B arrived
         assert!(!super::mfg_echo_reply_complete(&partial_read, &req));
+
+        // Verify mfg baud ladder & sel mapping.
+        assert_eq!(super::mfg_sel_post_baud(b'6', 4800), 109_375);
+        assert_eq!(super::mfg_sel_post_baud(b'5', 4800), 57_600);
+        assert_eq!(super::mfg_sel_post_baud(b'4', 4800), 38_400);
+        assert_eq!(super::mfg_sel_post_baud(b'3', 4800), 19_200);
+        assert_eq!(super::mfg_sel_post_baud(b'1', 4800), 9_600);
+        assert_eq!(super::mfg_sel_post_baud(b'0', 4800), 4_800);
+        assert_eq!(super::mfg_baud_candidates(b'4', 4800, false), vec![(b'4', 38_400)]);
+        super::LAST_GOOD_MFG_BAUD.store(0, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(
+            super::mfg_baud_candidates(b'0', 4800, false),
+            vec![(b'6', 109_375), (b'5', 57_600), (b'4', 38_400), (b'3', 19_200), (b'1', 9_600), (b'0', 4_800)]
+        );
+        assert_eq!(
+            super::mfg_baud_candidates(b'0', 4800, true),
+            vec![(b'5', 57_600), (b'4', 38_400), (b'3', 19_200), (b'1', 9_600), (b'0', 4_800)]
+        );
     }
 }
