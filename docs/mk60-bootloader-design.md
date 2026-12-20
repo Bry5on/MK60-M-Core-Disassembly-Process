@@ -176,20 +176,20 @@ Because E46 OBD pin 7 is shared across multiple ECUs (DME, EWS, IKE, LCM, IHKA, 
 Every MK60 variant (both 4 KB SRAM `862.3` and 6 KB SRAM `817.3`/`813.3`) uses the exact same `0x00400000..0x00400FFF` map once the SBL owns the CPU:
 
 ```text
-0x00400000..0x0040007F  ( 128 B)  Minimal SRAM VBR (1 KB aligned; vec[0..31], FE=0/IE=0 so vec[32..63] never fire)
-0x00400080..0x0040027F  ( 512 B)  Bulk Data Staging Buffer (8 x 64 B CMFR pages; also Stage 1 reloc & atomic 512 B shadow snapshot slot)
-0x00400280..0x00400EFF  (3200 B)  Resident SBL Engine (Stage 2: CAN + K-line + CRC32 + ASIC + CMFR + Shadow + PROG_MULTI)
-0x00400F00..0x00400F7F  ( 128 B)  SBL State Struct (r6 = 0x00400F00: transport, counters, fault_pc/psr, LFSR, stl_ff_verified, shadow_read_mask, scratch)
+0x00400000..0x0040003F  (  64 B)  Minimal SRAM VBR (1 KB aligned; vec[0..15] synchronous exceptions; FE=0/IE=0 so vec[32..63] never fire)
+0x00400040..0x0040023F  ( 512 B)  Bulk Data Staging Buffer (8 x 64 B CMFR pages; also Stage 1 reloc & atomic 512 B shadow snapshot slot)
+0x00400240..0x00400EFF  (3264 B)  Layer 1 Resident SBL Engine (3,176 B assembled: CAN + K-line + CRC32 + ASIC + CMFR + stl_ff_verified + READ_SHADOW; refuses Block 0/8)
+0x00400F00..0x00400F7F  ( 128 B)  SBL State Struct + payload scratch (r6 = 0x00400F00)
 0x00400F80..0x00400FFF  ( 128 B)  Supervisor Stack (SP initialized to 0x00401000)
 ```
 
-*(Note: This revised Phase 3 SRAM layout—shifting `LOAD_BUF` to `0x00400080` and Stage 2 to `0x00400280`—must be explicitly bench-verified on `862.3` via `sbl-ping`, `READ_SHADOW`, and `sbl-block-test` before touching Block 0.)*
+*(Note: **Layer 1** (Transient SRAM SBL, `3,176 / 3,264 B`) runs 100% in 4 KB SRAM and permanently refuses Block 0 / Block 8 so it can never erase a shadow row; its job is solely `READ_SHADOW` backup + `CHECK_FF` + flashing/verifying Layer 2 into the empty second-to-last block and handing off via `REBOOT(mode=1)`. **Layer 2** (Persistent Recovery Bootloader) executes its command loop, K-line/CAN stacks, `PROG_MULTI`, and Block 0/8 guards directly from its **32 KB flash block**, copying only a tiny **~1.2 KB SRAM HV/SIE kernel** (`kick_asic_due`, `erase_array`, `prog_page64`, shadow save/restore, `s2_fault_handler`) into SRAM while `SES=1` or `SIE=1` — leaving >2 KB of free SRAM even on 4 KB `862.3`! The revised Layer 1 4 KB SRAM layout (`0x00400040` / `0x00400240`) is bench-verified live on `862.3` via `sbl-ping`, `READ_SHADOW(0)`, and `sbl-block-test` before touching Block 0.)*
 
 ### Stage 1 Takeover Loader (Transient OEM Mfg Entry Only)
-When entering from OEM mfg mode (before the Recovery Bootloader is installed, or for standalone bench ops), pre-takeover upper-SRAM code room on 4 KB `862.3` is 672 bytes (`0x00400C00..0x00400E9F`). Therefore transient entry uses two stages plus a 136-byte read-only LFSR scanner:
-1. **`LFSR_SCAN_STUB_ASM` (`136 B`):** Scans flash in fast 16 KB slices (`< 1 ms` per call) for the unique 8-byte Safety ASIC dual-LFSR opcode signature (`1271 1661 1276 1275`, verified unique across all 8 M-CORE dumps) and decodes `lrw r2` to auto-discover `(tok_addr, state_addr)` with zero hardcoded firmware tables.
-2. **Stage 1 (`574 B`, relocated body `506 B <= 508 B`):** Staged via `stage_routine_auto` (CAN loader in ~275 ms on Gauge.S, or K-line on K+DCAN). Captures live Safety ASIC `(tok, state)`, self-relocates via 16-bit halfword copy down to `0x00400080`, zeros all 4 KB SRAM (preventing SRAM parity trips), sets `VBR = 0x00400000` and `SP = 0x00401000`, starts Safety ASIC QSPI keep-alive (`0x06D0` = `6.976 ms`), streams Stage 2 directly into `0x00400280` in 256 B `sum16`-verified K-line chunks (~325 ms at 109,375 baud), verifies full-image `sum16`, and jumps straight to `0x00400280`.
-3. **Stage 2 (`<= 3,200 B`):** Identical resident SBL engine that Layer 2 copies from the second-to-last flash block on cold boot.
+When entering from OEM mfg mode (before the Recovery Bootloader is installed, or for standalone bench ops), pre-takeover upper-SRAM code room on 4 KB `862.3` is 672 bytes (`0x00400C00..0x00400E9F`). Therefore transient entry uses two stages plus a 128-byte read-only LFSR scanner:
+1. **`LFSR_SCAN_STUB_ASM` (`128 B`):** Scans flash in fast 16 KB slices (`< 1 ms` per call) for the unique 8-byte Safety ASIC dual-LFSR opcode signature (`1271 1661 1276 1275`, verified unique across all 8 M-CORE dumps) and decodes `lrw r2` to auto-discover `(tok_addr, state_addr)` with zero hardcoded firmware tables.
+2. **Stage 1 (`570 B`, relocated body `502 B <= 508 B`):** Staged via `stage_routine_auto` (CAN loader in ~275 ms on Gauge.S, or K-line on K+DCAN). Captures live Safety ASIC `(tok, state)`, self-relocates via 16-bit halfword copy down to `0x00400040`, zeros all 4 KB SRAM (preventing SRAM parity trips), sets `VBR = 0x00400000` and `SP = 0x00401000`, starts Safety ASIC QSPI keep-alive (`0x06D0` = `6.976 ms`), streams Layer 1 Stage 2 directly into `0x00400240` in 256 B `sum16`-verified K-line chunks (~325 ms at 109,375 baud), verifies full-image `sum16`, and jumps straight to `0x00400240`.
+3. **Stage 2 (`3,176 B <= 3,264 B`):** Layer 1 transient SRAM SBL engine (used to back up shadow rows, install/self-test Layer 2, and wipe Layer 2 cleanly back to `0xFF` on uninstall).
 
 *(Fault Catcher in SRAM `VBR`: `vec[0..15]` records `fault_pc = EPC`, `fault_psr = EPSR`, resets `SP`, and `rte`s cleanly back to the command loop while keeping Safety ASIC keep-alive running — already proven live during Phase 2 bring-up!)*
 

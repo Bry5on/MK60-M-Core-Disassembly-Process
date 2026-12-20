@@ -4,12 +4,12 @@
 //! specified in `docs/mk60-bootloader-design.md`:
 //!
 //! ```text
-//! 0x00400000..0x004000FF  ( 256 B)  Minimal SRAM VBR (vec[0..15] -> fault catcher)
-//! 0x00400100..0x004002FF  ( 512 B)  Bulk Data Staging Buffer (8 x 64-byte CMFR pages)
-//!                                   (Also Stage 1 self-relocation target during bootstrap)
-//! 0x00400300..0x00400EFF  (3072 B)  Resident SBL Engine (Stage 2)
-//! 0x00400F00..0x00400F5F  (  96 B)  SBL State Struct (r6 = 0x00400F00)
-//! 0x00400F60..0x00400FFF  ( 160 B)  Supervisor Stack (SP = 0x00401000)
+//! 0x00400000..0x0040003F  (  64 B)  Minimal SRAM VBR (vec[0..15] -> fault catcher; FE=0/IE=0)
+//! 0x00400040..0x0040023F  ( 512 B)  Bulk Data Staging Buffer (8 x 64-byte CMFR pages)
+//!                                   (Also Stage 1 reloc target & atomic 512 B shadow snapshot slot)
+//! 0x00400240..0x00400EFF  (3264 B)  Resident SBL Engine (Stage 2)
+//! 0x00400F00..0x00400F7F  ( 128 B)  SBL State Struct + payload scratch (r6 = 0x00400F00)
+//! 0x00400F80..0x00400FFF  ( 128 B)  Supervisor Stack (SP = 0x00401000)
 //! ```
 
 use std::time::{Duration, Instant};
@@ -21,17 +21,18 @@ use crate::masm;
 use crate::ops::{self, Event, Sink};
 use crate::proto;
 
-pub const SBL_VERSION: u16 = 0x0200;
+pub const SBL_VERSION: u16 = 0x0300;
 
 /// Uniform 4 KB SRAM constants.
-pub const SBL_BUF_ADDR: u32 = 0x0040_0100;
+pub const SBL_BUF_ADDR: u32 = 0x0040_0040;
 pub const SBL_BUF_SIZE: usize = 512;
-pub const SBL_STAGE2_ADDR: u32 = 0x0040_0300;
-pub const SBL_STAGE2_MAX: usize = 3072;
+pub const SBL_STAGE2_ADDR: u32 = 0x0040_0240;
+pub const SBL_STAGE2_MAX: usize = 3264;
 
 /// Explicit safety unlock tokens (must match Stage 2 assembly!).
 pub const UNLOCK_SELF_TOKEN: u32 = 0x5342_4C21; // "SBL!" (second-to-last block)
 pub const UNLOCK_BLK0_TOKEN: u32 = 0x424C_4B30; // "BLK0" (Block 0)
+pub const UNLOCK_SHADOW_TOKEN: u32 = 0x5348_4457; // "SHDW" (recovery shadow restore)
 
 /// Dead-quiet CAN IDs (verified collision-free on live E46 M3 PT-CAN).
 pub const CAN_ID_CMD: u16 = 0x6C0;
@@ -49,6 +50,9 @@ pub const CMD_LOAD_BUF: u8 = 0x07;
 pub const CMD_PROG_BUF: u8 = 0x08;
 pub const CMD_READ_MEM: u8 = 0x09;
 pub const CMD_REBOOT: u8 = 0x0A;
+pub const CMD_PROG_MULTI: u8 = 0x0B;
+pub const CMD_READ_SHADOW: u8 = 0x0C;
+pub const CMD_PROG_SHADOW: u8 = 0x0D;
 
 /// Status codes returned by Stage 1 / Stage 2.
 pub const ST_OK: u8 = 0x00;
@@ -61,6 +65,13 @@ pub const ST_ERR_PROTECTED: u8 = 0x11;
 pub const ST_ERR_PROG: u8 = 0x12;
 pub const ST_ERR_VERIFY: u8 = 0x13;
 pub const ST_ERR_ERASE: u8 = 0x14;
+pub const ST_ERR_SHADOW_NOT_BACKED_UP: u8 = 0x15;
+pub const ST_ERR_SHADOW_RESTORE: u8 = 0x16;
+
+/// Shadow preservation status returned as byte 4 of `ERASE_BLOCK`.
+pub const SHADOW_ST_NONE: u8 = 0;
+pub const SHADOW_ST_RESTORED: u8 = 1;
+pub const SHADOW_ST_HW_PRESERVED: u8 = 2;
 
 pub fn status_str(st: u8) -> &'static str {
     match st {
@@ -70,10 +81,12 @@ pub fn status_str(st: u8) -> &'static str {
         ST_ERR_BAD_ARG => "ERR_BAD_ARG",
         ST_ERR_TIMEOUT => "ERR_TIMEOUT",
         ST_ERR_NO_EPEE => "ERR_NO_EPEE (mask-ROM / non-flashable)",
-        ST_ERR_PROTECTED => "ERR_PROTECTED (block guard / unlock token)",
+        ST_ERR_PROTECTED => "ERR_PROTECTED (block guard / unlock token / stl_ff_verified)",
         ST_ERR_PROG => "ERR_PROG (CMFR program margin did not converge)",
         ST_ERR_VERIFY => "ERR_VERIFY (post-program readback mismatch)",
         ST_ERR_ERASE => "ERR_ERASE (CMFR erase margin did not converge)",
+        ST_ERR_SHADOW_NOT_BACKED_UP => "ERR_SHADOW_NOT_BACKED_UP (READ_SHADOW required before Block 0/8 erase)",
+        ST_ERR_SHADOW_RESTORE => "ERR_SHADOW_RESTORE (shadow row restore/verify failed)",
         _ => "ERR_OTHER",
     }
 }
@@ -225,15 +238,15 @@ bf     s1_reloc
 ld.b   r12, (r11, 0)        # lfsr_tok
 ld.b   r13, (r11, 2)        # lfsr_state
 
-# ---- Self-relocate s1_body..end (<= 508 B) straight to 0x00400100 (halfword copy: 2-byte aligned ALWAYS!) ----
+# ---- Self-relocate s1_body..end (<= 508 B) straight to 0x00400040 (halfword copy: 2-byte aligned ALWAYS!) ----
 s1_reloc:
 bsr    s1_pc
 s1_pc:
 mov    r2, r15              # +0  runtime s1_pc
 addi   r2, 30               # +2  src = s1_body (+30)
 bgeni  r3, 22               # +4  0x00400000
-bseti  r3, 8                # +6  dst = 0x00400100
-mov    r4, r3               # +8  save 0x00400100
+bseti  r3, 6                # +6  dst = 0x00400040
+mov    r4, r3               # +8  save 0x00400040
 movi   r7, 127              # +10 127
 lsli   r7, 1                # +12 254 halfwords = 508 B (strictly inside uploaded Stage 1!)
 s1_cp:
@@ -244,16 +257,16 @@ addi   r3, 2                # +20
 subi   r7, 1                # +22
 cmpnei r7, 0                # +24
 bt     s1_cp                # +26
-jmp    r4                   # +28 -> 0x00400100 (s1_body!)
+jmp    r4                   # +28 -> 0x00400040 (s1_body!)
 
-s1_body:                    # +30 (now executing at 0x00400100!)
+s1_body:                    # +30 (now executing at 0x00400040!)
 bgeni  r0, 22
 bseti  r0, 12               # SP = 0x00401000
 
-# Zero 0x00400000..0x004000FF and 0x00400300..0x00400FFF (full 4 KB SRAM parity!)
+# Zero 0x00400000..0x0040003F and 0x00400240..0x00400FFF (full 4 KB SRAM parity!)
 bgeni  r2, 22
 movi   r1, 0
-movi   r3, 64
+movi   r3, 16
 s1_z0:
 st.w   r1, (r2, 0)
 addi   r2, 4
@@ -261,9 +274,8 @@ subi   r3, 1
 cmpnei r3, 0
 bt     s1_z0
 bgeni  r2, 22
-movi   r3, 3
-lsli   r3, 8
-or     r2, r3               # 0x00400300
+bseti  r2, 9
+bseti  r2, 6                # 0x00400240
 s1_z1:
 st.w   r1, (r2, 0)
 addi   r2, 4
@@ -304,11 +316,10 @@ bsr    s1_rep               # sends [0xA5, 'S']
 movi   r1, 0x31             # '1'
 bsr    s1_tx
 
-# r8 = base (0x00400300), r9 = cur dst (starts at 0x00400300)
+# r8 = base (0x00400240), r9 = cur dst (starts at 0x00400240)
 bgeni  r8, 22
-movi   r1, 3
-lsli   r1, 8
-or     r8, r1               # r8 = 0x00400300
+bseti  r8, 9
+bseti  r8, 6                # r8 = 0x00400240
 s1_reset_dst:
 mov    r9, r8
 
@@ -554,12 +565,14 @@ jmp    r15
 "#;
 
 // ============================================================================
-// Stage 2 Resident SBL Engine (<= 3072 B, executes at 0x00400300..0x00400EFF)
+// Stage 2 Resident SBL Engine (<= 3264 B, executes at 0x00400240..0x00400EFF)
 // ============================================================================
-// Bulk staging buffer: 0x00400100..0x004002FF (512 B = 8 x 64-byte CMFR pages).
-// State Struct @ r6 = 0x00400F00 (96 B), Stack SP = 0x00401000 (160 B).
+// Minimal SRAM VBR:    0x00400000..0x0040003F (  64 B = vec[0..15], FE=0/IE=0)
+// Bulk staging buffer: 0x00400040..0x0040023F ( 512 B = 8 x 64 B CMFR pages / 512 B shadow snapshot)
+// State Struct @ r6:   0x00400F00..0x00400F7F ( 128 B; +0x03 flags: b0=stl_ff, b1..4=shadow_read)
+// Supervisor Stack:    0x00400F80..0x00400FFF ( 128 B; SP = 0x00401000)
 pub const STAGE2_ASM: &str = r#"
-# ---- Entry @ 0x00400300 ----
+# ---- Entry @ 0x00400240 ----
 bgeni  r0, 22
 bseti  r0, 12               # SP = 0x00401000
 bgeni  r6, 22
@@ -571,12 +584,13 @@ lsli   r7, 8
 movi   r1, 5
 lsli   r1, 8
 subu   r7, r1               # r7 = 0x00FFFA00 (SCI1)
-
-# Zero 0x00400100..0x004002FF (512 B staging buffer — wipes Stage 1 cleanly!)
-bgeni  r2, 22
-bseti  r2, 8                # 0x00400100
-bgeni  r3, 7                # 128 words = 512 B
 movi   r1, 0
+st.b   r1, (r6, 3)          # clear flags (b0=stl_ff, b1..4=shadow_read, b5=raw_par, b6=sie_mode)
+
+# Zero 0x00400040..0x0040023F (512 B staging buffer — wipes Stage 1 cleanly!)
+bgeni  r2, 22
+bseti  r2, 6                # 0x00400040
+bgeni  r3, 7                # 128 words = 512 B
 s2_zbuf:
 st.w   r1, (r2, 0)
 addi   r2, 4
@@ -591,6 +605,11 @@ bgeni  r6, 22
 movi   r1, 0x0F
 lsli   r1, 8
 or     r6, r1
+bmaski r7, 16
+lsli   r7, 8
+movi   r1, 5
+lsli   r1, 8
+subu   r7, r1
 mfcr   r1, epc
 st.w   r1, (r6, 0x18)
 mfcr   r1, epsr
@@ -620,8 +639,8 @@ br     s2_init_cl
 # ==================== 0x01 PING ====================
 cmd_ping:
 bsr    set_r4_pay
-movi   r1, 2
-lsli   r1, 8                # 0x0200
+movi   r1, 3
+lsli   r1, 8                # 0x0300
 st.h   r1, (r4, 0)
 bmaski r2, 16
 lsli   r2, 8
@@ -634,10 +653,9 @@ st.h   r1, (r4, 4)          # flash_kb
 ld.w   r1, (r6, 12)
 lsri   r1, 10
 st.h   r1, (r4, 6)          # sram_kb
-movi   r1, 5
-lsli   r1, 8
-subu   r2, r1               # 0x00EFFA00
-ld.w   r1, (r2, 8)
+movi   r1, 0
+bsr    load_cmfr_r3         # 0x00EFFA00
+ld.w   r1, (r3, 8)
 lsri   r1, 5
 movi   r3, 1
 and    r1, r3
@@ -792,9 +810,8 @@ lsli   r3, 15
 mov    r5, r3
 bseti  r5, 20
 bgeni  r9, 14               # 16,384 halfwords
-bmaski r10, 31
-lsli   r10, 1
-addi   r10, 1
+movi   r10, 0
+not    r10
 movi   r11, 0
 bsr    load_crc32_poly
 cb_loop:
@@ -831,7 +848,8 @@ br     s2_reply_ok
 cmd_check_ff:
 cmpnei r9, 1
 bt     s2_bad_arg
-ld.b   r3, (r4, 0)
+ld.b   r8, (r4, 0)          # save block_idx for stl_ff_verified latch
+mov    r3, r8
 ld.w   r1, (r6, 8)
 lsri   r1, 15
 cmphs  r3, r1
@@ -858,10 +876,25 @@ addi   r10, 2
 subi   r9, 1
 cmpnei r9, 0
 bt     cf_loop
-bmaski r10, 31
-lsli   r10, 1
-addi   r10, 1
+movi   r10, 0
+not    r10
 cf_found:
+# Latch stl_ff_verified (r6+3 bit 0) if block_idx == second_to_last
+ld.w   r1, (r6, 8)
+lsri   r1, 15
+subi   r1, 2
+cmpne  r8, r1
+bt     cf_rep
+ld.b   r1, (r6, 3)
+bclri  r1, 0
+mov    r2, r10
+not    r2
+cmpnei r2, 0
+bt     cf_stf
+bseti  r1, 0
+cf_stf:
+st.b   r1, (r6, 3)
+cf_rep:
 bsr    set_r4_pay
 st.w   r10, (r4, 0)
 movi   r3, 4
@@ -897,7 +930,7 @@ movi   r2, 0
 movi   r3, 0
 bsr    s2_send_reply
 bgeni  r3, 22
-bseti  r3, 8
+bseti  r3, 6                # 0x00400040
 addu   r3, r10
 mov    r5, r3
 addu   r5, r11
@@ -944,7 +977,7 @@ bclri  r12, 10
 br     lb_can_next
 lb_crc:
 bgeni  r3, 22
-bseti  r3, 8
+bseti  r3, 6                # 0x00400040
 addu   r3, r10
 mov    r5, r11
 bsr    crc32_buf
@@ -967,7 +1000,7 @@ bgeni  r1, 8                # 256
 cmphs  r1, r5
 bf     s2_bad_arg
 bgeni  r4, 22
-bseti  r4, 8                # 0x00400100
+bseti  r4, 6                # 0x00400040
 mov    r10, r4
 mov    r11, r5
 mov    r1, r3
@@ -994,6 +1027,87 @@ subi   r11, 1
 br     rm_byte
 rm_done:
 mov    r3, r5
+br     s2_reply_ok
+
+# ==================== 0x0C READ_SHADOW ====================
+# Payload (6 B): bank_idx(1), which(1: 0=main,1=par), off_be(2), len_be(2) (even, len<=128, off+len<=256)
+cmd_read_shadow:
+cmpnei r9, 6
+bt     s2_bad_arg
+ld.b   r8, (r4, 0)          # bank_idx (0 or 1)
+ld.w   r1, (r6, 8)
+lsri   r1, 18               # num_banks (1 or 2)
+cmphs  r8, r1
+bt     s2_bad_arg
+ld.b   r9, (r4, 1)          # which (0=main, 1=par)
+cmplti r9, 2
+bf     s2_bad_arg
+ld.b   r10, (r4, 2)
+lsli   r10, 8
+ld.b   r1, (r4, 3)
+or     r10, r1              # off
+ld.b   r11, (r4, 4)
+lsli   r11, 8
+ld.b   r1, (r4, 5)
+or     r11, r1              # len
+mov    r1, r10
+or     r1, r11
+btsti  r1, 0
+bt     s2_bad_arg
+bgeni  r1, 7                # 128
+cmphs  r1, r11
+bf     s2_bad_arg
+mov    r12, r10
+addu   r12, r11             # end = off + len
+bgeni  r1, 8                # 256
+cmphs  r1, r12
+bf     s2_bad_arg
+mov    r1, r8
+bsr    load_cmfr_r3
+cmpnei r9, 0
+bf     rsh_m
+movi   r1, 1
+lsli   r1, 8
+addu   r3, r1               # 0x00EFFB00 / 0x00EFFB20
+rsh_m:
+mov    r2, r8
+lsli   r2, 18               # bank_base
+cmpnei r9, 0
+bf     rsh_ma
+bseti  r2, 20
+rsh_ma:
+addu   r2, r10              # src = array_base + off
+bgeni  r4, 22
+bseti  r4, 6                # 0x00400040
+mov    r13, r4
+mov    r14, r11
+movi   r1, 8
+st.b   r1, (r3, 0)          # SIE = 1
+rsh_cp:
+cmpnei r14, 0
+bf     rsh_done
+ld.h   r1, (r2, 0)
+st.h   r1, (r13, 0)
+addi   r2, 2
+addi   r13, 2
+subi   r14, 2
+br     rsh_cp
+rsh_done:
+movi   r1, 0
+st.b   r1, (r3, 0)          # SIE = 0 immediately
+bgeni  r1, 8
+cmpne  r12, r1              # if off + len == 256, latch shadow_read bit!
+bt     rsh_rep
+mov    r2, r8
+lsli   r2, 1
+addu   r2, r9
+addi   r2, 1                # bit = 1 + bank*2 + which
+bgenr  r1, r2
+ld.b   r2, (r6, 3)
+or     r2, r1
+st.b   r2, (r6, 3)
+rsh_rep:
+mov    r3, r11
 br     s2_reply_ok
 
 # ==================== 0x0A REBOOT ====================
@@ -1025,257 +1139,7 @@ bgeni  r1, 16
 subu   r2, r1
 jmp    r2
 
-s2_bad_arg:
-movi   r2, 3
-s2_reply_err:
-movi   r3, 0
-bsr    s2_send_reply
-br     s2_cmd_loop
-s2_reply_ok:
-movi   r2, 0
-bsr    s2_send_reply
-br     s2_cmd_loop
-
-# ==================== MAIN COMMAND LOOP (MIDDLE OF IMAGE) ====================
-s2_init_cl:
-bsr    s2_get_cl
-s2_cmd_loop:
-bgeni  r0, 22
-bseti  r0, 12
-bgeni  r6, 22
-movi   r1, 0x0F
-lsli   r1, 8
-or     r6, r1
-bmaski r7, 16
-lsli   r7, 8
-movi   r1, 5
-lsli   r1, 8
-subu   r7, r1
-bsr    s2_recv_cmd
-cmpnei r8, 0
-bf     s2_cmd_loop
-cmpnei r8, 1
-bf     cmd_ping
-cmpnei r8, 2
-bf     cmd_set_baud
-cmpnei r8, 3
-bf     cmd_can_probe
-cmpnei r8, 4
-bf     cmd_crc_block
-cmpnei r8, 5
-bf     cmd_check_ff
-cmpnei r8, 6
-bf     cmd_erase_block
-cmpnei r8, 7
-bf     cmd_load_buf
-cmpnei r8, 8
-bf     cmd_prog_buf
-cmpnei r8, 9
-bf     cmd_read_mem
-cmpnei r8, 10
-bf     cmd_reboot
-movi   r2, 1
-br     s2_reply_err
-
-s2_get_cl:
-st.w   r15, (r6, 0x20)
-br     s2_cmd_loop
-
 # ==================== SHARED HELPERS ====================
-
-set_r4_pay:
-mov    r4, r6
-addi   r4, 32
-addi   r4, 16               # 0x00400F30
-jmp    r15
-
-read_be32_r4:
-ld.b   r1, (r4, 0)
-lsli   r1, 8
-ld.b   r2, (r4, 1)
-or     r1, r2
-lsli   r1, 8
-ld.b   r2, (r4, 2)
-or     r1, r2
-lsli   r1, 8
-ld.b   r2, (r4, 3)
-or     r1, r2
-jmp    r15
-
-load_crc32_poly:
-movi   r12, 0x76
-lsli   r12, 1
-addi   r12, 1
-lsli   r12, 8
-movi   r1, 0x5C
-lsli   r1, 1
-or     r12, r1
-lsli   r12, 8
-movi   r1, 0x41
-lsli   r1, 1
-addi   r1, 1
-or     r12, r1
-lsli   r12, 8
-addi   r12, 0x20
-jmp    r15
-
-crc32_step:
-xor    r10, r1
-movi   r2, 8
-c32s_l:
-btsti  r10, 0
-lsri   r10, 1
-bf     c32s_n
-xor    r10, r12
-c32s_n:
-subi   r2, 1
-cmpnei r2, 0
-bt     c32s_l
-jmp    r15
-
-crc32_buf:
-subi   r0, 16
-st.w   r15, (r0, 0)
-st.w   r3, (r0, 4)
-st.w   r5, (r0, 8)
-st.w   r12, (r0, 12)
-bsr    load_crc32_poly
-bmaski r10, 31
-lsli   r10, 1
-addi   r10, 1
-c32b_l:
-cmpnei r5, 0
-bf     c32b_done
-bsr    kick_asic_due
-ld.b   r1, (r3, 0)
-bsr    crc32_step
-addi   r3, 1
-subi   r5, 1
-br     c32b_l
-c32b_done:
-not    r10
-ld.w   r12, (r0, 12)
-ld.w   r5, (r0, 8)
-ld.w   r3, (r0, 4)
-ld.w   r15, (r0, 0)
-addi   r0, 16
-jmp    r15
-
-par16:
-mov    r2, r1
-lsri   r2, 8
-xor    r1, r2
-mov    r2, r1
-lsri   r2, 4
-xor    r1, r2
-mov    r2, r1
-lsri   r2, 2
-xor    r1, r2
-mov    r2, r1
-lsri   r2, 1
-xor    r1, r2
-movi   r2, 1
-and    r1, r2
-jmp    r15
-
-kick_asic_due:
-subi   r0, 24
-.hword 0x007A
-bmaski r10, 9
-lsli   r10, 15
-ld.w   r11, (r10, 0x10)
-mov    r1, r11
-ld.w   r12, (r6, 20)
-subu   r1, r12
-zexth  r1
-movi   r12, 0x6D
-lsli   r12, 4
-cmphs  r1, r12
-bf     ka_ret
-st.w   r11, (r6, 20)
-ld.w   r1, (r6, 16)
-addi   r1, 1
-st.w   r1, (r6, 16)
-ld.b   r11, (r6, 0)
-ld.b   r12, (r6, 1)
-movi   r1, 0x77
-mov    r13, r11
-and    r13, r1
-lsli   r13, 1
-mov    r15, r11
-lsri   r15, 1
-xor    r15, r11
-mov    r14, r15
-lsri   r14, 2
-movi   r1, 0x10
-and    r14, r1
-or     r13, r14
-mov    r14, r12
-lsri   r14, 4
-xor    r14, r15
-movi   r1, 1
-and    r14, r1
-or     r13, r14
-bclri  r12, 4
-btsti  r11, 3
-bf     ka_st
-bseti  r12, 4
-ka_st:
-st.b   r13, (r6, 0)
-st.b   r12, (r6, 1)
-bmaski r11, 16
-lsli   r11, 8
-mov    r12, r11
-bclri  r12, 20
-addi   r12, 0x20
-addi   r12, 1
-movi   r1, 4
-lsli   r1, 8
-subu   r11, r1
-mov    r10, r11
-movi   r1, 0x74
-lsli   r1, 1
-subu   r10, r1
-movi   r1, 0
-st.h   r1, (r10, 4)
-mov    r14, r11
-addi   r14, 32
-mov    r15, r14
-addi   r15, 32
-st.b   r1, (r15, 0)
-ld.b   r1, (r12, 0)
-bclri  r1, 0
-st.b   r1, (r12, 0)
-movi   r15, 0
-ka_tx:
-movi   r1, 0
-st.b   r1, (r10, 7)
-cmpnei r15, 0
-bf     ka_b0
-mov    r1, r13
-ka_b0:
-st.h   r1, (r14, 0)
-ld.h   r1, (r10, 2)
-bseti  r1, 15
-st.h   r1, (r10, 2)
-ka_w:
-ld.b   r1, (r10, 7)
-btsti  r1, 7
-bf     ka_w
-ld.h   r1, (r10, 2)
-bclri  r1, 15
-st.h   r1, (r10, 2)
-ld.h   r1, (r11, 0)
-addi   r15, 1
-cmplti r15, 2
-bt     ka_tx
-ld.b   r1, (r12, 0)
-bseti  r1, 0
-st.b   r1, (r12, 0)
-ka_ret:
-.hword 0x006A
-addi   r0, 24
-jmp    r15
 
 sci_rx_byte:
 subi   r0, 4
@@ -1373,12 +1237,8 @@ st.b   r1, (r3, 8)
 movi   r1, 0x24
 st.b   r1, (r3, 9)
 # Exact-match 11-bit standard ID on RX15MASK (+0x18 = 0xFFE0, +0x1A = 0x0000) — MUST be 16-bit st.h!
-bmaski r1, 16               # 0xFFFF
-bclri  r1, 0
-bclri  r1, 1
-bclri  r1, 2
-bclri  r1, 3
-bclri  r1, 4                # 0xFFE0 (11-bit standard ID bits 15..5 only)
+bmaski r1, 11
+lsli   r1, 5                # 0xFFE0 (11-bit standard ID bits 15..5 only)
 st.h   r1, (r3, 0x18)
 movi   r1, 0
 st.h   r1, (r3, 0x1A)
@@ -1577,7 +1437,7 @@ bf     rc_kl_bad
 st.w   r11, (r6, 0x2C)
 st.w   r12, (r6, 0x28)
 bgeni  r5, 22
-bseti  r5, 8
+bseti  r5, 6                # 0x00400040
 addu   r5, r11
 mov    r11, r12
 br     rc_kl_pay
@@ -1677,6 +1537,44 @@ ld.w   r15, (r0, 0)
 addi   r0, 4
 jmp    r15
 
+# ==================== MAIN COMMAND LOOP (MIDDLE OF IMAGE) ====================
+s2_init_cl:
+bsr    s2_get_cl
+s2_cmd_loop:
+bgeni  r0, 22
+bseti  r0, 12
+bsr    s2_recv_cmd
+cmpnei r8, 0
+bf     s2_cmd_loop
+cmpnei r8, 1
+bf     cmd_ping
+cmpnei r8, 2
+bf     cmd_set_baud
+cmpnei r8, 3
+bf     cmd_can_probe
+cmpnei r8, 4
+bf     cmd_crc_block
+cmpnei r8, 5
+bf     cmd_check_ff
+cmpnei r8, 6
+bf     cmd_erase_block
+cmpnei r8, 7
+bf     cmd_load_buf
+cmpnei r8, 8
+bf     cmd_prog_buf
+cmpnei r8, 9
+bf     cmd_read_mem
+cmpnei r8, 10
+bf     cmd_reboot
+cmpnei r8, 12
+bf     cmd_read_shadow
+movi   r2, 1
+br     s2_reply_err
+
+s2_get_cl:
+st.w   r15, (r6, 0x20)
+br     s2_cmd_loop
+
 s2_send_reply:
 subi   r0, 12
 st.w   r15, (r0, 0)
@@ -1768,7 +1666,224 @@ ld.w   r15, (r0, 0)
 addi   r0, 12
 jmp    r15
 
-# ---- CMFR Helpers (SIE=0 hardcoded everywhere!) ----
+s2_bad_arg:
+movi   r2, 3
+s2_reply_err:
+movi   r3, 0
+bsr    s2_send_reply
+br     s2_cmd_loop
+s2_reply_ok:
+movi   r2, 0
+bsr    s2_send_reply
+br     s2_cmd_loop
+
+load_cmfr_r3:
+bmaski r3, 16
+lsli   r3, 8
+bclri  r3, 20               # 0x00EFFF00
+movi   r2, 5
+lsli   r2, 8
+subu   r3, r2               # 0x00EFFA00
+cmpnei r1, 0
+bf     lcm_ret
+addi   r3, 32               # 0x00EFFA20
+lcm_ret:
+jmp    r15
+
+set_r4_pay:
+mov    r4, r6
+addi   r4, 32
+addi   r4, 16               # 0x00400F30
+jmp    r15
+
+read_be32_r4:
+ld.b   r1, (r4, 0)
+lsli   r1, 8
+ld.b   r2, (r4, 1)
+or     r1, r2
+lsli   r1, 8
+ld.b   r2, (r4, 2)
+or     r1, r2
+lsli   r1, 8
+ld.b   r2, (r4, 3)
+or     r1, r2
+jmp    r15
+
+load_crc32_poly:
+movi   r12, 0x76
+lsli   r12, 1
+addi   r12, 1
+lsli   r12, 8
+movi   r1, 0x5C
+lsli   r1, 1
+or     r12, r1
+lsli   r12, 8
+movi   r1, 0x41
+lsli   r1, 1
+addi   r1, 1
+or     r12, r1
+lsli   r12, 8
+addi   r12, 0x20
+jmp    r15
+
+crc32_step:
+xor    r10, r1
+movi   r2, 8
+c32s_l:
+btsti  r10, 0
+lsri   r10, 1
+bf     c32s_n
+xor    r10, r12
+c32s_n:
+subi   r2, 1
+cmpnei r2, 0
+bt     c32s_l
+jmp    r15
+
+crc32_buf:
+subi   r0, 16
+st.w   r15, (r0, 0)
+st.w   r3, (r0, 4)
+st.w   r5, (r0, 8)
+st.w   r12, (r0, 12)
+bsr    load_crc32_poly
+movi   r10, 0
+not    r10
+c32b_l:
+cmpnei r5, 0
+bf     c32b_done
+bsr    kick_asic_due
+ld.b   r1, (r3, 0)
+bsr    crc32_step
+addi   r3, 1
+subi   r5, 1
+br     c32b_l
+c32b_done:
+not    r10
+ld.w   r12, (r0, 12)
+ld.w   r5, (r0, 8)
+ld.w   r3, (r0, 4)
+ld.w   r15, (r0, 0)
+addi   r0, 16
+jmp    r15
+
+par16:
+mov    r2, r1
+lsri   r2, 8
+xor    r1, r2
+mov    r2, r1
+lsri   r2, 4
+xor    r1, r2
+mov    r2, r1
+lsri   r2, 2
+xor    r1, r2
+mov    r2, r1
+lsri   r2, 1
+xor    r1, r2
+movi   r2, 1
+and    r1, r2
+jmp    r15
+
+kick_asic_due:
+subi   r0, 24
+.hword 0x007A
+bmaski r10, 9
+lsli   r10, 15
+ld.w   r11, (r10, 0x10)
+mov    r1, r11
+ld.w   r12, (r6, 20)
+subu   r1, r12
+zexth  r1
+movi   r12, 0x6D
+lsli   r12, 4
+cmphs  r1, r12
+bf     ka_ret
+st.w   r11, (r6, 20)
+ld.w   r1, (r6, 16)
+addi   r1, 1
+st.w   r1, (r6, 16)
+ld.b   r11, (r6, 0)
+ld.b   r12, (r6, 1)
+movi   r1, 0x77
+mov    r13, r11
+and    r13, r1
+lsli   r13, 1
+mov    r15, r11
+lsri   r15, 1
+xor    r15, r11
+mov    r14, r15
+lsri   r14, 2
+movi   r1, 0x10
+and    r14, r1
+or     r13, r14
+mov    r14, r12
+lsri   r14, 4
+xor    r14, r15
+movi   r1, 1
+and    r14, r1
+or     r13, r14
+bclri  r12, 4
+btsti  r11, 3
+bf     ka_st
+bseti  r12, 4
+ka_st:
+st.b   r13, (r6, 0)
+st.b   r12, (r6, 1)
+bmaski r11, 16
+lsli   r11, 8
+mov    r12, r11
+bclri  r12, 20
+addi   r12, 0x20
+addi   r12, 1
+movi   r1, 4
+lsli   r1, 8
+subu   r11, r1
+mov    r10, r11
+movi   r1, 0x74
+lsli   r1, 1
+subu   r10, r1
+movi   r1, 0
+st.h   r1, (r10, 4)
+mov    r14, r11
+addi   r14, 32
+mov    r15, r14
+addi   r15, 32
+st.b   r1, (r15, 0)
+ld.b   r1, (r12, 0)
+bclri  r1, 0
+st.b   r1, (r12, 0)
+movi   r15, 0
+ka_tx:
+movi   r1, 0
+st.b   r1, (r10, 7)
+cmpnei r15, 0
+bf     ka_b0
+mov    r1, r13
+ka_b0:
+st.h   r1, (r14, 0)
+ld.h   r1, (r10, 2)
+bseti  r1, 15
+st.h   r1, (r10, 2)
+ka_w:
+ld.b   r1, (r10, 7)
+btsti  r1, 7
+bf     ka_w
+ld.h   r1, (r10, 2)
+bclri  r1, 15
+st.h   r1, (r10, 2)
+ld.h   r1, (r11, 0)
+addi   r15, 1
+cmplti r15, 2
+bt     ka_tx
+ld.b   r1, (r12, 0)
+bseti  r1, 0
+st.b   r1, (r12, 0)
+ka_ret:
+.hword 0x006A
+addi   r0, 24
+jmp    r15
+
+# ---- CMFR Helpers (Layer 1 Transient SRAM SBL: refuses Block 0/8 so shadow rows can NEVER be erased here!) ----
 cmfr_ses_off:
 movi   r1, 0
 st.w   r1, (r3, 8)
@@ -1780,21 +1895,34 @@ bt     cso_w
 st.w   r1, (r3, 8)
 jmp    r15
 
+# check_block_guard (Layer 1): r10=block_idx, r11=unlock, r12=flags (b1=is_prog).
+# Permanently refuses last block (PROT/PMNL) AND bank-local Block 0 (Block 0 / Block 8) so
+# Layer 1 transient SBL can NEVER erase a shadow row (Block 0/8 erase lives in Layer 2 Flash SBL
+# with full atomic shadow save/erase/restore!).
+# Second-to-last block requires UNLOCK_SELF_TOKEN AND (for PROG) stl_ff_verified == 1.
 check_block_guard:
+subi   r0, 4
+st.w   r15, (r0, 0)
 ld.w   r1, (r6, 8)
 lsri   r1, 15
 cmphs  r10, r1
 bf     cbg_in_rng
 movi   r2, 3
-jmp    r15
+br     cbg_ret
 cbg_in_rng:
-subi   r1, 1
-cmpne  r10, r1
+# Refuse bank-local Block 0 (Block 0 / Block 8) in Layer 1!
+mov    r2, r10
+movi   r14, 7
+and    r2, r14
+cmpnei r2, 0
 bf     cbg_prot
 subi   r1, 1
 cmpne  r10, r1
-bt     cbg_chk_b0
-movi   r14, 0x53
+bf     cbg_prot             # last block ALWAYS refused!
+subi   r1, 1
+cmpne  r10, r1
+bt     cbg_epee
+movi   r14, 0x53            # UNLOCK_SELF_TOKEN ("SBL!" = 0x53424C21)
 lsli   r14, 8
 movi   r2, 0x42
 or     r14, r2
@@ -1806,49 +1934,36 @@ movi   r2, 0x21
 or     r14, r2
 cmpne  r11, r14
 bt     cbg_prot
-br     cbg_epee
-cbg_chk_b0:
-cmpnei r10, 0
-bt     cbg_epee
-btsti  r12, 0
+ld.b   r1, (r6, 3)
+btsti  r12, 1               # is_prog?
+bf     cbg_clr_stl
+btsti  r1, 0                # PROG requires stl_ff_verified == 1!
 bf     cbg_prot
-movi   r14, 0x42
-lsli   r14, 8
-movi   r2, 0x4C
-or     r14, r2
-lsli   r14, 8
-movi   r2, 0x4B
-or     r14, r2
-lsli   r14, 8
-movi   r2, 0x30
-or     r14, r2
-cmpne  r11, r14
-bt     cbg_prot
+br     cbg_epee
+cbg_clr_stl:
+bclri  r1, 0                # ERASE clears stl_ff_verified until explicit CHECK_FF
+st.b   r1, (r6, 3)
 cbg_epee:
-bmaski r3, 16
-lsli   r3, 8
-bclri  r3, 20
-movi   r1, 5
-lsli   r1, 8
-subu   r3, r1               # 0x00EFFA00
-cmplti r10, 8
-bt     cbg_lo
-addi   r3, 32               # 0x00EFFA20
-cbg_lo:
+mov    r1, r10
+lsri   r1, 3                # bank_idx (0 or 1)
+bsr    load_cmfr_r3
 ld.w   r1, (r3, 8)
 btsti  r1, 5
 bt     cbg_ok
 movi   r2, 16
-jmp    r15
+br     cbg_ret
 cbg_ok:
 mov    r1, r10
 movi   r2, 7
 and    r1, r2
 bgenr  r5, r1
 movi   r2, 0
-jmp    r15
+br     cbg_ret
 cbg_prot:
 movi   r2, 17
+cbg_ret:
+ld.w   r15, (r0, 0)
+addi   r0, 4
 jmp    r15
 
 # ==================== 0x06 ERASE_BLOCK ====================
@@ -1857,6 +1972,7 @@ cmpnei r9, 6
 bt     s2_bad_arg
 ld.b   r10, (r4, 0)
 ld.b   r12, (r4, 1)
+bclri  r12, 1
 addi   r4, 2
 bsr    read_be32_r4
 mov    r11, r1
@@ -1881,7 +1997,9 @@ ld.w   r11, (r6, 0x24)
 bsr    set_r4_pay
 st.h   r11, (r4, 0)
 st.h   r10, (r4, 2)
-movi   r3, 4
+movi   r1, 0
+st.b   r1, (r4, 4)          # shadow_status = 0 (NONE; Block 0/8 refused in Layer 1)
+movi   r3, 5
 br     s2_reply_ok
 
 erase_array:
@@ -1948,9 +2066,8 @@ mov    r12, r4
 bgeni  r13, 13
 btsti  r4, 20
 bt     ea_vp_init
-bmaski r14, 31
-lsli   r14, 1
-addi   r14, 1
+movi   r14, 0
+not    r14
 ea_vm:
 ld.w   r1, (r12, 0)
 cmpne  r1, r14
@@ -2004,17 +2121,17 @@ cmd_prog_buf:
 cmpnei r9, 14
 bt     s2_bad_arg
 bsr    read_be32_r4
-mov    r8, r1
+mov    r8, r1               # flash_addr
 ld.b   r9, (r4, 4)
 lsli   r9, 8
 ld.b   r1, (r4, 5)
-or     r9, r1
+or     r9, r1               # len
 addi   r4, 6
 bsr    read_be32_r4
-mov    r13, r1
+mov    r13, r1              # exp_crc32
 addi   r4, 4
 bsr    read_be32_r4
-mov    r11, r1
+mov    r11, r1              # unlock
 movi   r1, 63
 mov    r2, r8
 or     r2, r9
@@ -2034,13 +2151,13 @@ cmphs  r2, r1
 bf     s2_bad_arg
 mov    r10, r8
 lsri   r10, 15
-movi   r12, 1
+movi   r12, 2               # b1=is_prog (enforces stl_ff_verified; Block 0/8 refused in Layer 1)
 bsr    check_block_guard
 cmpnei r2, 0
 bt     s2_reply_err
-mov    r12, r3
+mov    r12, r3              # main_cmfr
 bgeni  r3, 22
-bseti  r3, 8
+bseti  r3, 6                # 0x00400040
 mov    r11, r5
 mov    r5, r9
 bsr    crc32_buf
@@ -2053,8 +2170,8 @@ movi   r1, 0
 st.w   r1, (r6, 0x24)
 st.w   r1, (r6, 0x28)
 bgeni  r10, 22
-bseti  r10, 8
-mov    r5, r11
+bseti  r10, 6               # 0x00400040
+mov    r5, r11              # block_mask
 pb_page_loop:
 cmpnei r9, 0
 bf     pb_done
@@ -2792,16 +2909,90 @@ impl<'a> SblSession<'a> {
         Ok(u32::from_be_bytes([rep[0], rep[1], rep[2], rep[3]]))
     }
 
-    pub fn erase_block(&mut self, block_idx: u8, flags: u8, unlock: u32) -> Result<(u16, u16)> {
+    pub fn erase_block(&mut self, block_idx: u8, flags: u8, unlock: u32) -> Result<(u16, u16, u8)> {
         let mut pay = [0u8; 6];
         pay[0] = block_idx;
         pay[1] = flags;
         pay[2..6].copy_from_slice(&unlock.to_be_bytes());
-        let (st, rep) = self.transact(CMD_ERASE_BLOCK, &pay, Duration::from_millis(8000))?;
-        ensure!(st == ST_OK && rep.len() >= 4, "ERASE_BLOCK({block_idx}) failed: {}", status_str(st));
+        let (st, rep) = self.transact(CMD_ERASE_BLOCK, &pay, Duration::from_millis(10000))?;
+        ensure!(st == ST_OK && rep.len() >= 5, "ERASE_BLOCK({block_idx}) failed: {}", status_str(st));
         let pm = u16::from_be_bytes([rep[0], rep[1]]);
         let pp = u16::from_be_bytes([rep[2], rep[3]]);
-        Ok((pm, pp))
+        let sh = rep[4];
+        Ok((pm, pp, sh))
+    }
+
+    /// Read full 512 B shadow row for CMFR bank `bank_idx` (0 or 1):
+    /// returns `[0..256]` = main shadow (`0x00..0xFF`), `[256..512]` = parity shadow (`128 × u16`).
+    /// Also arms the MCU `shadow_read_mask` gate required before `ERASE_BLOCK(0)` / `ERASE_BLOCK(8)`.
+    pub fn read_shadow(&mut self, bank_idx: u8) -> Result<[u8; 512]> {
+        let mut out = [0u8; 512];
+        for which in 0u8..2 {
+            for chunk in 0u16..2 {
+                let off = chunk * 128;
+                let len = 128u16;
+                let pay = [
+                    bank_idx,
+                    which,
+                    (off >> 8) as u8,
+                    (off & 0xFF) as u8,
+                    (len >> 8) as u8,
+                    (len & 0xFF) as u8,
+                ];
+                let (st, rep) = self.transact(CMD_READ_SHADOW, &pay, Duration::from_millis(1500))?;
+                ensure!(
+                    st == ST_OK && rep.len() == len as usize,
+                    "READ_SHADOW(bank={bank_idx}, which={which}, off=0x{off:02X}) failed: {}",
+                    status_str(st)
+                );
+                let dst = (which as usize) * 256 + (off as usize);
+                out[dst..dst + 128].copy_from_slice(&rep);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Recovery-only explicit shadow row restore from a 512 B backup (`256 B main + 256 B parity`).
+    pub fn prog_shadow(&mut self, bank_idx: u8, shadow_512: &[u8; 512]) -> Result<u32> {
+        let crc = self.load_buf(0, shadow_512)?;
+        let mut pay = [0u8; 9];
+        pay[0] = bank_idx;
+        pay[1..5].copy_from_slice(&crc.to_be_bytes());
+        pay[5..9].copy_from_slice(&UNLOCK_SHADOW_TOKEN.to_be_bytes());
+        let (st, rep) = self.transact(CMD_PROG_SHADOW, &pay, Duration::from_millis(6000))?;
+        ensure!(
+            st == ST_OK && rep.len() >= 4,
+            "PROG_SHADOW(bank={bank_idx}) failed: {}",
+            status_str(st)
+        );
+        Ok(u32::from_be_bytes([rep[0], rep[1], rep[2], rep[3]]))
+    }
+
+    /// Parallel multi-block 64 B page programming across `block_mask` within CMFR bank `bank_idx`.
+    /// Caller must have loaded `popcount(block_mask) * 64` bytes into `LOAD_BUF` offset 0.
+    pub fn prog_multi(
+        &mut self,
+        bank_idx: u8,
+        block_mask: u8,
+        page_off: u16,
+        exp_crc32: u32,
+        unlock: u32,
+    ) -> Result<(u16, u16)> {
+        let mut pay = [0u8; 12];
+        pay[0] = bank_idx;
+        pay[1] = block_mask;
+        pay[2..4].copy_from_slice(&page_off.to_be_bytes());
+        pay[4..8].copy_from_slice(&exp_crc32.to_be_bytes());
+        pay[8..12].copy_from_slice(&unlock.to_be_bytes());
+        let (st, rep) = self.transact(CMD_PROG_MULTI, &pay, Duration::from_millis(6000))?;
+        ensure!(
+            st == ST_OK && rep.len() >= 4,
+            "PROG_MULTI(bank={bank_idx}, mask=0x{block_mask:02X}, off=0x{page_off:04X}) failed: {}",
+            status_str(st)
+        );
+        let pp = u16::from_be_bytes([rep[0], rep[1]]);
+        let pm = u16::from_be_bytes([rep[2], rep[3]]);
+        Ok((pp, pm))
     }
 
     /// Stream `data` (up to `SBL_BUF_SIZE = 512 B`) into `0x00400100 + off` and verify CRC32.
@@ -2993,6 +3184,15 @@ pub fn sbl_ping_op(
     let lock_hdr = sess.read_mem(0x0000_0200, 16)?;
     sess.log(format!("  READ_MEM(0x00000200, 16): [{}]", ops::hexs(&lock_hdr)));
 
+    let sh0 = sess.read_shadow(0)?;
+    let sh0_nz: usize = sh0[..256].iter().filter(|&&b| b != 0xFF).count();
+    let sh0_p0: usize = sh0[256..].chunks_exact(2).filter(|c| (u16::from_be_bytes([c[0], c[1]]) & 1) == 0).count();
+    sess.log(format!(
+        "  READ_SHADOW(bank=0): 256 B main ({sh0_nz} non-0xFF, 0xC0..0xCF=[{}], 0xE0..0xEF=[{}]), 128 hw parity ({sh0_p0} zero-bit)",
+        ops::hexs(&sh0[0xC0..0xD0]),
+        ops::hexs(&sh0[0xE0..0xF0]),
+    ));
+
     let pat: Vec<u8> = (0..SBL_BUF_SIZE).map(|i| ((i * 73 + 0xA5) & 0xFF) as u8).collect();
     let t0 = Instant::now();
     let got_crc = sess.load_buf(0, &pat)?;
@@ -3089,9 +3289,9 @@ pub fn sbl_block_test_op(
     ensure!(got_crc == exp_blk_crc && perr == 0, "32 KB CRC/parity verification FAILED!");
 
     let t_er = Instant::now();
-    let (em, ep) = sess.erase_block(blk, 0, UNLOCK_SELF_TOKEN)?;
+    let (em, ep, sh_st) = sess.erase_block(blk, 0, UNLOCK_SELF_TOKEN)?;
     sess.log(format!(
-        "  ERASE_BLOCK({blk}): done in {:.2}s (pulses: main={em}, par={ep}).",
+        "  ERASE_BLOCK({blk}): done in {:.2}s (pulses: main={em}, par={ep}, shadow_st={sh_st}).",
         t_er.elapsed().as_secs_f32()
     ));
 
@@ -3152,7 +3352,7 @@ mod tests {
     }
 
     #[test]
-    fn stage2_assembles_and_fits_3072b_budget() {
+    fn stage2_assembles_and_fits_4kb_budget() {
         let bin = masm::assemble(STAGE2_ASM).expect("STAGE2_ASM must assemble cleanly");
         eprintln!("STAGE2_ASM total: {} B (<= {} B)", bin.len(), SBL_STAGE2_MAX);
         assert!(
