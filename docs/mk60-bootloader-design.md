@@ -1,6 +1,6 @@
 # E46 / R50 MK60 Flasher & Recovery Bootloader Design
 
-> **Status:** Phase 1A & 1B Complete — Ready for Phase 2 (Transient SRAM SBL)  
+> **Status:** Phase 1 & Phase 2 Complete (Proven on Bench `862.3`) — Ready for Phase 3 (Persistent Recovery Bootloader)  
 > **Scope:** Flashable Motorola M-CORE M210 MK60 modules (`CMFRCTL.EPEE == 1`, e.g., 256 KB / 4 KB SRAM `862.3` and 512 KB / 6 KB SRAM `817.3` / `813.3`). Mask-ROM units (`1L93E` / `EPEE == 0`, e.g., `820.3` / `870.3`) are read-only and explicitly rejected by hardware gate checks.
 
 ---
@@ -176,19 +176,20 @@ Because E46 OBD pin 7 is shared across multiple ECUs (DME, EWS, IKE, LCM, IHKA, 
 Every MK60 variant (both 4 KB SRAM `862.3` and 6 KB SRAM `817.3`/`813.3`) uses the exact same `0x00400000..0x00400FFF` map once the SBL owns the CPU:
 
 ```text
-0x00400000..0x004000FF  ( 256 B)  Minimal SRAM VBR (1 KB aligned; vec[1..5] fault catcher)
-0x00400100..0x004008FF  (2048 B)  Bulk Data Staging Buffer (32 x 64-byte CMFR pages)
-0x00400900..0x00400EBF  (1472 B)  Resident SBL Engine (CAN + K-line + CRC32 + ASIC + CMFR)
-0x00400EC0..0x00400F3F  ( 128 B)  SBL State Struct (transport, counters, fault_pc/psr, LFSR)
-0x00400F40..0x00400FFF  ( 192 B)  Supervisor Stack (SP initialized to 0x00401000)
+0x00400000..0x004000FF  ( 256 B)  Minimal SRAM VBR (1 KB aligned; vec[0..15] fault catcher)
+0x00400100..0x004002FF  ( 512 B)  Bulk Data Staging Buffer (8 x 64-byte CMFR pages; also Stage 1 reloc slot)
+0x00400300..0x00400EFF  (3072 B)  Resident SBL Engine (Stage 2: CAN + K-line + CRC32 + ASIC + CMFR)
+0x00400F00..0x00400F5F  (  96 B)  SBL State Struct (r6 = 0x00400F00: transport, counters, fault_pc/psr, LFSR, 48 B scratch)
+0x00400F60..0x00400FFF  ( 160 B)  Supervisor Stack (SP initialized to 0x00401000)
 ```
 
 ### Stage 1 Takeover Loader (Transient OEM Mfg Entry Only)
-When entering from OEM mfg mode (before the Recovery Bootloader is installed, or for standalone bench ops), pre-takeover upper-SRAM code room on 4 KB `862.3` is 672 bytes (`0x00400C00..0x00400E9F`). Therefore transient entry uses two stages:
-1. **Stage 1 (~250 B):** Staged via existing `stage_routine_auto` (CAN loader on Gauge.S or K-line `0xA5 'U'` on K+DCAN). Masks `FE/IE`, moves `VBR = 0x00400000`, sets `SP = 0x00401000`, zeros all 4 KB SRAM outside itself (preventing hardware SRAM parity trips), starts Safety ASIC QSPI keep-alive, receives Stage 2 (~1.4 KB) into `0x00400900..0x00400EBF`, verifies CRC32, and jumps to Stage 2.
-2. **Stage 2 (~1,472 B):** Identical resident SBL engine that Layer 2 copies from the second-to-last flash block on cold boot.
+When entering from OEM mfg mode (before the Recovery Bootloader is installed, or for standalone bench ops), pre-takeover upper-SRAM code room on 4 KB `862.3` is 672 bytes (`0x00400C00..0x00400E9F`). Therefore transient entry uses two stages plus a 136-byte read-only LFSR scanner:
+1. **`LFSR_SCAN_STUB_ASM` (`136 B`):** Scans flash in fast 16 KB slices (`< 1 ms` per call) for the unique 8-byte Safety ASIC dual-LFSR opcode signature (`1271 1661 1276 1275`, verified unique across all 8 M-CORE dumps) and decodes `lrw r2` to auto-discover `(tok_addr, state_addr)` with zero hardcoded firmware tables.
+2. **Stage 1 (`574 B`, relocated body `506 B <= 508 B`):** Staged via `stage_routine_auto` (CAN loader in ~275 ms on Gauge.S, or K-line on K+DCAN). Captures live Safety ASIC `(tok, state)`, self-relocates via 16-bit halfword copy down to `0x00400100`, zeros all 4 KB SRAM (preventing SRAM parity trips), sets `VBR = 0x00400000` and `SP = 0x00401000`, starts Safety ASIC QSPI keep-alive (`0x06D0` = `6.976 ms`), streams Stage 2 directly into `0x00400300` in 256 B `sum16`-verified K-line chunks (~325 ms at 109,375 baud), verifies full-image `sum16`, and jumps straight to `0x00400300`.
+3. **Stage 2 (`~3,010 B <= 3,072 B`):** Identical resident SBL engine that Layer 2 copies from the second-to-last flash block on cold boot.
 
-*(Fault Catcher in SRAM `VBR`: `vec[1..5]` records `fault_pc = EPC`, `fault_psr = EPSR`, and returns cleanly to the command loop with `ERR_FAULT` so an unexpected bus fault reports diagnostic info instead of silently hanging.)*
+*(Fault Catcher in SRAM `VBR`: `vec[0..15]` records `fault_pc = EPC`, `fault_psr = EPSR`, resets `SP`, and `rte`s cleanly back to the command loop while keeping Safety ASIC keep-alive running — already proven live during Phase 2 bring-up!)*
 
 ---
 
@@ -206,7 +207,7 @@ Both CAN and K-line carry the **exact same command set and status codes**; only 
 | `0x04` | `CRC_BLOCK` | `block_idx(1)` | `crc32(4), parity_err_cnt(4)` | On-MCU IEEE CRC32 + even-parity scan of 32 KB block. Enables **block-diff flashing** and instant verification. |
 | `0x05` | `CHECK_FF` | `block_idx(1)` | `first_non_ff_off(4)` (`0xFFFFFFFF` = 100% clean) | Checks all 32,768 main bytes == `0xFF` **and** all 16,384 parity halfwords == `0x0001`. Mandatory pre-install gate. |
 | `0x06` | `ERASE_BLOCK` | `block_idx(1), flags(1), unlock(4)` | `pulses_main(2), pulses_par(2)` | Erases 32 KB main + paired 32 KB parity block (`SIE=0` hardcoded, ASIC fed every 7 ms). Guards Block 0 (`flags & 1`), last block (always refused), and second-to-last block (`unlock == UNLOCK_SELF_TOKEN`). |
-| `0x07` | `LOAD_BUF` | `offset(2), len(2), data...` | `buf_crc32(4)` | Streams up to 2,048 B into `0x00400100..0x004008FF`. |
+| `0x07` | `LOAD_BUF` | `offset(2), len(2), data...` | `buf_crc32(4)` | Streams up to `512 B` (`8 × 64 B` CMFR pages) into `0x00400100..0x004002FF` (`41 ms` over CAN, `55 ms` over 109.4k K-line). |
 | `0x08` | `PROG_BUF` | `flash_addr(4), len(2), exp_crc32(4), unlock(4)` | `pulses(4)` | Checks SRAM buffer CRC32 == `exp_crc32`, programs **parity array FIRST** (`popcount16(w) & 1`, 64 B page buffer) then **main array SECOND** (64 B page buffer) via continuous stepped pulse train to `last_margin_or == 0x00000000` (with in-loop `0x06D0` Safety ASIC kicks), then read-verifies every word (simultaneously live-testing hardware parity). |
 | `0x09` | `READ_MEM` | `addr(4), len(2)` (`len <= 256`) | `data...` | Small bounded reads (metadata, Block 0 header, diagnostics). |
 | `0x0A` | `REBOOT` | `mode(1)` | `status(1)` (ACK before reset) | `mode=0`: clean reset / jump to `vec[0]`; `mode=1`: jump directly to `sbl_base` (used by Stage 2 to launch pre-hook self-test!). |
@@ -215,7 +216,7 @@ Both CAN and K-line carry the **exact same command set and status codes**; only 
 - **500 kbps CAN (Gauge.S, dead-quiet `0x680..0x6CF` block — above E46/R50 PT-CAN `≤ 0x61F` and completely clear of `0x6F1`, MSS54/CSL `0x700..0x77F` telemetry, and OBD-II `0x7DF..0x7EF`):**
   - `0x6C0` (Host -> MK60 command frames, 1–8 B)
   - `0x6C1` (MK60 -> Host response/ACK frames, 1–8 B)
-  - `0x680..0x69F` (Bulk `LOAD_BUF` data bursts: 32 × 8 B = 256 B per burst; 8 bursts fill the 2 KB staging buffer in ~12 ms; CRC32 verified at end of burst with per-burst retry)
+  - `0x680..0x69F` (Bulk `LOAD_BUF` data bursts: 8 B frames paced in 4-frame groups to stay inside Gauge.S's 5-frame ESP32 TWAI TX queue; fills the `512 B` staging buffer in `~41 ms`, IEEE CRC32 verified at end of burst with per-burst retry)
 - **K-Line (K+DCAN cable or CAN fallback, half-duplex echo-aware):**
   - Frame: `[0x5A, cmd, len_lo, len_hi, payload..., crc16_hi, crc16_lo]`
   - Bulk `LOAD_BUF` chunked into 256-byte frames with per-chunk ACK/retry.
@@ -313,10 +314,13 @@ Block 0 is **never touched** until the Recovery Bootloader is already sitting in
 2. ✅ **Phase 1B (CMFR 64-byte Page Buffer on Bench `862.3`):** Single-shot continuous stepped programming to `last_margin_or == 0x00000000` proven on both `0x00EFFB00` parity (`28.46 ms`, `346` pulses) and `0x00EFFA00` main (`33.10 ms`, `439` pulses) with in-loop Safety ASIC QSPI kicks, 32/32 parity + 16/16 main bit-exact verification, clean Block 6 erase, and bit-exact 256 KB stock SHA-256 restoration.
 3. ✅ **On-Car `817.3` Hardening:** Verified `109,375 baud` K-line dump (`1,849 B/s`, `0` retries) and `0x680..0x69F` + `0x6C1` CAN dump (`49.89 s`, `0` retries, zero solenoid clicking, zero Sport LED flashing). *(Read-only `0x00EFFB20` & `817.3` shadow-row probes remain queued before 512 KB rollout.)*
 
-### Phase 2 — Transient SRAM SBL (Stage 1 + Stage 2) on Bench `862.3`
-1. Build Stage 1 (~250 B) + Stage 2 (~1.4 KB) SRAM SBL with uniform 4 KB map, K-line + 500 kbps CAN dual transport, `CRC_BLOCK`, `CHECK_FF`, `ERASE_BLOCK`, `LOAD_BUF`, `PROG_BUF`.
-2. Add host-side SBL client in `bench/core/` (`e46-mk60-tool`).
-3. Stress-test full 32 KB write + verify + erase cycle on bench `862.3`'s empty Block 6 (`0x030000`), over both CAN (Gauge.S) and K-line (K+DCAN mode), finishing with a bit-exact full-dump SHA-256 check.
+### Phase 2 — Transient SRAM SBL (Stage 1 + Stage 2) (**COMPLETE & PROVEN on Bench `862.3`**)
+1. ✅ Built `LFSR_SCAN_STUB_ASM` (`136 B`) + `STAGE1_ASM` (`574 B`) + `STAGE2_ASM` (`3,010 B`) + host SBL client in `bench/core/src/sbl.rs` and CLI commands (`sbl-ping`, `sbl-block-test`) in `bench/host/src/main.rs` (`47/47` unit tests pass).
+2. ✅ Verified read-only diagnostics (`sbl-ping`) over both K-line and 500 kbps CAN (`CAN_PROBE`, `PING × 2` advancing `+31` ASIC kicks in `210 ms`, `CRC_BLOCK(0) = 0x410E2249`, `CHECK_FF(6) = 0xFFFFFFFF`, `READ_MEM(0x200, 16) = "LOCK"`, `512 B` `LOAD_BUF` CRC32 match in `41 ms` CAN / `55 ms` K-line, `fault_pc == 0`).
+3. ✅ Stress-tested full 32 KB write + CRC/parity verify + erase (`sbl-block-test`) on bench `862.3` empty Block 6 over **both** transports:
+   - **500 kbps CAN:** programmed 32 KB in **`30.18 s`** (avg `270` par / `384` main pulses/page), `CRC_BLOCK(6) = 0x5D4BD69C` with **`parity_err = 0`**, `ERASE_BLOCK(6)` in **`1.58 s`** (`8` main / `8` par pulses), `CHECK_FF(6) = 0xFFFFFFFF`, `4,601` uninterrupted ASIC kicks, `fault_pc = 0`.
+   - **Pure K-line (`109,375 baud`):** programmed 32 KB in **`31.46 s`**, `CRC_BLOCK(6) = 0x5D4BD69C` with **`parity_err = 0`**, `ERASE_BLOCK(6)` in **`1.59 s`**, `CHECK_FF(6) = 0xFFFFFFFF`, `4,784` uninterrupted ASIC kicks, `fault_pc = 0`.
+4. ✅ Post-Phase-2 full 256 KB CAN dump (`19.60 s`, `0` retries) matched stock `862.3` SHA-256 (`99eb28bc...`) bit-for-bit.
 
 ### Phase 3 — Persistent Flash Recovery Bootloader, Self-Test, & Power-Loss Drill
 1. Add cold-boot entry, 150–200 ms two-way K-line knock (9600 8N1), pristine normal-boot handoff, and indefinite invalid-app recovery wait.

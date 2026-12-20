@@ -1,0 +1,3182 @@
+//! MK60 Transient SRAM SBL (Phase 2) & Shared Resident Engine (Phase 3).
+//!
+//! Implements the two-stage uniform 4 KB SRAM Secondary Bootloader (`0x00400000..0x00400FFF`)
+//! specified in `docs/mk60-bootloader-design.md`:
+//!
+//! ```text
+//! 0x00400000..0x004000FF  ( 256 B)  Minimal SRAM VBR (vec[0..15] -> fault catcher)
+//! 0x00400100..0x004002FF  ( 512 B)  Bulk Data Staging Buffer (8 x 64-byte CMFR pages)
+//!                                   (Also Stage 1 self-relocation target during bootstrap)
+//! 0x00400300..0x00400EFF  (3072 B)  Resident SBL Engine (Stage 2)
+//! 0x00400F00..0x00400F5F  (  96 B)  SBL State Struct (r6 = 0x00400F00)
+//! 0x00400F60..0x00400FFF  ( 160 B)  Supervisor Stack (SP = 0x00401000)
+//! ```
+
+use std::time::{Duration, Instant};
+
+use anyhow::{anyhow, bail, ensure, Result};
+
+use crate::bridge::{Bridge, LinkKind};
+use crate::masm;
+use crate::ops::{self, Event, Sink};
+use crate::proto;
+
+pub const SBL_VERSION: u16 = 0x0200;
+
+/// Uniform 4 KB SRAM constants.
+pub const SBL_BUF_ADDR: u32 = 0x0040_0100;
+pub const SBL_BUF_SIZE: usize = 512;
+pub const SBL_STAGE2_ADDR: u32 = 0x0040_0300;
+pub const SBL_STAGE2_MAX: usize = 3072;
+
+/// Explicit safety unlock tokens (must match Stage 2 assembly!).
+pub const UNLOCK_SELF_TOKEN: u32 = 0x5342_4C21; // "SBL!" (second-to-last block)
+pub const UNLOCK_BLK0_TOKEN: u32 = 0x424C_4B30; // "BLK0" (Block 0)
+
+/// Dead-quiet CAN IDs (verified collision-free on live E46 M3 PT-CAN).
+pub const CAN_ID_CMD: u16 = 0x6C0;
+pub const CAN_ID_RESP: u16 = 0x6C1;
+pub const CAN_ID_BULK_BASE: u16 = 0x680;
+
+/// Stage 2 opcodes (identical over K-line and CAN).
+pub const CMD_PING: u8 = 0x01;
+pub const CMD_SET_BAUD: u8 = 0x02;
+pub const CMD_CAN_PROBE: u8 = 0x03;
+pub const CMD_CRC_BLOCK: u8 = 0x04;
+pub const CMD_CHECK_FF: u8 = 0x05;
+pub const CMD_ERASE_BLOCK: u8 = 0x06;
+pub const CMD_LOAD_BUF: u8 = 0x07;
+pub const CMD_PROG_BUF: u8 = 0x08;
+pub const CMD_READ_MEM: u8 = 0x09;
+pub const CMD_REBOOT: u8 = 0x0A;
+
+/// Status codes returned by Stage 1 / Stage 2.
+pub const ST_OK: u8 = 0x00;
+pub const ST_ERR_UNKNOWN: u8 = 0x01;
+pub const ST_ERR_CRC: u8 = 0x02;
+pub const ST_ERR_BAD_ARG: u8 = 0x03;
+pub const ST_ERR_TIMEOUT: u8 = 0x04;
+pub const ST_ERR_NO_EPEE: u8 = 0x10;
+pub const ST_ERR_PROTECTED: u8 = 0x11;
+pub const ST_ERR_PROG: u8 = 0x12;
+pub const ST_ERR_VERIFY: u8 = 0x13;
+pub const ST_ERR_ERASE: u8 = 0x14;
+
+pub fn status_str(st: u8) -> &'static str {
+    match st {
+        ST_OK => "OK",
+        ST_ERR_UNKNOWN => "ERR_UNKNOWN",
+        ST_ERR_CRC => "ERR_CRC",
+        ST_ERR_BAD_ARG => "ERR_BAD_ARG",
+        ST_ERR_TIMEOUT => "ERR_TIMEOUT",
+        ST_ERR_NO_EPEE => "ERR_NO_EPEE (mask-ROM / non-flashable)",
+        ST_ERR_PROTECTED => "ERR_PROTECTED (block guard / unlock token)",
+        ST_ERR_PROG => "ERR_PROG (CMFR program margin did not converge)",
+        ST_ERR_VERIFY => "ERR_VERIFY (post-program readback mismatch)",
+        ST_ERR_ERASE => "ERR_ERASE (CMFR erase margin did not converge)",
+        _ => "ERR_OTHER",
+    }
+}
+
+/// Standard IEEE 802.3 CRC32 (matches Stage 2 bitwise implementation).
+pub fn ieee_crc32(data: &[u8]) -> u32 {
+    let mut crc: u32 = 0xFFFF_FFFF;
+    for &b in data {
+        crc ^= b as u32;
+        for _ in 0..8 {
+            if crc & 1 != 0 {
+                crc = (crc >> 1) ^ 0xEDB8_8320;
+            } else {
+                crc >>= 1;
+            }
+        }
+    }
+    !crc
+}
+
+/// Lightweight 16-bit additive checksum used by Stage 1 chunk & full-image verification.
+pub fn s1_sum16(data: &[u8]) -> u16 {
+    let mut s: u16 = 0;
+    for &b in data {
+        s = s.wrapping_add(b as u16);
+    }
+    s
+}
+
+// ============================================================================
+// Read-Only LFSR Address Discovery Stub (~156 B, runs once before Stage 1)
+// ============================================================================
+// Scans [arg0 .. arg1) (16 KB slice, < 1 ms << 7 ms Safety ASIC window!) for the
+// unique 8-byte Safety ASIC dual-LFSR signature `1271 1661 1276 1275` (4-byte aligned
+// across all 8 M-CORE MK60 dumps), decodes `lrw r2` at p-8, and writes
+// `(tok_addr, fn_addr)` to MBOX+0x18..0x1F with STATUS=0x55, COUNT=8.
+pub const LFSR_SCAN_STUB_ASM: &str = r#"
+subi   r0, 32
+subi   r0, 4
+st.w   r2, (r0, 32)
+.hword 0x0078               # stm r8-r15, (r0)
+mov    r10, r5
+addi   r10, 16              # MBOX+0x10 (STATUS/COUNT)
+mov    r6, r5
+addi   r6, 0x18             # DATA @ MBOX+0x18
+movi   r1, 0x55
+st.b   r1, (r10, 0)
+ld.w   r2, (r5, 0)          # start_addr
+ld.w   r3, (r5, 4)          # end_addr
+movi   r8, 0                # tok_addr = 0
+movi   r9, 0                # fn_addr = 0
+# Build r4 = 0x12711661, r7 = 0x12761275
+movi   r4, 0x12
+lsli   r4, 8
+movi   r1, 0x71
+or     r4, r1
+lsli   r4, 8
+movi   r1, 0x16
+or     r4, r1
+lsli   r4, 8
+movi   r1, 0x61
+or     r4, r1               # r4 = 0x12711661
+movi   r7, 0x12
+lsli   r7, 8
+movi   r1, 0x76
+or     r7, r1
+lsli   r7, 8
+movi   r1, 0x12
+or     r7, r1
+lsli   r7, 8
+movi   r1, 0x75
+or     r7, r1               # r7 = 0x12761275
+ls_loop:
+cmphs  r2, r3
+bt     ls_done
+ld.w   r1, (r2, 0)
+cmpne  r1, r4
+bt     ls_next
+ld.w   r1, (r2, 4)
+cmpne  r1, r7
+bt     ls_next
+subi   r2, 8                # pc of lrw r2
+mov    r9, r2
+ld.h   r1, (r2, 0)
+zextb  r1
+lsli   r1, 2
+addi   r2, 2
+bclri  r2, 0
+bclri  r2, 1
+addu   r2, r1
+ld.w   r8, (r2, 0)          # tok_addr
+br     ls_done
+ls_next:
+addi   r2, 4
+br     ls_loop
+ls_done:
+st.w   r8, (r6, 0)
+st.w   r9, (r6, 4)
+movi   r1, 8
+st.b   r1, (r10, 1)         # COUNT = 8
+.hword 0x0068               # ldm r8-r15, (r0)
+ld.w   r2, (r0, 32)
+addi   r0, 32
+addi   r0, 4
+jmp    r15
+"#;
+
+// ============================================================================
+// Stage 1 Takeover Loader (<= 672 B, self-relocates to 0x00400100, body <= 512 B)
+// ============================================================================
+//
+// Entry from OEM mfg mode O-exec (r5 = MBOX):
+//   MBOX+0x00 (arg0): toucan_base   (0x00FFFC80 or 0x007FFC80)
+//   MBOX+0x04 (arg1): flash_size    (0x00040000 or 0x00080000)
+//   MBOX+0x08 (arg2): sram_size     (0x00001000 or 0x00001800)
+//   MBOX+0x0C (arg3): lfsr_tok_addr (discovered by LFSR_SCAN_STUB_ASM)
+//
+// Wire protocol over SCI1 (at current negotiated baud, e.g. 109,375):
+//   1) Stage 1 sends ready banner: [0xA5, 'S', '1']
+//   2) Host sends chunks until full Stage 2 uploaded (dst starts at 0x00400300):
+//        Chunk: [0x5A, chunk_len_lo, chunk_len_hi, data[0..chunk_len], sum16_hi, sum16_lo]
+//        (sum16 = wrapping sum of data bytes; chunk_len <= 256)
+//        - If chunk_len > 0: Stage 1 writes data to dst; if sum16 matches, advances dst += chunk_len
+//          and replies [0xA5, 0x00]; on mismatch replies [0xA5, 0x02] without advancing dst (retry!).
+//        - If chunk_len == 0: finalizer! Host follows with [exp_img_sum16_hi, exp_img_sum16_lo] (2 B);
+//          Stage 1 sums all written bytes [0x00400300..dst); if match replies [0xA5, 0x00] and
+//          jumps to 0x00400300 (Stage 2)! On mismatch resets dst=0x00400300 and replies [0xA5, 0x02].
+pub const STAGE1_ASM: &str = r#"
+# Elevate to Supervisor mode & mask FE/IE permanently
+mfcr   r1, ss4
+mfcr   r1, psr
+btsti  r1, 31
+bt     s1_sup
+jmp    r15
+s1_sup:
+bclri  r1, 4
+bclri  r1, 6
+mtcr   r1, psr
+
+# Load args & capture live Safety ASIC (tok, state) BEFORE touching SRAM!
+ld.w   r8, (r5, 0)          # toucan_base
+ld.w   r9, (r5, 4)          # flash_size
+ld.w   r10, (r5, 8)         # sram_size
+ld.w   r11, (r5, 12)        # lfsr_tok_addr
+movi   r12, 0
+movi   r13, 0
+cmpnei r11, 0
+bf     s1_reloc
+ld.b   r12, (r11, 0)        # lfsr_tok
+ld.b   r13, (r11, 2)        # lfsr_state
+
+# ---- Self-relocate s1_body..end (<= 508 B) straight to 0x00400100 (halfword copy: 2-byte aligned ALWAYS!) ----
+s1_reloc:
+bsr    s1_pc
+s1_pc:
+mov    r2, r15              # +0  runtime s1_pc
+addi   r2, 30               # +2  src = s1_body (+30)
+bgeni  r3, 22               # +4  0x00400000
+bseti  r3, 8                # +6  dst = 0x00400100
+mov    r4, r3               # +8  save 0x00400100
+movi   r7, 127              # +10 127
+lsli   r7, 1                # +12 254 halfwords = 508 B (strictly inside uploaded Stage 1!)
+s1_cp:
+ld.h   r1, (r2, 0)          # +14
+st.h   r1, (r3, 0)          # +16
+addi   r2, 2                # +18
+addi   r3, 2                # +20
+subi   r7, 1                # +22
+cmpnei r7, 0                # +24
+bt     s1_cp                # +26
+jmp    r4                   # +28 -> 0x00400100 (s1_body!)
+
+s1_body:                    # +30 (now executing at 0x00400100!)
+bgeni  r0, 22
+bseti  r0, 12               # SP = 0x00401000
+
+# Zero 0x00400000..0x004000FF and 0x00400300..0x00400FFF (full 4 KB SRAM parity!)
+bgeni  r2, 22
+movi   r1, 0
+movi   r3, 64
+s1_z0:
+st.w   r1, (r2, 0)
+addi   r2, 4
+subi   r3, 1
+cmpnei r3, 0
+bt     s1_z0
+bgeni  r2, 22
+movi   r3, 3
+lsli   r3, 8
+or     r2, r3               # 0x00400300
+s1_z1:
+st.w   r1, (r2, 0)
+addi   r2, 4
+cmpne  r2, r0               # r0 == 0x00401000!
+bt     s1_z1
+
+# VBR = 0x00400000, State Struct @ r6 = 0x00400F00
+bgeni  r1, 22
+mtcr   r1, vbr
+bgeni  r6, 22
+movi   r1, 0x0F
+lsli   r1, 8
+or     r6, r1
+st.b   r12, (r6, 0)
+st.b   r13, (r6, 1)
+st.w   r8, (r6, 4)
+st.w   r9, (r6, 8)
+st.w   r10, (r6, 12)
+bmaski r1, 9
+lsli   r1, 15
+ld.w   r1, (r1, 0x10)
+st.w   r1, (r6, 20)         # last_kick_tcnt
+
+# r7 = 0x00FFFA00 (SCI1); set SCC1R1 = 0x000C, drain RX
+bmaski r7, 16
+lsli   r7, 8
+movi   r1, 5
+lsli   r1, 8
+subu   r7, r1
+movi   r1, 0x0C
+st.h   r1, (r7, 10)
+ld.h   r1, (r7, 12)
+ld.h   r1, (r7, 14)
+
+# Send 3-byte ready banner: [0xA5, 'S', '1']
+movi   r1, 0x53             # 'S'
+bsr    s1_rep               # sends [0xA5, 'S']
+movi   r1, 0x31             # '1'
+bsr    s1_tx
+
+# r8 = base (0x00400300), r9 = cur dst (starts at 0x00400300)
+bgeni  r8, 22
+movi   r1, 3
+lsli   r1, 8
+or     r8, r1               # r8 = 0x00400300
+s1_reset_dst:
+mov    r9, r8
+
+# ---- Stage 1 Sequential Chunk Loader ----
+s1_loop:
+bsr    s1_rx
+movi   r2, 0x5A
+cmpne  r1, r2
+bt     s1_loop
+# Read chunk_len (u16 LE) -> r11
+bsr    s1_rx
+mov    r11, r1
+bsr    s1_rx
+lsli   r1, 8
+or     r11, r1
+cmpnei r11, 0
+bf     s1_exec
+
+# Bound dst + chunk_len <= 0x00400F00 (r6)
+mov    r4, r9               # write ptr
+mov    r2, r9
+addu   r2, r11
+cmphs  r6, r2
+bf     s1_bad
+movi   r10, 0               # sum16 of chunk data
+s1_rx_d:
+bsr    s1_rx
+st.b   r1, (r4, 0)
+addu   r10, r1
+addi   r4, 1
+subi   r11, 1
+cmpnei r11, 0
+bt     s1_rx_d
+bsr    s1_rx_u16be          # r2 = exp_sum16
+zexth  r10
+cmpne  r10, r2
+bt     s1_bad
+mov    r9, r4               # commit dst += chunk_len!
+movi   r1, 0
+bsr    s1_rep
+br     s1_loop
+
+# Finalizer (chunk_len == 0): read 2-byte BE exp_img_sum16, sum [0x00400300..r9), verify & jump!
+s1_exec:
+bsr    s1_rx_u16be          # r2 = exp_img_sum16
+mov    r4, r8
+movi   r10, 0
+s1_fsum:
+cmphs  r4, r9
+bt     s1_fdone
+ld.b   r1, (r4, 0)
+addu   r10, r1
+addi   r4, 1
+br     s1_fsum
+s1_fdone:
+zexth  r10
+cmpne  r10, r2
+bt     s1_fbad
+movi   r1, 0
+bsr    s1_rep
+jmp    r8                   # JUMP TO STAGE 2 @ 0x00400300!
+
+s1_fbad:
+mov    r9, r8
+s1_bad:
+movi   r1, 2
+bsr    s1_rep
+br     s1_loop
+
+s1_rx_u16be:
+subi   r0, 4
+st.w   r15, (r0, 0)
+bsr    s1_rx
+mov    r2, r1
+lsli   r2, 8
+bsr    s1_rx
+or     r2, r1
+ld.w   r15, (r0, 0)
+addi   r0, 4
+jmp    r15
+
+# s1_rep: sends [0xA5, r1].
+s1_rep:
+subi   r0, 8
+st.w   r15, (r0, 0)
+st.w   r1, (r0, 4)
+movi   r1, 0x52
+lsli   r1, 1
+addi   r1, 1                # 0xA5
+bsr    s1_tx
+ld.w   r1, (r0, 4)
+bsr    s1_tx
+ld.w   r15, (r0, 0)
+addi   r0, 8
+jmp    r15
+
+s1_rx:
+subi   r0, 4
+st.w   r15, (r0, 0)
+s1_rx_w:
+bsr    s1_kick_due
+ld.h   r1, (r7, 12)
+btsti  r1, 6
+bf     s1_rx_w
+ld.h   r1, (r7, 14)
+zextb  r1
+ld.w   r15, (r0, 0)
+addi   r0, 4
+jmp    r15
+
+s1_tx:
+subi   r0, 8
+st.w   r15, (r0, 0)
+st.w   r2, (r0, 4)
+mov    r2, r1
+s1_tx_w1:
+bsr    s1_kick_due
+ld.h   r1, (r7, 12)
+btsti  r1, 8
+bf     s1_tx_w1
+st.h   r2, (r7, 14)
+s1_tx_w2:
+bsr    s1_kick_due
+ld.h   r1, (r7, 12)
+btsti  r1, 7
+bf     s1_tx_w2
+movi   r2, 32
+s1_tx_ec:
+ld.h   r1, (r7, 12)
+btsti  r1, 6
+bt     s1_tx_dr
+subi   r2, 1
+cmpnei r2, 0
+bt     s1_tx_ec
+br     s1_tx_dn
+s1_tx_dr:
+ld.h   r1, (r7, 14)
+s1_tx_dn:
+ld.w   r2, (r0, 4)
+ld.w   r15, (r0, 0)
+addi   r0, 8
+jmp    r15
+
+# s1_kick_due: GPT 0x06D0 (6.976 ms) Safety ASIC LFSR + QSPI CS0 kick. Clobbers r1 only.
+s1_kick_due:
+subi   r0, 24
+.hword 0x007A
+bmaski r10, 9
+lsli   r10, 15
+ld.w   r11, (r10, 0x10)
+mov    r1, r11
+ld.w   r12, (r6, 20)
+subu   r1, r12
+zexth  r1
+movi   r12, 0x6D
+lsli   r12, 4
+cmphs  r1, r12
+bf     s1_kd_ret
+st.w   r11, (r6, 20)
+ld.w   r1, (r6, 16)
+addi   r1, 1
+st.w   r1, (r6, 16)
+ld.b   r11, (r6, 0)
+ld.b   r12, (r6, 1)
+movi   r1, 0x77
+mov    r13, r11
+and    r13, r1
+lsli   r13, 1
+mov    r15, r11
+lsri   r15, 1
+xor    r15, r11
+mov    r14, r15
+lsri   r14, 2
+movi   r1, 0x10
+and    r14, r1
+or     r13, r14
+mov    r14, r12
+lsri   r14, 4
+xor    r14, r15
+movi   r1, 1
+and    r14, r1
+or     r13, r14
+bclri  r12, 4
+btsti  r11, 3
+bf     s1_ka_st
+bseti  r12, 4
+s1_ka_st:
+st.b   r13, (r6, 0)
+st.b   r12, (r6, 1)
+bmaski r11, 16
+lsli   r11, 8
+mov    r12, r11
+bclri  r12, 20
+addi   r12, 0x20
+addi   r12, 1
+movi   r1, 4
+lsli   r1, 8
+subu   r11, r1
+mov    r10, r11
+movi   r1, 0x74
+lsli   r1, 1
+subu   r10, r1
+movi   r1, 0
+st.h   r1, (r10, 4)
+mov    r14, r11
+addi   r14, 32
+mov    r15, r14
+addi   r15, 32
+st.b   r1, (r15, 0)
+ld.b   r1, (r12, 0)
+bclri  r1, 0
+st.b   r1, (r12, 0)
+movi   r15, 0
+s1_ka_tx:
+movi   r1, 0
+st.b   r1, (r10, 7)
+cmpnei r15, 0
+bf     s1_ka_b0
+mov    r1, r13
+s1_ka_b0:
+st.h   r1, (r14, 0)
+ld.h   r1, (r10, 2)
+bseti  r1, 15
+st.h   r1, (r10, 2)
+s1_ka_w:
+ld.b   r1, (r10, 7)
+btsti  r1, 7
+bf     s1_ka_w
+ld.h   r1, (r10, 2)
+bclri  r1, 15
+st.h   r1, (r10, 2)
+ld.h   r1, (r11, 0)
+addi   r15, 1
+cmplti r15, 2
+bt     s1_ka_tx
+ld.b   r1, (r12, 0)
+bseti  r1, 0
+st.b   r1, (r12, 0)
+s1_kd_ret:
+.hword 0x006A
+addi   r0, 24
+jmp    r15
+"#;
+
+// ============================================================================
+// Stage 2 Resident SBL Engine (<= 3072 B, executes at 0x00400300..0x00400EFF)
+// ============================================================================
+// Bulk staging buffer: 0x00400100..0x004002FF (512 B = 8 x 64-byte CMFR pages).
+// State Struct @ r6 = 0x00400F00 (96 B), Stack SP = 0x00401000 (160 B).
+pub const STAGE2_ASM: &str = r#"
+# ---- Entry @ 0x00400300 ----
+bgeni  r0, 22
+bseti  r0, 12               # SP = 0x00401000
+bgeni  r6, 22
+movi   r1, 0x0F
+lsli   r1, 8
+or     r6, r1               # r6 = 0x00400F00
+bmaski r7, 16
+lsli   r7, 8
+movi   r1, 5
+lsli   r1, 8
+subu   r7, r1               # r7 = 0x00FFFA00 (SCI1)
+
+# Zero 0x00400100..0x004002FF (512 B staging buffer — wipes Stage 1 cleanly!)
+bgeni  r2, 22
+bseti  r2, 8                # 0x00400100
+bgeni  r3, 7                # 128 words = 512 B
+movi   r1, 0
+s2_zbuf:
+st.w   r1, (r2, 0)
+addi   r2, 4
+subi   r3, 1
+cmpnei r3, 0
+bt     s2_zbuf
+
+# Install SRAM VBR fault catcher: vec[0..15] @ 0x00400000 -> s2_fault_handler
+bsr    s2_get_fh
+s2_fault_handler:
+bgeni  r6, 22
+movi   r1, 0x0F
+lsli   r1, 8
+or     r6, r1
+mfcr   r1, epc
+st.w   r1, (r6, 0x18)
+mfcr   r1, epsr
+st.w   r1, (r6, 0x1C)
+ld.w   r1, (r6, 0x20)
+mtcr   r1, epc
+bgeni  r1, 31
+mtcr   r1, epsr
+bgeni  r0, 22
+bseti  r0, 12
+.hword 0x0002               # rte -> s2_cmd_loop!
+
+s2_get_fh:
+mov    r2, r15
+bgeni  r3, 22
+movi   r4, 16
+s2_fill_vbr:
+st.w   r2, (r3, 0)
+addi   r3, 4
+subi   r4, 1
+cmpnei r4, 0
+bt     s2_fill_vbr
+bgeni  r1, 22
+mtcr   r1, vbr
+br     s2_init_cl
+
+# ==================== 0x01 PING ====================
+cmd_ping:
+bsr    set_r4_pay
+movi   r1, 2
+lsli   r1, 8                # 0x0200
+st.h   r1, (r4, 0)
+bmaski r2, 16
+lsli   r2, 8
+bclri  r2, 20               # 0x00EFFF00
+ld.h   r1, (r2, 6)          # CIR @ 0x00EFFF06
+st.h   r1, (r4, 2)
+ld.w   r1, (r6, 8)
+lsri   r1, 10
+st.h   r1, (r4, 4)          # flash_kb
+ld.w   r1, (r6, 12)
+lsri   r1, 10
+st.h   r1, (r4, 6)          # sram_kb
+movi   r1, 5
+lsli   r1, 8
+subu   r2, r1               # 0x00EFFA00
+ld.w   r1, (r2, 8)
+lsri   r1, 5
+movi   r3, 1
+and    r1, r3
+st.b   r1, (r4, 8)          # epee
+ld.b   r1, (r6, 2)
+st.b   r1, (r4, 9)          # transport
+ld.w   r1, (r6, 16)         # asic_kicks
+st.h   r1, (r4, 12)
+lsri   r1, 16
+st.h   r1, (r4, 10)
+ld.w   r1, (r6, 24)         # fault_pc
+st.h   r1, (r4, 16)
+lsri   r1, 16
+st.h   r1, (r4, 14)
+movi   r3, 18
+br     s2_reply_ok
+
+# ==================== 0x02 SET_BAUD ====================
+cmd_set_baud:
+cmpnei r9, 2
+bt     s2_bad_arg
+ld.b   r10, (r4, 0)
+lsli   r10, 8
+ld.b   r1, (r4, 1)
+or     r10, r1
+cmpnei r10, 0
+bf     s2_bad_arg
+ld.h   r11, (r7, 8)
+movi   r2, 0
+movi   r3, 0
+bsr    s2_send_reply
+sb_tc:
+bsr    kick_asic_due
+ld.h   r1, (r7, 12)
+btsti  r1, 7
+bf     sb_tc
+st.h   r10, (r7, 8)
+ld.h   r1, (r7, 12)
+ld.h   r1, (r7, 14)
+bmaski r2, 9
+lsli   r2, 15
+ld.w   r12, (r2, 0x10)
+movi   r13, 0x61
+lsli   r13, 9               # ~198 ms
+sb_wait:
+bsr    kick_asic_due
+ld.h   r1, (r7, 12)
+btsti  r1, 6
+bt     sb_got
+ld.w   r1, (r2, 0x10)
+subu   r1, r12
+zexth  r1
+cmphs  r1, r13
+bf     sb_wait
+sb_rev:
+st.h   r11, (r7, 8)
+ld.h   r1, (r7, 12)
+ld.h   r1, (r7, 14)
+br     s2_cmd_loop
+sb_got:
+ld.h   r1, (r7, 14)
+zextb  r1
+movi   r3, 0x55
+cmpne  r1, r3
+bt     sb_rev
+movi   r1, 0x55
+lsli   r1, 1                # 0xAA
+bsr    sci_tx_byte
+br     s2_cmd_loop
+
+# ==================== 0x03 CAN_PROBE ====================
+cmd_can_probe:
+cmpnei r9, 2
+bt     s2_bad_arg
+ld.b   r10, (r4, 0)
+lsli   r10, 8
+ld.b   r1, (r4, 1)
+or     r10, r1
+movi   r1, 125
+lsli   r1, 1                # 250 ms cap
+cmphs  r1, r10
+bt     cp_tok
+mov    r10, r1
+cp_tok:
+lsli   r10, 8               # ~ms * 256 ticks
+bsr    can_init_500k
+# Send 0x6C1 probe ['P','R','O','B'] (4 B)
+bsr    set_r4_pay
+movi   r1, 0x50
+st.b   r1, (r4, 0)
+movi   r1, 0x52
+st.b   r1, (r4, 1)
+movi   r1, 0x4F
+st.b   r1, (r4, 2)
+movi   r1, 0x42
+st.b   r1, (r4, 3)
+movi   r3, 4
+bsr    can_tx_6c1
+cmpnei r1, 0
+bt     cp_fail
+movi   r1, 0x6C
+lsli   r1, 9
+bsr    can_arm_mb15
+bmaski r2, 9
+lsli   r2, 15
+ld.w   r12, (r2, 0x10)
+cp_wait:
+bsr    kick_asic_due
+bsr    can_poll_mb15
+cmpnei r1, 0
+bt     cp_got
+ld.w   r1, (r2, 0x10)
+subu   r1, r12
+zexth  r1
+cmphs  r1, r10
+bf     cp_wait
+cp_fail:
+movi   r1, 0
+st.b   r1, (r6, 2)
+st.b   r1, (r4, 0)
+movi   r3, 1
+br     s2_reply_ok
+cp_got:
+ld.b   r1, (r4, 0)
+movi   r3, 0x41
+cmpne  r1, r3
+bt     cp_wait
+ld.b   r1, (r4, 1)
+movi   r3, 0x43
+cmpne  r1, r3
+bt     cp_wait
+ld.b   r1, (r4, 2)
+movi   r3, 0x4B
+cmpne  r1, r3
+bt     cp_wait
+movi   r1, 1
+st.b   r1, (r6, 2)
+st.b   r1, (r4, 0)
+movi   r3, 1
+br     s2_reply_ok
+
+# ==================== 0x04 CRC_BLOCK ====================
+cmd_crc_block:
+cmpnei r9, 1
+bt     s2_bad_arg
+ld.b   r3, (r4, 0)
+ld.w   r1, (r6, 8)
+lsri   r1, 15
+cmphs  r3, r1
+bt     s2_bad_arg
+lsli   r3, 15
+mov    r5, r3
+bseti  r5, 20
+bgeni  r9, 14               # 16,384 halfwords
+bmaski r10, 31
+lsli   r10, 1
+addi   r10, 1
+movi   r11, 0
+bsr    load_crc32_poly
+cb_loop:
+bsr    kick_asic_due
+ld.h   r13, (r3, 0)
+mov    r1, r13
+lsri   r1, 8
+bsr    crc32_step
+mov    r1, r13
+zextb  r1
+bsr    crc32_step
+mov    r1, r13
+bsr    par16
+ld.h   r2, (r5, 0)
+movi   r14, 1
+and    r2, r14
+cmpne  r1, r2
+bf     cb_pok
+addi   r11, 1
+cb_pok:
+addi   r3, 2
+addi   r5, 2
+subi   r9, 1
+cmpnei r9, 0
+bt     cb_loop
+not    r10
+bsr    set_r4_pay
+st.w   r10, (r4, 0)
+st.w   r11, (r4, 4)
+movi   r3, 8
+br     s2_reply_ok
+
+# ==================== 0x05 CHECK_FF ====================
+cmd_check_ff:
+cmpnei r9, 1
+bt     s2_bad_arg
+ld.b   r3, (r4, 0)
+ld.w   r1, (r6, 8)
+lsri   r1, 15
+cmphs  r3, r1
+bt     s2_bad_arg
+lsli   r3, 15
+mov    r5, r3
+bseti  r5, 20
+bgeni  r9, 14
+movi   r10, 0
+bmaski r11, 16
+cf_loop:
+bsr    kick_asic_due
+ld.h   r1, (r3, 0)
+cmpne  r1, r11
+bt     cf_found
+ld.h   r1, (r5, 0)
+movi   r2, 1
+and    r1, r2
+cmpnei r1, 1
+bt     cf_found
+addi   r3, 2
+addi   r5, 2
+addi   r10, 2
+subi   r9, 1
+cmpnei r9, 0
+bt     cf_loop
+bmaski r10, 31
+lsli   r10, 1
+addi   r10, 1
+cf_found:
+bsr    set_r4_pay
+st.w   r10, (r4, 0)
+movi   r3, 4
+br     s2_reply_ok
+
+# ==================== 0x07 LOAD_BUF ====================
+cmd_load_buf:
+ld.b   r1, (r6, 2)
+cmpnei r1, 0
+bt     lb_can
+ld.w   r10, (r6, 0x2C)      # off
+ld.w   r11, (r6, 0x28)      # data_len
+br     lb_crc
+lb_can:
+cmpnei r9, 4
+bt     s2_bad_arg
+ld.b   r10, (r4, 0)
+ld.b   r1, (r4, 1)
+lsli   r1, 8
+or     r10, r1
+ld.b   r11, (r4, 2)
+ld.b   r1, (r4, 3)
+lsli   r1, 8
+or     r11, r1
+mov    r1, r10
+addu   r1, r11
+bgeni  r2, 9                # 512 = SBL_BUF_SIZE
+cmphs  r2, r1
+bf     s2_bad_arg
+cmpnei r11, 0
+bf     lb_crc
+movi   r2, 0
+movi   r3, 0
+bsr    s2_send_reply
+bgeni  r3, 22
+bseti  r3, 8
+addu   r3, r10
+mov    r5, r3
+addu   r5, r11
+movi   r12, 0x68
+lsli   r12, 9               # 0x680 << 5
+lb_can_next:
+cmphs  r3, r5
+bt     lb_crc
+mov    r1, r12
+bsr    can_arm_mb15
+bmaski r2, 9
+lsli   r2, 15
+ld.w   r13, (r2, 0x10)
+movi   r14, 0x61
+lsli   r14, 9
+lb_can_w:
+bsr    kick_asic_due
+bsr    can_poll_mb15
+cmpnei r1, 0
+bt     lb_can_got
+ld.w   r1, (r2, 0x10)
+subu   r1, r13
+zexth  r1
+cmphs  r1, r14
+bf     lb_can_w
+movi   r2, 4
+br     s2_reply_err
+lb_can_got:
+bsr    set_r4_pay
+movi   r14, 8
+lb_can_cp:
+cmphs  r3, r5
+bt     lb_can_adv
+ld.b   r1, (r4, 0)
+st.b   r1, (r3, 0)
+addi   r4, 1
+addi   r3, 1
+subi   r14, 1
+cmpnei r14, 0
+bt     lb_can_cp
+lb_can_adv:
+addi   r12, 32
+bclri  r12, 10
+br     lb_can_next
+lb_crc:
+bgeni  r3, 22
+bseti  r3, 8
+addu   r3, r10
+mov    r5, r11
+bsr    crc32_buf
+bsr    set_r4_pay
+st.w   r10, (r4, 0)
+movi   r3, 4
+br     s2_reply_ok
+
+# ==================== 0x09 READ_MEM ====================
+cmd_read_mem:
+cmpnei r9, 6
+bt     s2_bad_arg
+bsr    read_be32_r4
+mov    r3, r1
+ld.b   r5, (r4, 4)
+lsli   r5, 8
+ld.b   r1, (r4, 5)
+or     r5, r1
+bgeni  r1, 8                # 256
+cmphs  r1, r5
+bf     s2_bad_arg
+bgeni  r4, 22
+bseti  r4, 8                # 0x00400100
+mov    r10, r4
+mov    r11, r5
+mov    r1, r3
+or     r1, r5
+btsti  r1, 0
+bt     rm_byte
+rm_hw:
+cmpnei r11, 0
+bf     rm_done
+ld.h   r1, (r3, 0)
+st.h   r1, (r10, 0)
+addi   r3, 2
+addi   r10, 2
+subi   r11, 2
+br     rm_hw
+rm_byte:
+cmpnei r11, 0
+bf     rm_done
+ld.b   r1, (r3, 0)
+st.b   r1, (r10, 0)
+addi   r3, 1
+addi   r10, 1
+subi   r11, 1
+br     rm_byte
+rm_done:
+mov    r3, r5
+br     s2_reply_ok
+
+# ==================== 0x0A REBOOT ====================
+cmd_reboot:
+cmpnei r9, 1
+bt     s2_bad_arg
+ld.b   r10, (r4, 0)
+movi   r2, 0
+movi   r3, 0
+bsr    s2_send_reply
+rb_tc:
+ld.h   r1, (r7, 12)
+btsti  r1, 7
+bf     rb_tc
+movi   r1, 0
+st.h   r1, (r7, 10)
+movi   r1, 4
+st.h   r1, (r7, 8)
+ld.h   r1, (r7, 12)
+ld.h   r1, (r7, 14)
+cmpnei r10, 0
+bt     rb_sbl
+movi   r1, 0
+ld.w   r2, (r1, 0)
+jmp    r2
+rb_sbl:
+ld.w   r2, (r6, 8)
+bgeni  r1, 16
+subu   r2, r1
+jmp    r2
+
+s2_bad_arg:
+movi   r2, 3
+s2_reply_err:
+movi   r3, 0
+bsr    s2_send_reply
+br     s2_cmd_loop
+s2_reply_ok:
+movi   r2, 0
+bsr    s2_send_reply
+br     s2_cmd_loop
+
+# ==================== MAIN COMMAND LOOP (MIDDLE OF IMAGE) ====================
+s2_init_cl:
+bsr    s2_get_cl
+s2_cmd_loop:
+bgeni  r0, 22
+bseti  r0, 12
+bgeni  r6, 22
+movi   r1, 0x0F
+lsli   r1, 8
+or     r6, r1
+bmaski r7, 16
+lsli   r7, 8
+movi   r1, 5
+lsli   r1, 8
+subu   r7, r1
+bsr    s2_recv_cmd
+cmpnei r8, 0
+bf     s2_cmd_loop
+cmpnei r8, 1
+bf     cmd_ping
+cmpnei r8, 2
+bf     cmd_set_baud
+cmpnei r8, 3
+bf     cmd_can_probe
+cmpnei r8, 4
+bf     cmd_crc_block
+cmpnei r8, 5
+bf     cmd_check_ff
+cmpnei r8, 6
+bf     cmd_erase_block
+cmpnei r8, 7
+bf     cmd_load_buf
+cmpnei r8, 8
+bf     cmd_prog_buf
+cmpnei r8, 9
+bf     cmd_read_mem
+cmpnei r8, 10
+bf     cmd_reboot
+movi   r2, 1
+br     s2_reply_err
+
+s2_get_cl:
+st.w   r15, (r6, 0x20)
+br     s2_cmd_loop
+
+# ==================== SHARED HELPERS ====================
+
+set_r4_pay:
+mov    r4, r6
+addi   r4, 32
+addi   r4, 16               # 0x00400F30
+jmp    r15
+
+read_be32_r4:
+ld.b   r1, (r4, 0)
+lsli   r1, 8
+ld.b   r2, (r4, 1)
+or     r1, r2
+lsli   r1, 8
+ld.b   r2, (r4, 2)
+or     r1, r2
+lsli   r1, 8
+ld.b   r2, (r4, 3)
+or     r1, r2
+jmp    r15
+
+load_crc32_poly:
+movi   r12, 0x76
+lsli   r12, 1
+addi   r12, 1
+lsli   r12, 8
+movi   r1, 0x5C
+lsli   r1, 1
+or     r12, r1
+lsli   r12, 8
+movi   r1, 0x41
+lsli   r1, 1
+addi   r1, 1
+or     r12, r1
+lsli   r12, 8
+addi   r12, 0x20
+jmp    r15
+
+crc32_step:
+xor    r10, r1
+movi   r2, 8
+c32s_l:
+btsti  r10, 0
+lsri   r10, 1
+bf     c32s_n
+xor    r10, r12
+c32s_n:
+subi   r2, 1
+cmpnei r2, 0
+bt     c32s_l
+jmp    r15
+
+crc32_buf:
+subi   r0, 16
+st.w   r15, (r0, 0)
+st.w   r3, (r0, 4)
+st.w   r5, (r0, 8)
+st.w   r12, (r0, 12)
+bsr    load_crc32_poly
+bmaski r10, 31
+lsli   r10, 1
+addi   r10, 1
+c32b_l:
+cmpnei r5, 0
+bf     c32b_done
+bsr    kick_asic_due
+ld.b   r1, (r3, 0)
+bsr    crc32_step
+addi   r3, 1
+subi   r5, 1
+br     c32b_l
+c32b_done:
+not    r10
+ld.w   r12, (r0, 12)
+ld.w   r5, (r0, 8)
+ld.w   r3, (r0, 4)
+ld.w   r15, (r0, 0)
+addi   r0, 16
+jmp    r15
+
+par16:
+mov    r2, r1
+lsri   r2, 8
+xor    r1, r2
+mov    r2, r1
+lsri   r2, 4
+xor    r1, r2
+mov    r2, r1
+lsri   r2, 2
+xor    r1, r2
+mov    r2, r1
+lsri   r2, 1
+xor    r1, r2
+movi   r2, 1
+and    r1, r2
+jmp    r15
+
+kick_asic_due:
+subi   r0, 24
+.hword 0x007A
+bmaski r10, 9
+lsli   r10, 15
+ld.w   r11, (r10, 0x10)
+mov    r1, r11
+ld.w   r12, (r6, 20)
+subu   r1, r12
+zexth  r1
+movi   r12, 0x6D
+lsli   r12, 4
+cmphs  r1, r12
+bf     ka_ret
+st.w   r11, (r6, 20)
+ld.w   r1, (r6, 16)
+addi   r1, 1
+st.w   r1, (r6, 16)
+ld.b   r11, (r6, 0)
+ld.b   r12, (r6, 1)
+movi   r1, 0x77
+mov    r13, r11
+and    r13, r1
+lsli   r13, 1
+mov    r15, r11
+lsri   r15, 1
+xor    r15, r11
+mov    r14, r15
+lsri   r14, 2
+movi   r1, 0x10
+and    r14, r1
+or     r13, r14
+mov    r14, r12
+lsri   r14, 4
+xor    r14, r15
+movi   r1, 1
+and    r14, r1
+or     r13, r14
+bclri  r12, 4
+btsti  r11, 3
+bf     ka_st
+bseti  r12, 4
+ka_st:
+st.b   r13, (r6, 0)
+st.b   r12, (r6, 1)
+bmaski r11, 16
+lsli   r11, 8
+mov    r12, r11
+bclri  r12, 20
+addi   r12, 0x20
+addi   r12, 1
+movi   r1, 4
+lsli   r1, 8
+subu   r11, r1
+mov    r10, r11
+movi   r1, 0x74
+lsli   r1, 1
+subu   r10, r1
+movi   r1, 0
+st.h   r1, (r10, 4)
+mov    r14, r11
+addi   r14, 32
+mov    r15, r14
+addi   r15, 32
+st.b   r1, (r15, 0)
+ld.b   r1, (r12, 0)
+bclri  r1, 0
+st.b   r1, (r12, 0)
+movi   r15, 0
+ka_tx:
+movi   r1, 0
+st.b   r1, (r10, 7)
+cmpnei r15, 0
+bf     ka_b0
+mov    r1, r13
+ka_b0:
+st.h   r1, (r14, 0)
+ld.h   r1, (r10, 2)
+bseti  r1, 15
+st.h   r1, (r10, 2)
+ka_w:
+ld.b   r1, (r10, 7)
+btsti  r1, 7
+bf     ka_w
+ld.h   r1, (r10, 2)
+bclri  r1, 15
+st.h   r1, (r10, 2)
+ld.h   r1, (r11, 0)
+addi   r15, 1
+cmplti r15, 2
+bt     ka_tx
+ld.b   r1, (r12, 0)
+bseti  r1, 0
+st.b   r1, (r12, 0)
+ka_ret:
+.hword 0x006A
+addi   r0, 24
+jmp    r15
+
+sci_rx_byte:
+subi   r0, 4
+st.w   r15, (r0, 0)
+srx_w:
+bsr    kick_asic_due
+ld.h   r1, (r7, 12)
+btsti  r1, 6
+bf     srx_w
+ld.h   r1, (r7, 14)
+zextb  r1
+ld.w   r15, (r0, 0)
+addi   r0, 4
+jmp    r15
+
+sci_tx_byte:
+subi   r0, 8
+st.w   r15, (r0, 0)
+st.w   r2, (r0, 4)
+mov    r2, r1
+stx_w1:
+bsr    kick_asic_due
+ld.h   r1, (r7, 12)
+btsti  r1, 8
+bf     stx_w1
+st.h   r2, (r7, 14)
+stx_w2:
+bsr    kick_asic_due
+ld.h   r1, (r7, 12)
+btsti  r1, 7
+bf     stx_w2
+movi   r2, 64
+stx_ec:
+ld.h   r1, (r7, 12)
+btsti  r1, 6
+bt     stx_dr
+subi   r2, 1
+cmpnei r2, 0
+bt     stx_ec
+br     stx_dn
+stx_dr:
+ld.h   r1, (r7, 14)
+stx_dn:
+ld.w   r2, (r0, 4)
+ld.w   r15, (r0, 0)
+addi   r0, 8
+jmp    r15
+
+crc16_upd:
+subi   r0, 12
+st.w   r1, (r0, 0)
+st.w   r2, (r0, 4)
+st.w   r3, (r0, 8)
+lsli   r1, 8
+xor    r10, r1
+movi   r2, 8
+movi   r3, 0x10
+lsli   r3, 8
+addi   r3, 32
+addi   r3, 1
+c16_l:
+btsti  r10, 15
+lsli   r10, 1
+bf     c16_n
+xor    r10, r3
+c16_n:
+subi   r2, 1
+cmpnei r2, 0
+bt     c16_l
+zexth  r10
+ld.w   r3, (r0, 8)
+ld.w   r2, (r0, 4)
+ld.w   r1, (r0, 0)
+addi   r0, 12
+jmp    r15
+
+# ---- TouCAN Low-Level ----
+can_init_500k:
+subi   r0, 8
+st.w   r15, (r0, 0)
+st.w   r3, (r0, 4)
+ld.w   r3, (r6, 4)
+movi   r1, 0x50
+lsli   r1, 8
+st.h   r1, (r3, 0)
+ci_frz:
+bsr    kick_asic_due
+ld.h   r1, (r3, 0)
+btsti  r1, 11
+bf     ci_frz
+movi   r1, 0x12
+st.b   r1, (r3, 7)
+movi   r1, 0x03
+st.b   r1, (r3, 8)
+movi   r1, 0x24
+st.b   r1, (r3, 9)
+# Exact-match 11-bit standard ID on RX15MASK (+0x18 = 0xFFE0, +0x1A = 0x0000) — MUST be 16-bit st.h!
+bmaski r1, 16               # 0xFFFF
+bclri  r1, 0
+bclri  r1, 1
+bclri  r1, 2
+bclri  r1, 3
+bclri  r1, 4                # 0xFFE0 (11-bit standard ID bits 15..5 only)
+st.h   r1, (r3, 0x18)
+movi   r1, 0
+st.h   r1, (r3, 0x1A)
+mov    r2, r3
+bgeni  r1, 7
+addu   r2, r1
+movi   r1, 0
+movi   r14, 16
+ci_mb:
+st.h   r1, (r2, 0)
+addi   r2, 16
+subi   r14, 1
+cmpnei r14, 0
+bt     ci_mb
+mov    r2, r3
+addi   r2, 32
+st.h   r1, (r2, 4)          # IFLAG = 0
+movi   r1, 0x40
+lsli   r1, 8
+st.h   r1, (r3, 0)
+ci_rdy:
+bsr    kick_asic_due
+ld.h   r1, (r3, 0)
+btsti  r1, 11
+bt     ci_rdy
+ld.w   r3, (r0, 4)
+ld.w   r15, (r0, 0)
+addi   r0, 8
+jmp    r15
+
+# can_tx_6c1: sends r3 bytes (1..8) from r4 (2-byte aligned!) on MB14 (0x6C1). r1=0 OK, 1 timeout.
+can_tx_6c1:
+subi   r0, 12
+st.w   r15, (r0, 0)
+st.w   r2, (r0, 4)
+st.w   r5, (r0, 8)
+ld.w   r5, (r6, 4)
+mov    r2, r5
+movi   r1, 0x16
+lsli   r1, 4
+addu   r2, r1               # MB14
+bgeni  r1, 7
+or     r1, r3
+st.h   r1, (r2, 0)
+movi   r1, 0x6C
+lsli   r1, 9
+addi   r1, 32
+st.h   r1, (r2, 2)
+movi   r1, 0
+st.h   r1, (r2, 4)
+ld.h   r1, (r4, 0)
+st.h   r1, (r2, 6)
+ld.h   r1, (r4, 2)
+st.h   r1, (r2, 8)
+ld.h   r1, (r4, 4)
+st.h   r1, (r2, 10)
+ld.h   r1, (r4, 6)
+st.h   r1, (r2, 12)
+movi   r1, 0x60
+lsli   r1, 1
+or     r1, r3
+st.h   r1, (r2, 0)
+bgeni  r14, 14
+ctx_w:
+bsr    kick_asic_due
+ld.h   r1, (r2, 0)
+btsti  r1, 6
+bf     ctx_ok
+subi   r14, 1
+cmpnei r14, 0
+bt     ctx_w
+bgeni  r1, 7
+st.h   r1, (r2, 0)
+movi   r1, 1
+br     ctx_ret
+ctx_ok:
+mov    r2, r5
+addi   r2, 32
+ld.h   r1, (r2, 4)
+bclri  r1, 14
+st.h   r1, (r2, 4)
+movi   r1, 0
+ctx_ret:
+ld.w   r5, (r0, 8)
+ld.w   r2, (r0, 4)
+ld.w   r15, (r0, 0)
+addi   r0, 12
+jmp    r15
+
+can_arm_mb15:
+ld.w   r2, (r6, 4)
+mov    r14, r2
+movi   r2, 0x17
+lsli   r2, 4
+addu   r2, r14
+movi   r14, 0
+st.h   r14, (r2, 0)
+st.h   r1, (r2, 2)
+st.h   r14, (r2, 4)
+movi   r1, 0x40
+st.h   r1, (r2, 0)
+ld.w   r14, (r6, 4)
+ld.h   r1, (r14, 0x0A)
+jmp    r15
+
+# can_poll_mb15: copies 8 B to r6+0x30 (2-byte aligned!) on RX. Returns r1=1 else 0.
+# Preserves r0, r2..r15 (clobbers r1 only).
+can_poll_mb15:
+subi   r0, 8
+st.w   r2, (r0, 0)
+st.w   r14, (r0, 4)
+ld.w   r14, (r6, 4)
+mov    r2, r14
+addi   r2, 32
+ld.h   r1, (r2, 4)
+btsti  r1, 15
+bt     cpm_got
+movi   r1, 0
+br     cpm_ret
+cpm_got:
+mov    r2, r14
+movi   r1, 0x17
+lsli   r1, 4
+addu   r2, r1
+cpm_busy:
+ld.h   r1, (r2, 0)
+btsti  r1, 4
+bt     cpm_busy
+addi   r14, 32
+ld.h   r1, (r14, 4)
+bclri  r1, 15
+st.h   r1, (r14, 4)
+mov    r1, r6
+addi   r1, 32
+addi   r1, 16               # 0x00400F30
+ld.h   r14, (r2, 6)
+st.h   r14, (r1, 0)
+ld.h   r14, (r2, 8)
+st.h   r14, (r1, 2)
+ld.h   r14, (r2, 10)
+st.h   r14, (r1, 4)
+ld.h   r14, (r2, 12)
+st.h   r14, (r1, 6)
+ld.w   r14, (r6, 4)
+ld.h   r1, (r14, 0x0A)
+movi   r1, 1
+cpm_ret:
+ld.w   r14, (r0, 4)
+ld.w   r2, (r0, 0)
+addi   r0, 8
+jmp    r15
+
+# ---- Unified Transport Frame RX (s2_recv_cmd) & TX (s2_send_reply) ----
+s2_recv_cmd:
+subi   r0, 4
+st.w   r15, (r0, 0)
+ld.b   r1, (r6, 2)
+cmpnei r1, 0
+bt     rc_can
+rc_kl_sync:
+bsr    sci_rx_byte
+movi   r2, 0x5A
+cmpne  r1, r2
+bt     rc_kl_sync
+bmaski r10, 16
+bsr    sci_rx_byte
+mov    r8, r1
+bsr    crc16_upd
+bsr    sci_rx_byte
+mov    r9, r1
+bsr    crc16_upd
+bsr    sci_rx_byte
+mov    r2, r1
+lsli   r2, 8
+or     r9, r2
+bsr    crc16_upd
+cmpnei r8, 7
+bt     rc_kl_small
+cmplti r9, 2
+bt     rc_kl_bad
+bsr    sci_rx_byte
+mov    r11, r1
+bsr    crc16_upd
+bsr    sci_rx_byte
+mov    r2, r1
+lsli   r2, 8
+or     r11, r2
+bsr    crc16_upd
+mov    r12, r9
+subi   r12, 2
+mov    r1, r11
+addu   r1, r12
+bgeni  r2, 9                # 512 = SBL_BUF_SIZE
+cmphs  r2, r1
+bf     rc_kl_bad
+st.w   r11, (r6, 0x2C)
+st.w   r12, (r6, 0x28)
+bgeni  r5, 22
+bseti  r5, 8
+addu   r5, r11
+mov    r11, r12
+br     rc_kl_pay
+rc_kl_small:
+movi   r1, 40
+cmphs  r1, r9
+bf     rc_kl_bad
+bsr    set_r4_pay
+mov    r5, r4
+mov    r11, r9
+rc_kl_pay:
+cmpnei r11, 0
+bf     rc_kl_crc
+bsr    sci_rx_byte
+st.b   r1, (r5, 0)
+bsr    crc16_upd
+addi   r5, 1
+subi   r11, 1
+br     rc_kl_pay
+rc_kl_crc:
+bsr    sci_rx_byte
+mov    r11, r1
+lsli   r11, 8
+bsr    sci_rx_byte
+or     r11, r1
+cmpne  r10, r11
+bf     rc_ret
+movi   r2, 2
+movi   r3, 0
+bsr    s2_send_reply
+rc_kl_bad:
+movi   r8, 0
+br     rc_ret
+
+# CAN RX on 0x6C0: always assembles payload at r6+0x38 (0x00400F38..0x00400F5F, 40 B)!
+rc_can:
+movi   r1, 0x6C
+lsli   r1, 9
+bsr    can_arm_mb15
+rc_can_w0:
+bsr    kick_asic_due
+bsr    can_poll_mb15
+cmpnei r1, 0
+bf     rc_can_w0
+bsr    set_r4_pay           # r4 = 0x00400F30 (raw 8 B CAN frame)
+ld.b   r1, (r4, 0)
+cmpnei r1, 0
+bt     rc_can
+ld.b   r8, (r4, 1)
+ld.b   r9, (r4, 2)
+ld.b   r1, (r4, 3)
+lsli   r1, 8
+or     r9, r1
+movi   r1, 40
+cmphs  r1, r9
+bf     rc_kl_bad
+ld.w   r1, (r4, 4)          # p0..p3
+st.w   r1, (r4, 8)          # -> r6+0x38
+movi   r10, 4
+movi   r11, 1
+rc_can_wN:
+cmphs  r10, r9
+bt     rc_can_done
+movi   r1, 0x6C
+lsli   r1, 9
+bsr    can_arm_mb15
+rc_can_pN:
+bsr    kick_asic_due
+bsr    can_poll_mb15
+cmpnei r1, 0
+bf     rc_can_pN
+ld.b   r1, (r4, 0)
+cmpne  r1, r11
+bt     rc_kl_bad
+mov    r5, r4
+addi   r5, 8
+addu   r5, r10
+movi   r12, 1
+rc_can_cN:
+cmphs  r10, r9
+bt     rc_can_done
+mov    r2, r4
+addu   r2, r12
+ld.b   r1, (r2, 0)
+st.b   r1, (r5, 0)
+addi   r5, 1
+addi   r10, 1
+addi   r12, 1
+cmplti r12, 8
+bt     rc_can_cN
+addi   r11, 1
+br     rc_can_wN
+rc_can_done:
+addi   r4, 8                # payload sits at r6+0x38
+rc_ret:
+ld.w   r15, (r0, 0)
+addi   r0, 4
+jmp    r15
+
+s2_send_reply:
+subi   r0, 12
+st.w   r15, (r0, 0)
+st.w   r10, (r0, 4)
+st.w   r11, (r0, 8)
+ld.b   r1, (r6, 2)
+cmpnei r1, 0
+bt     sr_can
+bmaski r10, 16
+movi   r1, 0x52
+lsli   r1, 1
+addi   r1, 1
+bsr    sci_tx_byte
+mov    r1, r2
+bsr    crc16_upd
+bsr    sci_tx_byte
+mov    r1, r3
+zextb  r1
+bsr    crc16_upd
+bsr    sci_tx_byte
+mov    r1, r3
+lsri   r1, 8
+bsr    crc16_upd
+bsr    sci_tx_byte
+sr_kl_p:
+cmpnei r3, 0
+bf     sr_kl_c
+ld.b   r1, (r4, 0)
+bsr    crc16_upd
+bsr    sci_tx_byte
+addi   r4, 1
+subi   r3, 1
+br     sr_kl_p
+sr_kl_c:
+mov    r1, r10
+lsri   r1, 8
+bsr    sci_tx_byte
+mov    r1, r10
+zextb  r1
+bsr    sci_tx_byte
+br     sr_done
+
+sr_can:
+subi   r0, 8
+movi   r1, 0
+st.b   r1, (r0, 0)
+st.b   r2, (r0, 1)
+mov    r1, r3
+zextb  r1
+st.b   r1, (r0, 2)
+mov    r1, r3
+lsri   r1, 8
+st.b   r1, (r0, 3)
+mov    r5, r4
+mov    r12, r3
+movi   r10, 0
+movi   r11, 4
+movi   r13, 0
+sr_c_send:
+sr_c_cp:
+cmphs  r10, r12
+bt     sr_c_tx
+mov    r1, r5
+addu   r1, r10
+ld.b   r1, (r1, 0)
+mov    r2, r0
+addu   r2, r11
+st.b   r1, (r2, 0)
+addi   r10, 1
+addi   r11, 1
+cmplti r11, 8
+bt     sr_c_cp
+sr_c_tx:
+mov    r4, r0
+mov    r3, r11
+bsr    can_tx_6c1
+cmphs  r10, r12
+bt     sr_c_done
+addi   r13, 1
+st.b   r13, (r0, 0)
+movi   r11, 1
+br     sr_c_send
+sr_c_done:
+addi   r0, 8
+sr_done:
+ld.w   r11, (r0, 8)
+ld.w   r10, (r0, 4)
+ld.w   r15, (r0, 0)
+addi   r0, 12
+jmp    r15
+
+# ---- CMFR Helpers (SIE=0 hardcoded everywhere!) ----
+cmfr_ses_off:
+movi   r1, 0
+st.w   r1, (r3, 8)
+movi   r14, 64
+cso_w:
+subi   r14, 1
+cmpnei r14, 0
+bt     cso_w
+st.w   r1, (r3, 8)
+jmp    r15
+
+check_block_guard:
+ld.w   r1, (r6, 8)
+lsri   r1, 15
+cmphs  r10, r1
+bf     cbg_in_rng
+movi   r2, 3
+jmp    r15
+cbg_in_rng:
+subi   r1, 1
+cmpne  r10, r1
+bf     cbg_prot
+subi   r1, 1
+cmpne  r10, r1
+bt     cbg_chk_b0
+movi   r14, 0x53
+lsli   r14, 8
+movi   r2, 0x42
+or     r14, r2
+lsli   r14, 8
+movi   r2, 0x4C
+or     r14, r2
+lsli   r14, 8
+movi   r2, 0x21
+or     r14, r2
+cmpne  r11, r14
+bt     cbg_prot
+br     cbg_epee
+cbg_chk_b0:
+cmpnei r10, 0
+bt     cbg_epee
+btsti  r12, 0
+bf     cbg_prot
+movi   r14, 0x42
+lsli   r14, 8
+movi   r2, 0x4C
+or     r14, r2
+lsli   r14, 8
+movi   r2, 0x4B
+or     r14, r2
+lsli   r14, 8
+movi   r2, 0x30
+or     r14, r2
+cmpne  r11, r14
+bt     cbg_prot
+cbg_epee:
+bmaski r3, 16
+lsli   r3, 8
+bclri  r3, 20
+movi   r1, 5
+lsli   r1, 8
+subu   r3, r1               # 0x00EFFA00
+cmplti r10, 8
+bt     cbg_lo
+addi   r3, 32               # 0x00EFFA20
+cbg_lo:
+ld.w   r1, (r3, 8)
+btsti  r1, 5
+bt     cbg_ok
+movi   r2, 16
+jmp    r15
+cbg_ok:
+mov    r1, r10
+movi   r2, 7
+and    r1, r2
+bgenr  r5, r1
+movi   r2, 0
+jmp    r15
+cbg_prot:
+movi   r2, 17
+jmp    r15
+
+# ==================== 0x06 ERASE_BLOCK ====================
+cmd_erase_block:
+cmpnei r9, 6
+bt     s2_bad_arg
+ld.b   r10, (r4, 0)
+ld.b   r12, (r4, 1)
+addi   r4, 2
+bsr    read_be32_r4
+mov    r11, r1
+bsr    check_block_guard
+cmpnei r2, 0
+bt     s2_reply_err
+mov    r4, r10
+lsli   r4, 15
+bsr    erase_array
+cmpnei r2, 0
+bt     s2_reply_err
+st.w   r1, (r6, 0x24)
+movi   r1, 1
+lsli   r1, 8
+addu   r3, r1
+bseti  r4, 20
+bsr    erase_array
+cmpnei r2, 0
+bt     s2_reply_err
+mov    r10, r1
+ld.w   r11, (r6, 0x24)
+bsr    set_r4_pay
+st.h   r11, (r4, 0)
+st.h   r10, (r4, 2)
+movi   r3, 4
+br     s2_reply_ok
+
+erase_array:
+subi   r0, 20
+st.w   r15, (r0, 0)
+st.w   r8, (r0, 4)
+st.w   r9, (r0, 8)
+st.w   r10, (r0, 12)
+st.w   r11, (r0, 16)
+ld.b   r1, (r3, 3)
+st.w   r1, (r6, 0x28)
+movi   r1, 0
+st.w   r1, (r3, 4)
+st.w   r1, (r3, 8)
+mov    r1, r5
+not    r1
+st.b   r1, (r3, 3)
+movi   r8, 0
+movi   r9, 0
+movi   r10, 0
+ea_step:
+mov    r1, r8
+cmplti r8, 4
+bf     ea_mtr
+addi   r1, 12
+ea_mtr:
+lsli   r1, 8
+addi   r1, 0x20
+st.w   r1, (r3, 4)
+movi   r11, 0x20
+lsli   r11, 8
+addi   r11, 0x1B
+lsli   r11, 8
+or     r11, r5
+lsli   r11, 8
+addi   r11, 6
+st.w   r11, (r3, 8)
+movi   r1, 0
+btsti  r4, 20
+bt     ea_il_p
+st.w   r1, (r4, 0)
+br     ea_il_d
+ea_il_p:
+st.h   r1, (r4, 0)
+ea_il_d:
+mov    r1, r11
+bseti  r1, 0
+st.w   r1, (r3, 8)
+mov    r1, r1
+mov    r1, r1
+mov    r1, r1
+mov    r1, r1
+ea_hvs:
+bsr    kick_asic_due
+ld.w   r1, (r3, 8)
+btsti  r1, 31
+bt     ea_hvs
+st.w   r11, (r3, 8)
+addi   r9, 1
+bsr    kick_asic_due
+cmpnei r8, 7
+bt     ea_next_step
+mov    r12, r4
+bgeni  r13, 13
+btsti  r4, 20
+bt     ea_vp_init
+bmaski r14, 31
+lsli   r14, 1
+addi   r14, 1
+ea_vm:
+ld.w   r1, (r12, 0)
+cmpne  r1, r14
+bt     ea_vfail
+addi   r12, 4
+subi   r13, 1
+cmpnei r13, 0
+bt     ea_vm
+br     ea_vpass
+ea_vp_init:
+lsli   r13, 1
+ea_vp:
+ld.h   r1, (r12, 0)
+btsti  r1, 0
+bf     ea_vfail
+addi   r12, 2
+subi   r13, 1
+cmpnei r13, 0
+bt     ea_vp
+ea_vpass:
+bsr    cmfr_ses_off
+movi   r2, 0
+br     ea_cleanup
+ea_vfail:
+bsr    cmfr_ses_off
+addi   r10, 1
+cmplti r10, 16
+bt     ea_step
+movi   r2, 20
+br     ea_cleanup
+ea_next_step:
+bsr    cmfr_ses_off
+addi   r8, 1
+br     ea_step
+ea_cleanup:
+movi   r1, 0
+st.w   r1, (r3, 4)
+ld.w   r1, (r6, 0x28)
+st.b   r1, (r3, 3)
+mov    r1, r9
+ld.w   r11, (r0, 16)
+ld.w   r10, (r0, 12)
+ld.w   r9, (r0, 8)
+ld.w   r8, (r0, 4)
+ld.w   r15, (r0, 0)
+addi   r0, 20
+jmp    r15
+
+# ==================== 0x08 PROG_BUF ====================
+cmd_prog_buf:
+cmpnei r9, 14
+bt     s2_bad_arg
+bsr    read_be32_r4
+mov    r8, r1
+ld.b   r9, (r4, 4)
+lsli   r9, 8
+ld.b   r1, (r4, 5)
+or     r9, r1
+addi   r4, 6
+bsr    read_be32_r4
+mov    r13, r1
+addi   r4, 4
+bsr    read_be32_r4
+mov    r11, r1
+movi   r1, 63
+mov    r2, r8
+or     r2, r9
+and    r2, r1
+cmpnei r2, 0
+bt     s2_bad_arg
+cmpnei r9, 0
+bf     s2_bad_arg
+bgeni  r1, 9                # 512 = SBL_BUF_SIZE
+cmphs  r1, r9
+bf     s2_bad_arg
+bmaski r1, 15
+and    r1, r8
+addu   r1, r9
+bgeni  r2, 15
+cmphs  r2, r1
+bf     s2_bad_arg
+mov    r10, r8
+lsri   r10, 15
+movi   r12, 1
+bsr    check_block_guard
+cmpnei r2, 0
+bt     s2_reply_err
+mov    r12, r3
+bgeni  r3, 22
+bseti  r3, 8
+mov    r11, r5
+mov    r5, r9
+bsr    crc32_buf
+cmpne  r10, r13
+bf     pb_crc_ok
+movi   r2, 2
+br     s2_reply_err
+pb_crc_ok:
+movi   r1, 0
+st.w   r1, (r6, 0x24)
+st.w   r1, (r6, 0x28)
+bgeni  r10, 22
+bseti  r10, 8
+mov    r5, r11
+pb_page_loop:
+cmpnei r9, 0
+bf     pb_done
+mov    r3, r12
+movi   r1, 1
+lsli   r1, 8
+addu   r3, r1               # parity CMFR FIRST
+mov    r4, r8
+bseti  r4, 20
+bsr    prog_page64
+cmpnei r2, 0
+bt     s2_reply_err
+ld.w   r14, (r6, 0x24)
+addu   r14, r1
+st.w   r14, (r6, 0x24)
+mov    r3, r12              # main CMFR SECOND
+mov    r4, r8
+bsr    prog_page64
+cmpnei r2, 0
+bt     s2_reply_err
+ld.w   r14, (r6, 0x28)
+addu   r14, r1
+st.w   r14, (r6, 0x28)
+mov    r13, r8
+mov    r14, r10
+movi   r11, 16
+pb_ver:
+ld.w   r1, (r13, 0)
+ld.w   r2, (r14, 0)
+cmpne  r1, r2
+bt     pb_vfail
+addi   r13, 4
+addi   r14, 4
+subi   r11, 1
+cmpnei r11, 0
+bt     pb_ver
+addi   r8, 32
+addi   r8, 32
+addi   r10, 32
+addi   r10, 32
+subi   r9, 32
+subi   r9, 32
+br     pb_page_loop
+pb_vfail:
+movi   r2, 19
+br     s2_reply_err
+pb_done:
+bsr    set_r4_pay
+ld.w   r1, (r6, 0x24)
+st.h   r1, (r4, 0)
+ld.w   r1, (r6, 0x28)
+st.h   r1, (r4, 2)
+movi   r3, 4
+br     s2_reply_ok
+
+prog_page64:
+subi   r0, 24
+st.w   r15, (r0, 0)
+st.w   r8, (r0, 4)
+st.w   r9, (r0, 8)
+st.w   r11, (r0, 12)
+st.w   r12, (r0, 16)
+st.w   r13, (r0, 20)
+ld.b   r1, (r3, 3)
+st.w   r1, (r6, 0x2C)
+movi   r1, 0
+st.w   r1, (r3, 4)
+st.w   r1, (r3, 8)
+mov    r1, r5
+not    r1
+st.b   r1, (r3, 3)
+movi   r1, 0x0C
+lsli   r1, 8
+addi   r1, 0x20
+st.w   r1, (r3, 4)
+movi   r13, 0x20
+lsli   r13, 8
+movi   r1, 0x4E
+or     r13, r1
+lsli   r13, 8
+or     r13, r5
+lsli   r13, 8
+bseti  r13, 1
+st.w   r13, (r3, 8)
+bsr    pp_latch
+bsr    pp_margin
+movi   r9, 0
+movi   r11, 0
+cmpnei r12, 0
+bf     pp_ok
+pp_step:
+cmplti r11, 4
+bt     pp_low
+cmpnei r11, 4
+bt     pp_hi_rdy
+bsr    cmfr_ses_off
+movi   r1, 0x41
+lsli   r1, 16
+xor    r13, r1
+st.w   r13, (r3, 8)
+bsr    pp_latch
+bsr    pp_margin
+cmpnei r12, 0
+bf     pp_ok
+pp_hi_rdy:
+cmplti r11, 8
+bt     pp_hi_ramp
+movi   r1, 0x07
+bgeni  r8, 11
+br     pp_set_mtr
+pp_hi_ramp:
+mov    r1, r11
+movi   r8, 20
+br     pp_set_mtr
+pp_low:
+mov    r1, r11
+addi   r1, 12
+movi   r8, 4
+pp_set_mtr:
+lsli   r1, 8
+addi   r1, 0x20
+st.w   r1, (r3, 4)
+pp_pulse:
+bsr    kick_asic_due
+mov    r1, r13
+bseti  r1, 0
+st.w   r1, (r3, 8)
+mov    r1, r1
+mov    r1, r1
+mov    r1, r1
+mov    r1, r1
+pp_hvs:
+ld.w   r1, (r3, 8)
+btsti  r1, 31
+bt     pp_hvs
+st.w   r13, (r3, 8)
+addi   r9, 1
+bsr    pp_margin
+cmpnei r12, 0
+bf     pp_ok
+subi   r8, 1
+cmpnei r8, 0
+bt     pp_pulse
+addi   r11, 1
+cmplti r11, 9
+bt     pp_step
+movi   r2, 18
+br     pp_exit
+pp_ok:
+movi   r2, 0
+pp_exit:
+bsr    cmfr_ses_off
+st.w   r1, (r3, 4)
+ld.w   r1, (r6, 0x2C)
+st.b   r1, (r3, 3)
+mov    r1, r9
+ld.w   r13, (r0, 20)
+ld.w   r12, (r0, 16)
+ld.w   r11, (r0, 12)
+ld.w   r9, (r0, 8)
+ld.w   r8, (r0, 4)
+ld.w   r15, (r0, 0)
+addi   r0, 24
+jmp    r15
+
+pp_latch:
+subi   r0, 12
+st.w   r15, (r0, 0)
+st.w   r8, (r0, 4)
+st.w   r9, (r0, 8)
+mov    r8, r10
+mov    r9, r4
+btsti  r4, 20
+bt     ppl_par
+movi   r14, 16
+ppl_m:
+ld.w   r1, (r8, 0)
+st.w   r1, (r9, 0)
+addi   r8, 4
+addi   r9, 4
+subi   r14, 1
+cmpnei r14, 0
+bt     ppl_m
+br     ppl_done
+ppl_par:
+movi   r14, 32
+ppl_p:
+ld.h   r1, (r8, 0)
+bsr    par16
+st.h   r1, (r9, 0)
+addi   r8, 2
+addi   r9, 2
+subi   r14, 1
+cmpnei r14, 0
+bt     ppl_p
+ppl_done:
+ld.w   r9, (r0, 8)
+ld.w   r8, (r0, 4)
+ld.w   r15, (r0, 0)
+addi   r0, 12
+jmp    r15
+
+pp_margin:
+movi   r12, 0
+mov    r14, r4
+btsti  r4, 20
+bt     ppm_par
+movi   r2, 16
+ppm_m:
+ld.w   r1, (r14, 0)
+or     r12, r1
+addi   r14, 4
+subi   r2, 1
+cmpnei r2, 0
+bt     ppm_m
+jmp    r15
+ppm_par:
+movi   r2, 32
+ppm_p:
+ld.h   r1, (r14, 0)
+or     r12, r1
+addi   r14, 2
+subi   r2, 1
+cmpnei r2, 0
+bt     ppm_p
+jmp    r15
+"#;
+
+// ============================================================================
+// Host SBL Client
+// ============================================================================
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SblTransport {
+    Kline,
+    Can,
+}
+
+#[derive(Debug, Clone)]
+pub struct PingInfo {
+    pub version: u16,
+    pub cir: u16,
+    pub flash_kb: u16,
+    pub sram_kb: u16,
+    pub epee: bool,
+    pub transport: SblTransport,
+    pub asic_kicks: u32,
+    pub fault_pc: u32,
+}
+
+pub struct SblSession<'a> {
+    pub br: &'a mut Bridge,
+    pub transport: SblTransport,
+    pub flash_size: u32,
+    pub sram_size: u32,
+    pub sink: Sink<'a>,
+}
+
+/// Build a Stage 2 K-line frame: `[0x5A, cmd, len_lo, len_hi, payload..., crc16_hi, crc16_lo]`.
+pub fn encode_kline_frame(cmd: u8, payload: &[u8]) -> Vec<u8> {
+    let len = payload.len() as u16;
+    let hdr = [cmd, (len & 0xFF) as u8, (len >> 8) as u8];
+    let crc = proto::crc16(payload, proto::crc16(&hdr, 0xFFFF));
+    let mut out = Vec::with_capacity(6 + payload.len());
+    out.push(0x5A);
+    out.extend_from_slice(&hdr);
+    out.extend_from_slice(payload);
+    out.push((crc >> 8) as u8);
+    out.push((crc & 0xFF) as u8);
+    out
+}
+
+/// Parse an MCU Stage 2 K-line reply `[0xA5, status, len_lo, len_hi, payload..., crc16_hi, crc16_lo]`.
+pub fn parse_kline_reply(buf: &[u8]) -> Option<(u8, Vec<u8>)> {
+    for start in 0..buf.len() {
+        if buf[start] != 0xA5 || start + 6 > buf.len() {
+            continue;
+        }
+        let status = buf[start + 1];
+        let len = (buf[start + 2] as usize) | ((buf[start + 3] as usize) << 8);
+        let total = 4 + len + 2;
+        if start + total > buf.len() {
+            return None;
+        }
+        let body = &buf[start + 1..start + 4 + len];
+        let want = proto::crc16(body, 0xFFFF);
+        let got = ((buf[start + 4 + len] as u16) << 8) | (buf[start + 5 + len] as u16);
+        if want == got {
+            return Some((status, buf[start + 4..start + 4 + len].to_vec()));
+        }
+    }
+    None
+}
+
+fn kline_wait_reply(br: &mut Bridge, skip_echo: usize, timeout: Duration) -> Result<(u8, Vec<u8>)> {
+    let deadline = Instant::now() + timeout;
+    let mut rx: Vec<u8> = Vec::new();
+    while Instant::now() < deadline {
+        if let Some(f) = br.poll()? {
+            if f.cmd == proto::EVT_KLINE_RX {
+                rx.extend_from_slice(&f.payload);
+                if rx.len() >= skip_echo {
+                    if let Some(rep) = parse_kline_reply(&rx[skip_echo..]) {
+                        return Ok(rep);
+                    }
+                }
+            }
+        }
+    }
+    bail!(
+        "SBL K-line reply timeout after {} ms (rx {} B: [{}])",
+        timeout.as_millis(),
+        rx.len(),
+        ops::hexs(&rx[..rx.len().min(32)])
+    )
+}
+
+fn kline_transact(br: &mut Bridge, cmd: u8, payload: &[u8], timeout: Duration) -> Result<(u8, Vec<u8>)> {
+    let frame = encode_kline_frame(cmd, payload);
+    br.drain_ready();
+    br.kline_tx(&frame)?;
+    kline_wait_reply(br, frame.len(), timeout)
+}
+
+fn s1_wait_bytes(br: &mut Bridge, skip_echo: usize, want_len: usize, timeout: Duration) -> Result<Vec<u8>> {
+    let deadline = Instant::now() + timeout;
+    let mut rx: Vec<u8> = Vec::new();
+    while Instant::now() < deadline {
+        if let Some(f) = br.poll()? {
+            if f.cmd == proto::EVT_KLINE_RX {
+                rx.extend_from_slice(&f.payload);
+                if rx.len() >= skip_echo {
+                    let tail = &rx[skip_echo..];
+                    if let Some(pos) = tail.iter().position(|&b| b == 0xA5) {
+                        if tail.len() >= pos + want_len {
+                            return Ok(tail[pos..pos + want_len].to_vec());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    bail!(
+        "Stage 1 K-line timeout after {} ms (rx {} B: [{}])",
+        timeout.as_millis(),
+        rx.len(),
+        ops::hexs(&rx[..rx.len().min(32)])
+    )
+}
+
+fn can_send_packet(br: &mut Bridge, cmd: u8, payload: &[u8]) -> Result<()> {
+    let len = payload.len() as u16;
+    let mut f0 = vec![0x00u8, cmd, (len & 0xFF) as u8, (len >> 8) as u8];
+    let first = payload.len().min(4);
+    f0.extend_from_slice(&payload[..first]);
+    br.can_tx(CAN_ID_CMD, &f0)?;
+    let mut off = first;
+    let mut seq: u8 = 1;
+    while off < payload.len() {
+        std::thread::sleep(Duration::from_millis(1));
+        let take = (payload.len() - off).min(7);
+        let mut fn_buf = Vec::with_capacity(1 + take);
+        fn_buf.push(seq);
+        fn_buf.extend_from_slice(&payload[off..off + take]);
+        br.can_tx(CAN_ID_CMD, &fn_buf)?;
+        off += take;
+        seq = seq.wrapping_add(1);
+    }
+    Ok(())
+}
+
+fn can_recv_packet(br: &mut Bridge, timeout: Duration) -> Result<(u8, Vec<u8>)> {
+    let deadline = Instant::now() + timeout;
+    let mut status: Option<u8> = None;
+    let mut exp_len: usize = 0;
+    let mut exp_seq: u8 = 1;
+    let mut out: Vec<u8> = Vec::new();
+    while Instant::now() < deadline {
+        if let Some(f) = br.poll()? {
+            if f.cmd != proto::EVT_CAN_RX || f.payload.len() < 3 {
+                continue;
+            }
+            let id = u16::from_le_bytes([f.payload[0], f.payload[1]]);
+            let dlc = f.payload[2] as usize;
+            if id != CAN_ID_RESP || f.payload.len() < 3 + dlc || dlc == 0 {
+                continue;
+            }
+            let data = &f.payload[3..3 + dlc];
+            if status.is_none() {
+                if data[0] != 0x00 || dlc < 4 {
+                    continue;
+                }
+                status = Some(data[1]);
+                exp_len = (data[2] as usize) | ((data[3] as usize) << 8);
+                let take = (dlc - 4).min(exp_len);
+                out.extend_from_slice(&data[4..4 + take]);
+                if out.len() >= exp_len {
+                    return Ok((status.unwrap(), out));
+                }
+            } else if data[0] == exp_seq {
+                let need = exp_len - out.len();
+                let take = (dlc - 1).min(need);
+                out.extend_from_slice(&data[1..1 + take]);
+                exp_seq = exp_seq.wrapping_add(1);
+                if out.len() >= exp_len {
+                    return Ok((status.unwrap(), out));
+                }
+            }
+        }
+    }
+    bail!(
+        "SBL CAN reply timeout after {} ms (got {}/{} B)",
+        timeout.as_millis(),
+        out.len(),
+        exp_len
+    )
+}
+
+/// Run the read-only `LFSR_SCAN_STUB_ASM` in fast 16 KB slices (< 1 ms per call, well inside
+/// the 7 ms Safety ASIC main-loop window) to auto-discover the firmware's Safety ASIC LFSR
+/// `(tok, state)` SRAM address.
+fn discover_lfsr_tok_addr(
+    br: &mut Bridge,
+    layout: ops::SramLayout,
+    desc: u32,
+    sink: Sink,
+) -> Result<u32> {
+    let stub = masm::assemble(LFSR_SCAN_STUB_ASM)
+        .map_err(|e| anyhow!("LFSR_SCAN_STUB_ASM error: {e}"))?;
+    let staged = ops::stage_routine_auto(br, layout, desc, &stub, true, false, sink)?
+        .ok_or_else(|| anyhow!("failed to stage LFSR_SCAN_STUB_ASM"))?;
+    let mbox = layout.mbox_addr;
+
+    // Prioritize hot 16 KB slices first (862.3 @ 0x0EBFC, 811/813/817/818/820/872 @ 0x19D94..0x1AA18, 870 @ 0x16F40)
+    let slices: [(u32, u32); 11] = [
+        (0x0000_C000, 0x0001_0000),
+        (0x0001_8000, 0x0001_C000),
+        (0x0001_4000, 0x0001_8000),
+        (0x0000_8000, 0x0000_C000),
+        (0x0001_0000, 0x0001_4000),
+        (0x0001_C000, 0x0002_0000),
+        (0x0000_4000, 0x0000_8000),
+        (0x0002_0000, 0x0002_4000),
+        (0x0002_4000, 0x0002_8000),
+        (0x0002_8000, 0x0002_C000),
+        (0x0002_C000, 0x0003_0000),
+    ];
+
+    for (start, end) in slices {
+        let got0 = ops::write_word_verified(br, mbox, start);
+        let got1 = ops::write_word_verified(br, mbox + 4, end);
+        let got_st = ops::write_word_verified(br, mbox + 0x10, 0);
+        ensure!(
+            got0 == start && got1 == end && got_st == 0,
+            "LFSR scan arg write failed (0x{got0:08X}, 0x{got1:08X}, 0x{got_st:08X})"
+        );
+        let _ = ops::mfg_tx_one_quiet(br, &staged.o_exec);
+        std::thread::sleep(Duration::from_millis(40));
+        let hdr = ops::mfg_read_reply(br, mbox + 0x10, 16)
+            .ok_or_else(|| anyhow!("LFSR_SCAN_STUB_ASM returned no mailbox reply"))?;
+        ensure!(
+            hdr.0 == 0x72 && hdr.1.len() >= 16 && hdr.1[0] == 0x55 && hdr.1[1] == 8,
+            "LFSR_SCAN_STUB_ASM bad reply (tag=0x{:02X} st=0x{:02X} cnt={})",
+            hdr.0,
+            hdr.1.first().copied().unwrap_or(0),
+            hdr.1.get(1).copied().unwrap_or(0),
+        );
+        let tok_addr = u32::from_be_bytes([hdr.1[8], hdr.1[9], hdr.1[10], hdr.1[11]]);
+        let fn_addr = u32::from_be_bytes([hdr.1[12], hdr.1[13], hdr.1[14], hdr.1[15]]);
+        if tok_addr != 0 {
+            ensure!(
+                (0x0040_0000..0x0040_1800).contains(&tok_addr),
+                "LFSR token address 0x{tok_addr:08X} out of SRAM range (fn@0x{fn_addr:08X})"
+            );
+            sink(Event::Log(format!(
+                "  Safety ASIC LFSR auto-detect: fn@0x{fn_addr:06X} -> tok=0x{tok_addr:08X}, state=0x{:08X}",
+                tok_addr + 2
+            )));
+            return Ok(tok_addr);
+        }
+    }
+    bail!("Safety ASIC LFSR signature 1271 1661 1276 1275 not found in 0x00004000..0x00030000")
+}
+
+impl<'a> SblSession<'a> {
+    /// Enter transient SRAM SBL from OEM mfg mode (Stage 1 -> Stage 2 -> optional CAN_PROBE).
+    #[allow(clippy::too_many_arguments)]
+    pub fn connect_transient(
+        br: &'a mut Bridge,
+        off_ms: u64,
+        threshold_mv: u16,
+        first_delay: u64,
+        attempts: u64,
+        sel: u8,
+        baud: u32,
+        fmt: u8,
+        auto_ign: bool,
+        kline_only: bool,
+        sink: Sink<'a>,
+    ) -> Result<Self> {
+        let stage1 = masm::assemble(STAGE1_ASM).map_err(|e| anyhow!("STAGE1_ASM error: {e}"))?;
+        let stage2 = masm::assemble(STAGE2_ASM).map_err(|e| anyhow!("STAGE2_ASM error: {e}"))?;
+        ensure!(stage1.len() <= 672, "STAGE1_ASM {} B exceeds 672 B limit", stage1.len());
+        ensure!(
+            stage2.len() <= SBL_STAGE2_MAX,
+            "STAGE2_ASM {} B exceeds {} B limit",
+            stage2.len(),
+            SBL_STAGE2_MAX
+        );
+
+        br.can_close().ok();
+        if ops::mfg_enter(br, off_ms, threshold_mv, first_delay, attempts, sel, baud, fmt, auto_ign, sink)?
+            .is_none()
+        {
+            br.relay_set(false).ok();
+            bail!("SBL connect: could not enter OEM mfg session");
+        }
+        std::thread::sleep(Duration::from_millis(200));
+
+        let flash_size = ops::detect_flash_top(br, "sbl auto-size", sink);
+        let raise3 = ops::mfg_build_frame(&[0xA3u8, b'3', 0x00, 0x00, b'1', b'6']);
+        let rr = ops::mfg_tx_one(br, &raise3, sink);
+        match ops::mfg_parse_reply(&rr, &raise3) {
+            Some((0x66, p)) => sink(Event::Log(format!(
+                "  level raise: level {}",
+                p.iter().map(|&b| b as char).collect::<String>()
+            ))),
+            _ => sink(Event::Log("  level raise: no 'f' reply; continuing.".into())),
+        }
+
+        let layout = ops::detect_sram_layout(br, Some(sink));
+        let sram_size = layout.sram_end - 0x0040_0000;
+        let desc = ops::mailbox_discover(br, layout, sink)
+            .ok_or_else(|| anyhow!("SBL connect: mailbox discovery failed"))?;
+        let (toucan, _was_halted) = ops::detect_toucan_channel(br, layout, desc, sink)?;
+        let lfsr_tok_addr = discover_lfsr_tok_addr(br, layout, desc, sink)?;
+
+        let staged = ops::stage_routine_auto(br, layout, desc, &stage1, kline_only, false, sink)?
+            .ok_or_else(|| anyhow!("SBL connect: failed to stage Stage 1 ({} B)", stage1.len()))?;
+
+        // Write Stage 1 MBOX args: [toucan_base, flash_size, sram_size, lfsr_tok_addr]
+        let mbox = layout.mbox_addr;
+        let args = [toucan.base_addr(), flash_size, sram_size, lfsr_tok_addr];
+        for (i, &a) in args.iter().enumerate() {
+            let got = ops::write_word_verified(br, mbox + (i as u32) * 4, a);
+            ensure!(got == a, "SBL Stage 1 arg{i} verify failed (wrote 0x{a:08X}, read 0x{got:08X})");
+        }
+
+        sink(Event::Log(format!(
+            "SBL: launching Stage 1 ({} B, {}, flash={} KB, SRAM={} KB)...",
+            stage1.len(),
+            toucan.label(),
+            flash_size / 1024,
+            sram_size / 1024
+        )));
+
+        // Trigger O-exec -> Stage 1 sends [0xA5, 'S', '1']
+        br.drain_ready();
+        br.kline_tx(&staged.o_exec)?;
+        let banner = s1_wait_bytes(br, staged.o_exec.len(), 3, Duration::from_millis(1500))?;
+        ensure!(
+            banner == [0xA5, b'S', b'1'],
+            "SBL Stage 1 unexpected banner: [{}]",
+            ops::hexs(&banner)
+        );
+        sink(Event::Log(format!(
+            "SBL: Stage 1 active ('S1' ready) - uploading Stage 2 ({} B)...",
+            stage2.len()
+        )));
+
+        // Stream Stage 2 in 256 B sequential sum16-verified chunks directly into 0x00400300
+        let t0 = Instant::now();
+        let mut off = 0usize;
+        while off < stage2.len() {
+            let take = (stage2.len() - off).min(256);
+            let slice = &stage2[off..off + take];
+            let sum = s1_sum16(slice);
+            let mut wire = Vec::with_capacity(5 + take);
+            wire.push(0x5A);
+            wire.push((take & 0xFF) as u8);
+            wire.push((take >> 8) as u8);
+            wire.extend_from_slice(slice);
+            wire.push((sum >> 8) as u8);
+            wire.push((sum & 0xFF) as u8);
+
+            let mut ok = false;
+            for _ in 0..3 {
+                br.drain_ready();
+                br.kline_tx(&wire)?;
+                if let Ok(rep) = s1_wait_bytes(br, wire.len(), 2, Duration::from_millis(1000)) {
+                    if rep == [0xA5, ST_OK] {
+                        ok = true;
+                        break;
+                    }
+                }
+            }
+            ensure!(ok, "SBL Stage 1 write chunk @0x{off:04X} failed after 3 tries");
+            off += take;
+        }
+
+        // Send finalizer: [0x5A, 0x00, 0x00, exp_img_sum16_hi, exp_img_sum16_lo]
+        let s2_sum = s1_sum16(&stage2);
+        let exec_wire = [0x5Au8, 0x00, 0x00, (s2_sum >> 8) as u8, (s2_sum & 0xFF) as u8];
+        br.drain_ready();
+        br.kline_tx(&exec_wire)?;
+        let rep = s1_wait_bytes(br, exec_wire.len(), 2, Duration::from_millis(1500))?;
+        ensure!(
+            rep == [0xA5, ST_OK],
+            "SBL Stage 1 EXEC failed: [{}] (exp_sum16=0x{s2_sum:04X})",
+            ops::hexs(&rep)
+        );
+        sink(Event::Log(format!(
+            "SBL: Stage 2 verified (sum16=0x{s2_sum:04X}) and running in {} ms.",
+            t0.elapsed().as_millis()
+        )));
+
+        std::thread::sleep(Duration::from_millis(20));
+
+        let mut sess = Self {
+            br,
+            transport: SblTransport::Kline,
+            flash_size,
+            sram_size,
+            sink,
+        };
+
+        let p = sess.ping()?;
+        sess.log(format!(
+            "SBL PING (K-line): ver=0x{:04X}, CIR=0x{:04X}, flash={} KB, SRAM={} KB, EPEE={}, kicks={}, fault_pc=0x{:08X}",
+            p.version, p.cir, p.flash_kb, p.sram_kb, p.epee as u8, p.asic_kicks, p.fault_pc
+        ));
+
+        if !kline_only && sess.br.kind() == LinkKind::GaugeS {
+            if sess.can_probe(200)? {
+                sess.log("SBL: upgraded active transport to 500 kbps CAN (0x6C0/0x6C1 + 0x680..0x69F).".into());
+            } else {
+                sess.log("SBL: CAN_PROBE saw no ACK - staying on K-line transport.".into());
+            }
+        }
+        Ok(sess)
+    }
+
+    pub fn log(&mut self, msg: String) {
+        (self.sink)(Event::Log(msg));
+    }
+
+    pub fn transact(&mut self, cmd: u8, payload: &[u8], timeout: Duration) -> Result<(u8, Vec<u8>)> {
+        match self.transport {
+            SblTransport::Kline => kline_transact(self.br, cmd, payload, timeout),
+            SblTransport::Can => {
+                self.br.drain_ready();
+                can_send_packet(self.br, cmd, payload)?;
+                can_recv_packet(self.br, timeout)
+            }
+        }
+    }
+
+    pub fn ping(&mut self) -> Result<PingInfo> {
+        let (st, rep) = self.transact(CMD_PING, &[], Duration::from_millis(1000))?;
+        ensure!(st == ST_OK && rep.len() >= 18, "PING failed: {} ({} B)", status_str(st), rep.len());
+        Ok(PingInfo {
+            version: u16::from_be_bytes([rep[0], rep[1]]),
+            cir: u16::from_be_bytes([rep[2], rep[3]]),
+            flash_kb: u16::from_be_bytes([rep[4], rep[5]]),
+            sram_kb: u16::from_be_bytes([rep[6], rep[7]]),
+            epee: rep[8] != 0,
+            transport: if rep[9] == 0 { SblTransport::Kline } else { SblTransport::Can },
+            asic_kicks: u32::from_be_bytes([rep[10], rep[11], rep[12], rep[13]]),
+            fault_pc: u32::from_be_bytes([rep[14], rep[15], rep[16], rep[17]]),
+        })
+    }
+
+    pub fn can_probe(&mut self, timeout_ms: u16) -> Result<bool> {
+        ensure!(self.transport == SblTransport::Kline, "can_probe must be called while on K-line");
+        self.br.can_open(false)?;
+        std::thread::sleep(Duration::from_millis(15));
+        self.br.drain_ready();
+
+        let pay = [(timeout_ms >> 8) as u8, (timeout_ms & 0xFF) as u8];
+        let frame = encode_kline_frame(CMD_CAN_PROBE, &pay);
+        self.br.kline_tx(&frame)?;
+
+        let deadline = Instant::now() + Duration::from_millis(timeout_ms as u64 + 400);
+        let mut kl_rx: Vec<u8> = Vec::new();
+        let mut ack_sent = false;
+        while Instant::now() < deadline {
+            if let Some(f) = self.br.poll()? {
+                if f.cmd == proto::EVT_CAN_RX && f.payload.len() >= 3 {
+                    let id = u16::from_le_bytes([f.payload[0], f.payload[1]]);
+                    let dlc = f.payload[2] as usize;
+                    if id == CAN_ID_RESP && f.payload.len() >= 3 + dlc {
+                        let d = &f.payload[3..3 + dlc];
+                        if !ack_sent && d.len() >= 4 && &d[..4] == b"PROB" {
+                            self.br.can_tx(CAN_ID_CMD, b"ACK\0\0\0\0\0")?;
+                            ack_sent = true;
+                        } else if ack_sent && d.len() >= 5 && d[0] == 0x00 && d[1] == ST_OK && d[4] == 1 {
+                            self.transport = SblTransport::Can;
+                            return Ok(true);
+                        }
+                    }
+                } else if f.cmd == proto::EVT_KLINE_RX {
+                    kl_rx.extend_from_slice(&f.payload);
+                    if kl_rx.len() >= frame.len() {
+                        if let Some((ST_OK, rep)) = parse_kline_reply(&kl_rx[frame.len()..]) {
+                            if rep.first() == Some(&0) {
+                                self.br.can_close().ok();
+                                return Ok(false);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        self.br.can_close().ok();
+        if let Ok(p) = self.ping() {
+            self.log(format!(
+                "  CAN_PROBE diag PING: kicks={}, fault_pc=0x{:08X}, transport={:?}",
+                p.asic_kicks, p.fault_pc, p.transport
+            ));
+        }
+        bail!("CAN_PROBE timed out without CAN ACK or K-line fallback")
+    }
+
+    pub fn crc_block(&mut self, block_idx: u8) -> Result<(u32, u32)> {
+        let (st, rep) = self.transact(CMD_CRC_BLOCK, &[block_idx], Duration::from_millis(3000))?;
+        ensure!(st == ST_OK && rep.len() >= 8, "CRC_BLOCK({block_idx}) failed: {}", status_str(st));
+        let crc = u32::from_be_bytes([rep[0], rep[1], rep[2], rep[3]]);
+        let perr = u32::from_be_bytes([rep[4], rep[5], rep[6], rep[7]]);
+        Ok((crc, perr))
+    }
+
+    pub fn check_ff(&mut self, block_idx: u8) -> Result<u32> {
+        let (st, rep) = self.transact(CMD_CHECK_FF, &[block_idx], Duration::from_millis(3000))?;
+        ensure!(st == ST_OK && rep.len() >= 4, "CHECK_FF({block_idx}) failed: {}", status_str(st));
+        Ok(u32::from_be_bytes([rep[0], rep[1], rep[2], rep[3]]))
+    }
+
+    pub fn erase_block(&mut self, block_idx: u8, flags: u8, unlock: u32) -> Result<(u16, u16)> {
+        let mut pay = [0u8; 6];
+        pay[0] = block_idx;
+        pay[1] = flags;
+        pay[2..6].copy_from_slice(&unlock.to_be_bytes());
+        let (st, rep) = self.transact(CMD_ERASE_BLOCK, &pay, Duration::from_millis(8000))?;
+        ensure!(st == ST_OK && rep.len() >= 4, "ERASE_BLOCK({block_idx}) failed: {}", status_str(st));
+        let pm = u16::from_be_bytes([rep[0], rep[1]]);
+        let pp = u16::from_be_bytes([rep[2], rep[3]]);
+        Ok((pm, pp))
+    }
+
+    /// Stream `data` (up to `SBL_BUF_SIZE = 512 B`) into `0x00400100 + off` and verify CRC32.
+    pub fn load_buf(&mut self, off: u16, data: &[u8]) -> Result<u32> {
+        ensure!(off as usize + data.len() <= SBL_BUF_SIZE, "load_buf exceeds 512 B buffer");
+        let exp_crc = ieee_crc32(data);
+        match self.transport {
+            SblTransport::Kline => {
+                let mut pos = 0usize;
+                while pos < data.len() {
+                    let take = (data.len() - pos).min(256);
+                    let chunk_off = off + pos as u16;
+                    let mut pay = Vec::with_capacity(2 + take);
+                    pay.push((chunk_off & 0xFF) as u8);
+                    pay.push((chunk_off >> 8) as u8);
+                    pay.extend_from_slice(&data[pos..pos + take]);
+                    let chunk_crc = ieee_crc32(&data[pos..pos + take]);
+                    let mut ok = false;
+                    for _ in 0..3 {
+                        if let Ok((ST_OK, rep)) =
+                            kline_transact(self.br, CMD_LOAD_BUF, &pay, Duration::from_millis(1500))
+                        {
+                            if rep.len() >= 4
+                                && u32::from_be_bytes([rep[0], rep[1], rep[2], rep[3]]) == chunk_crc
+                            {
+                                ok = true;
+                                break;
+                            }
+                        }
+                    }
+                    ensure!(ok, "K-line LOAD_BUF @+0x{chunk_off:04X} failed after 3 tries");
+                    pos += take;
+                }
+                Ok(exp_crc)
+            }
+            SblTransport::Can => {
+                for attempt in 0..3 {
+                    let len = data.len() as u16;
+                    let req = [
+                        (off & 0xFF) as u8,
+                        (off >> 8) as u8,
+                        (len & 0xFF) as u8,
+                        (len >> 8) as u8,
+                    ];
+                    self.br.drain_ready();
+                    can_send_packet(self.br, CMD_LOAD_BUF, &req)?;
+                    let (st, _) = can_recv_packet(self.br, Duration::from_millis(500))?;
+                    ensure!(st == ST_OK, "CAN LOAD_BUF ready ACK failed: {}", status_str(st));
+
+                    let mut pos = 0usize;
+                    let mut slot = 0u16;
+                    while pos < data.len() {
+                        let mut frame = [0u8; 8];
+                        let take = (data.len() - pos).min(8);
+                        frame[..take].copy_from_slice(&data[pos..pos + take]);
+                        self.br.can_tx(CAN_ID_BULK_BASE + slot, &frame)?;
+                        slot = (slot + 1) & 0x1F;
+                        pos += 8;
+                        // Gauge.S ESP32 TWAI TX queue is only 5 frames deep; pacing every 4 frames
+                        // (~1 ms wire time at 500 kbps) with a 2 ms pause guarantees zero queue drops.
+                        if (slot & 3) == 0 && pos < data.len() {
+                            std::thread::sleep(Duration::from_millis(2));
+                        }
+                    }
+
+                    match can_recv_packet(self.br, Duration::from_millis(1000)) {
+                        Ok((ST_OK, rep)) if rep.len() >= 4 => {
+                            let got = u32::from_be_bytes([rep[0], rep[1], rep[2], rep[3]]);
+                            if got == exp_crc {
+                                return Ok(got);
+                            }
+                            self.log(format!(
+                                "  CAN LOAD_BUF CRC mismatch (got 0x{got:08X}, exp 0x{exp_crc:08X}), retry {}/3...",
+                                attempt + 1
+                            ));
+                        }
+                        Ok((st, _)) => {
+                            self.log(format!(
+                                "  CAN LOAD_BUF status {}, retry {}/3...",
+                                status_str(st),
+                                attempt + 1
+                            ));
+                        }
+                        Err(e) => {
+                            self.log(format!(
+                                "  CAN LOAD_BUF error ({e}), retry {}/3...",
+                                attempt + 1
+                            ));
+                        }
+                    }
+                }
+                bail!("CAN LOAD_BUF failed after 3 attempts")
+            }
+        }
+    }
+
+    pub fn prog_buf(&mut self, flash_addr: u32, len: u16, exp_crc32: u32, unlock: u32) -> Result<(u16, u16)> {
+        let mut pay = [0u8; 14];
+        pay[0..4].copy_from_slice(&flash_addr.to_be_bytes());
+        pay[4..6].copy_from_slice(&len.to_be_bytes());
+        pay[6..10].copy_from_slice(&exp_crc32.to_be_bytes());
+        pay[10..14].copy_from_slice(&unlock.to_be_bytes());
+        let (st, rep) = match self.transact(CMD_PROG_BUF, &pay, Duration::from_millis(6000)) {
+            Ok(v) => v,
+            Err(e) => {
+                if let Ok(p) = self.ping() {
+                    self.log(format!(
+                        "  PROG_BUF diag PING: kicks={}, fault_pc=0x{:08X}",
+                        p.asic_kicks, p.fault_pc
+                    ));
+                }
+                return Err(e);
+            }
+        };
+        ensure!(
+            st == ST_OK && rep.len() >= 4,
+            "PROG_BUF(0x{flash_addr:08X}, {len} B) failed: {}",
+            status_str(st)
+        );
+        let pp = u16::from_be_bytes([rep[0], rep[1]]);
+        let pm = u16::from_be_bytes([rep[2], rep[3]]);
+        Ok((pp, pm))
+    }
+
+    pub fn read_mem(&mut self, addr: u32, len: u16) -> Result<Vec<u8>> {
+        ensure!(len <= 256, "read_mem len must be <= 256");
+        let mut pay = [0u8; 6];
+        pay[0..4].copy_from_slice(&addr.to_be_bytes());
+        pay[4..6].copy_from_slice(&len.to_be_bytes());
+        let (st, rep) = self.transact(CMD_READ_MEM, &pay, Duration::from_millis(1500))?;
+        ensure!(st == ST_OK && rep.len() == len as usize, "READ_MEM failed: {}", status_str(st));
+        Ok(rep)
+    }
+
+    pub fn reboot(&mut self, mode: u8) -> Result<()> {
+        let (st, _) = self.transact(CMD_REBOOT, &[mode], Duration::from_millis(1000))?;
+        ensure!(st == ST_OK, "REBOOT({mode}) failed: {}", status_str(st));
+        Ok(())
+    }
+
+    pub fn close(self) {
+        self.br.can_close().ok();
+        ops::mfg_session_teardown(self.br, self.sink);
+    }
+}
+
+/// Phase 2 read-only diagnostic command: Stage 1+2 bootstrap, `PING` x 2 (210 ms), `CRC_BLOCK(0)`,
+/// `CHECK_FF(second-to-last)`, `READ_MEM(0x200, 16)`, and 512 B `LOAD_BUF` roundtrip.
+#[allow(clippy::too_many_arguments)]
+pub fn sbl_ping_op(
+    br: &mut Bridge,
+    off_ms: u64,
+    threshold_mv: u16,
+    first_delay: u64,
+    attempts: u64,
+    sel: u8,
+    baud: u32,
+    fmt: u8,
+    auto_ign: bool,
+    kline_only: bool,
+    sink: Sink,
+) -> Result<()> {
+    let mut sess = SblSession::connect_transient(
+        br, off_ms, threshold_mv, first_delay, attempts, sel, baud, fmt, auto_ign, kline_only, sink,
+    )?;
+
+    let p1 = sess.ping()?;
+    std::thread::sleep(Duration::from_millis(210));
+    let p2 = sess.ping()?;
+    let dk = p2.asic_kicks.wrapping_sub(p1.asic_kicks);
+    sess.log(format!(
+        "SBL liveness check (210 ms): kicks {} -> {} (+{}, expect ~29-31), transport={:?}, fault_pc=0x{:08X}",
+        p1.asic_kicks, p2.asic_kicks, dk, p2.transport, p2.fault_pc
+    ));
+    ensure!(dk >= 20, "Safety ASIC kick counter did not advance as expected (+{dk})");
+    ensure!(p2.fault_pc == 0, "Unexpected fault_pc = 0x{:08X}", p2.fault_pc);
+
+    let (b0_crc, b0_perr) = sess.crc_block(0)?;
+    sess.log(format!("  CRC_BLOCK(0): crc32=0x{b0_crc:08X}, parity_err={b0_perr}"));
+
+    let num_blocks = (sess.flash_size >> 15) as u8;
+    let stl_blk = num_blocks - 2;
+    let ff = sess.check_ff(stl_blk)?;
+    sess.log(format!(
+        "  CHECK_FF(second-to-last block {stl_blk}): 0x{ff:08X} ({})",
+        if ff == 0xFFFF_FFFF { "100% CLEAN 0xFF/0x0001" } else { "NON-EMPTY!" }
+    ));
+
+    let lock_hdr = sess.read_mem(0x0000_0200, 16)?;
+    sess.log(format!("  READ_MEM(0x00000200, 16): [{}]", ops::hexs(&lock_hdr)));
+
+    let pat: Vec<u8> = (0..SBL_BUF_SIZE).map(|i| ((i * 73 + 0xA5) & 0xFF) as u8).collect();
+    let t0 = Instant::now();
+    let got_crc = sess.load_buf(0, &pat)?;
+    let exp_crc = ieee_crc32(&pat);
+    let tr = sess.transport;
+    sess.log(format!(
+        "  LOAD_BUF({SBL_BUF_SIZE} B over {tr:?}): crc32=0x{got_crc:08X} (match={}) in {} ms",
+        got_crc == exp_crc,
+        t0.elapsed().as_millis()
+    ));
+    ensure!(got_crc == exp_crc, "LOAD_BUF CRC mismatch");
+
+    let p3 = sess.ping()?;
+    sess.log(format!(
+        "SBL PING PASS: final kicks={}, fault_pc=0x{:08X}. Shutting down cleanly.",
+        p3.asic_kicks, p3.fault_pc
+    ));
+    sess.close();
+    Ok(())
+}
+
+/// Phase 2 full 32 KB write + verify + erase stress test on the second-to-last block
+/// (MUST be 100% `0xFF`/`0x0001` before starting!). Restores the block cleanly back to 100% `0xFF`.
+#[allow(clippy::too_many_arguments)]
+pub fn sbl_block_test_op(
+    br: &mut Bridge,
+    off_ms: u64,
+    threshold_mv: u16,
+    first_delay: u64,
+    attempts: u64,
+    sel: u8,
+    baud: u32,
+    fmt: u8,
+    auto_ign: bool,
+    kline_only: bool,
+    sink: Sink,
+) -> Result<()> {
+    let mut sess = SblSession::connect_transient(
+        br, off_ms, threshold_mv, first_delay, attempts, sel, baud, fmt, auto_ign, kline_only, sink,
+    )?;
+
+    let num_blocks = (sess.flash_size >> 15) as u8;
+    let blk = num_blocks - 2;
+    let blk_base = (blk as u32) << 15;
+
+    let ff0 = sess.check_ff(blk)?;
+    ensure!(
+        ff0 == 0xFFFF_FFFF,
+        "Refusing sbl-block-test: second-to-last block {blk} (0x{blk_base:08X}) is NOT 100% empty (first diff @+0x{ff0:08X})"
+    );
+    sess.log(format!(
+        "sbl-block-test: block {blk} (0x{blk_base:08X}..0x{:08X}) confirmed 100% 0xFF/0x0001.",
+        blk_base + 0x8000
+    ));
+
+    let mut img = vec![0u8; 32768];
+    for (i, chunk) in img.chunks_exact_mut(4).enumerate() {
+        let w = 0xA55A_0001u32.wrapping_add((i as u32).wrapping_mul(0x0002_0013));
+        chunk.copy_from_slice(&w.to_be_bytes());
+    }
+    let exp_blk_crc = ieee_crc32(&img);
+
+    let chunks = 32768 / SBL_BUF_SIZE; // 64 x 512 B chunks
+    let t_prog = Instant::now();
+    let mut tot_pp: u32 = 0;
+    let mut tot_pm: u32 = 0;
+    for chunk_idx in 0..chunks {
+        let off = chunk_idx * SBL_BUF_SIZE;
+        let slice = &img[off..off + SBL_BUF_SIZE];
+        let crc = sess.load_buf(0, slice)?;
+        let (pp, pm) = sess.prog_buf(blk_base + off as u32, SBL_BUF_SIZE as u16, crc, UNLOCK_SELF_TOKEN)?;
+        tot_pp += pp as u32;
+        tot_pm += pm as u32;
+        if (chunk_idx & 7) == 7 {
+            let pages_done = ((chunk_idx + 1) * (SBL_BUF_SIZE / 64)) as f32;
+            sess.log(format!(
+                "  prog {}/32 KB ({:.1}s elapsed, avg {:.0} par / {:.0} main pulses/page)",
+                (chunk_idx + 1) / 2,
+                t_prog.elapsed().as_secs_f32(),
+                tot_pp as f32 / pages_done,
+                tot_pm as f32 / pages_done,
+            ));
+        }
+    }
+    sess.log(format!(
+        "sbl-block-test: programmed 32 KB in {:.2}s (total pulses: par={tot_pp}, main={tot_pm}).",
+        t_prog.elapsed().as_secs_f32()
+    ));
+
+    let (got_crc, perr) = sess.crc_block(blk)?;
+    sess.log(format!(
+        "  CRC_BLOCK({blk}): got=0x{got_crc:08X}, exp=0x{exp_blk_crc:08X}, parity_err={perr}"
+    ));
+    ensure!(got_crc == exp_blk_crc && perr == 0, "32 KB CRC/parity verification FAILED!");
+
+    let t_er = Instant::now();
+    let (em, ep) = sess.erase_block(blk, 0, UNLOCK_SELF_TOKEN)?;
+    sess.log(format!(
+        "  ERASE_BLOCK({blk}): done in {:.2}s (pulses: main={em}, par={ep}).",
+        t_er.elapsed().as_secs_f32()
+    ));
+
+    let ff1 = sess.check_ff(blk)?;
+    ensure!(ff1 == 0xFFFF_FFFF, "Post-erase CHECK_FF failed @+0x{ff1:08X}!");
+    let p_end = sess.ping()?;
+    sess.log(format!(
+        "sbl-block-test PASS: block {blk} 100% erased (0xFFFFFFFF), kicks={}, fault_pc=0x{:08X}.",
+        p_end.asic_kicks, p_end.fault_pc
+    ));
+    ensure!(p_end.fault_pc == 0, "Unexpected fault_pc = 0x{:08X}", p_end.fault_pc);
+
+    sess.close();
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lfsr_scan_stub_assembles() {
+        let bin = masm::assemble(LFSR_SCAN_STUB_ASM).expect("LFSR_SCAN_STUB_ASM must assemble");
+        assert!(bin.len() <= 200, "LFSR_SCAN_STUB_ASM unexpectedly large: {} B", bin.len());
+        assert_eq!(&bin[bin.len() - 2..], &[0x00, 0xCF]);
+        eprintln!("LFSR_SCAN_STUB_ASM: {} B", bin.len());
+    }
+
+    #[test]
+    fn stage1_assembles_and_fits_4kb_ceiling() {
+        let bin = masm::assemble(STAGE1_ASM).expect("STAGE1_ASM must assemble cleanly");
+        eprintln!("STAGE1_ASM total: {} B", bin.len());
+        assert!(
+            bin.len() <= 672,
+            "STAGE1_ASM is {} B, exceeds 672 B 4 KB CAN-loader ceiling",
+            bin.len()
+        );
+        let reloc_marker = b"\x12\xF2\x21\xD2"; // mov r2, r15; addi r2, 30
+        let pc_off = bin
+            .windows(4)
+            .position(|w| w == reloc_marker)
+            .expect("s1_pc self-relocation header not found");
+        let body_len = bin.len() - (pc_off + 30);
+        eprintln!("STAGE1_ASM relocated body: {} B (<= 508 B)", body_len);
+        assert!(
+            body_len <= 508,
+            "STAGE1_ASM relocated body is {body_len} B, exceeds 508 B copy count"
+        );
+        let uploaded_len = (bin.len() + 7) & !7;
+        assert!(
+            pc_off + 30 + 254 * 2 <= uploaded_len,
+            "STAGE1_ASM self-reloc copy would read past uploaded image ({} > {})",
+            pc_off + 30 + 254 * 2,
+            uploaded_len
+        );
+        assert_eq!(bin[pc_off + 28], 0x00, "expected jmp r4 hi byte");
+        assert_eq!(bin[pc_off + 29], 0xC4, "expected jmp r4 lo byte");
+    }
+
+    #[test]
+    fn stage2_assembles_and_fits_3072b_budget() {
+        let bin = masm::assemble(STAGE2_ASM).expect("STAGE2_ASM must assemble cleanly");
+        eprintln!("STAGE2_ASM total: {} B (<= {} B)", bin.len(), SBL_STAGE2_MAX);
+        assert!(
+            bin.len() <= SBL_STAGE2_MAX,
+            "STAGE2_ASM is {} B, exceeds {SBL_STAGE2_MAX} B uniform 4 KB SRAM budget",
+            bin.len()
+        );
+    }
+
+    #[test]
+    fn kline_frame_roundtrip_and_crc32_vector() {
+        assert_eq!(ieee_crc32(b"123456789"), 0xCBF4_3926);
+
+        let payload = [0x53u8, 0x31];
+        let hdr = [ST_OK, 2, 0];
+        let crc = proto::crc16(&payload, proto::crc16(&hdr, 0xFFFF));
+        let mut wire = vec![0x5A, 0x10, 0x00, 0x00, 0x00, 0x00];
+        wire.push(0xA5);
+        wire.extend_from_slice(&hdr);
+        wire.extend_from_slice(&payload);
+        wire.push((crc >> 8) as u8);
+        wire.push((crc & 0xFF) as u8);
+        let (st, got) = parse_kline_reply(&wire).expect("must parse reply past echo");
+        assert_eq!(st, ST_OK);
+        assert_eq!(got, b"S1");
+    }
+}

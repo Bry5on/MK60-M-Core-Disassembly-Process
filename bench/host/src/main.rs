@@ -6,6 +6,7 @@ use anyhow::Result;
 use clap::{Parser, Subcommand, ValueEnum};
 use e46_mk60_tool_core::bridge::{Bridge, LinkKind};
 use e46_mk60_tool_core::ops::{self, Event};
+use e46_mk60_tool_core::sbl;
 use e46_mk60_tool_flash as flash;
 use std::io::{IsTerminal, Write};
 use std::time::Duration;
@@ -366,6 +367,38 @@ enum Cmd {
         #[arg(long)]
         keep_alive: bool,
     },
+    /// Phase 2 read-only SBL diagnostic: bootstrap Stage 1+2 SRAM SBL, verify Safety ASIC liveness
+    /// (PING x 2), read Block 0 CRC32, CHECK_FF second-to-last block, and 512 B LOAD_BUF roundtrip.
+    #[command(name = "sbl-ping")]
+    SblPing {
+        /// Force K-line-only transport (skip CAN_PROBE upgrade).
+        #[arg(long)]
+        kline_only: bool,
+        #[arg(long, default_value_t = 500)]
+        off_ms: u64,
+        #[arg(long, default_value_t = 10000)]
+        threshold_mv: u16,
+        #[arg(long, default_value_t = 40)]
+        first_delay: u64,
+        #[arg(long, default_value_t = 4)]
+        attempts: u64,
+    },
+    /// Phase 2 full 32 KB block write + verify + erase stress test on the empty second-to-last block
+    /// (aborts if not 100% 0xFF/0x0001; erases cleanly back to 0xFF when done).
+    #[command(name = "sbl-block-test")]
+    SblBlockTest {
+        /// Force K-line-only transport (skip CAN_PROBE upgrade).
+        #[arg(long)]
+        kline_only: bool,
+        #[arg(long, default_value_t = 500)]
+        off_ms: u64,
+        #[arg(long, default_value_t = 10000)]
+        threshold_mv: u16,
+        #[arg(long, default_value_t = 40)]
+        first_delay: u64,
+        #[arg(long, default_value_t = 4)]
+        attempts: u64,
+    },
     /// Assemble M-CORE assembly to hex bytes (offline; no device). The local assembler behind
     /// `mfg-exec-routine --asm`; also the primitive the masm-bless Ghidra harness uses.
     #[command(name = "masm")]
@@ -686,6 +719,18 @@ fn main() -> Result<()> {
                 std::fs::write(&out, &bytes)?;
                 log(Event::Log(format!("wrote {} bytes to {out}", bytes.len())));
             }
+        }
+        Cmd::SblPing { kline_only, off_ms, threshold_mv, first_delay, attempts } => {
+            sbl::sbl_ping_op(
+                &mut br, off_ms, threshold_mv, first_delay, attempts, b'0', 4800, 1, ext_edge,
+                kline_only, &mut log,
+            )?;
+        }
+        Cmd::SblBlockTest { kline_only, off_ms, threshold_mv, first_delay, attempts } => {
+            sbl::sbl_block_test_op(
+                &mut br, off_ms, threshold_mv, first_delay, attempts, b'0', 4800, 1, ext_edge,
+                kline_only, &mut log,
+            )?;
         }
         Cmd::DumpNvm => ops::dump_nvm(&mut br, &mut log)?,
         Cmd::Masm { .. } => unreachable!("masm is handled offline before the bridge opens"),

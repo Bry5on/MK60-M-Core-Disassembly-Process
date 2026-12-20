@@ -327,7 +327,7 @@ pub fn keepalive_run(br: &mut Bridge, can: bool, rx: Receiver<KaCmd>, sink: Sink
     Ok(())
 }
 
-fn hexs(b: &[u8]) -> String {
+pub(crate) fn hexs(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02X}")).collect::<Vec<_>>().join(" ")
 }
 
@@ -1092,7 +1092,7 @@ fn uds_request(br: &mut Bridge, t: Transport, addr: u8, req: &[u8]) -> Result<Op
 /// `len` = payload length (class + sub + params), and `sum = (len + sum(payload)) & 0xFF` (the firmware's
 /// sum loop covers buffer[0..=len], i.e. it includes the length byte). Confirmed against `mfg_frame_tx`
 /// (0x773bc), which builds replies as `[len][tag][payload][sum]` with the same sum.
-fn mfg_build_frame(payload: &[u8]) -> Vec<u8> {
+pub(crate) fn mfg_build_frame(payload: &[u8]) -> Vec<u8> {
     let len = payload.len() as u8;
     let sum = payload.iter().fold(len, |a, &b| a.wrapping_add(b));
     let mut f = Vec::with_capacity(payload.len() + 2);
@@ -1168,7 +1168,7 @@ fn mfg_enter_once(
 /// Send one already-built mfg frame on an OPEN session (does not enter or close), log the reply with our
 /// half-duplex echo stripped, and return the RAW capture (pass it to [`mfg_parse_reply`] with the frame as
 /// the echo). Used to send several frames in one session, e.g. the bootloader check.
-fn mfg_tx_one(br: &mut Bridge, frame: &[u8], sink: Sink) -> Vec<u8> {
+pub(crate) fn mfg_tx_one(br: &mut Bridge, frame: &[u8], sink: Sink) -> Vec<u8> {
     let mut rx: Vec<u8> = Vec::new();
     kline_settle_before_tx(br); // reuse path: clear a leftover reply so this capture stays frame-aligned
     if br.kline_tx(frame).is_ok() {
@@ -1238,7 +1238,7 @@ fn kline_capture_mfg_reply(br: &mut Bridge, frame: &[u8], idle: Duration, cap: D
 /// Like [`mfg_tx_one`] but SILENT: send a frame on an open session and return the raw capture without
 /// logging each exchange. Used by the MMIO sweep, which does one compact line per address instead of the
 /// full per-frame K/L/K/O trace.
-fn mfg_tx_one_quiet(br: &mut Bridge, frame: &[u8]) -> Vec<u8> {
+pub(crate) fn mfg_tx_one_quiet(br: &mut Bridge, frame: &[u8]) -> Vec<u8> {
     kline_settle_before_tx(br); // reuse path: clear a leftover reply so this capture stays frame-aligned
     if br.kline_tx(frame).is_ok() {
         kline_capture_mfg_reply(br, frame, Duration::from_millis(50), Duration::from_millis(500)).unwrap_or_default()
@@ -1261,7 +1261,7 @@ fn mfg_tx_one_quiet(br: &mut Bridge, frame: &[u8]) -> Vec<u8> {
 ///
 /// We match the marker at its expected position (tail[1], right after the length byte) first, then fall back
 /// to scanning; the checksum verification rejects a false hit on an `0xE4`/`0xE5` data byte inside a payload.
-fn mfg_parse_reply(rx: &[u8], echo: &[u8]) -> Option<(u8, Vec<u8>)> {
+pub(crate) fn mfg_parse_reply(rx: &[u8], echo: &[u8]) -> Option<(u8, Vec<u8>)> {
     // Skip our own echo at the front if present.
     let tail = if rx.starts_with(echo) { &rx[echo.len()..] } else { rx };
     let is_marker = |b: u8| b & 0xFE == 0xE4; // 0xE4 or 0xE5
@@ -1431,7 +1431,7 @@ fn exec_write_frame(addr: u32, bytes: &[u8]) -> Vec<u8> {
 /// the write counterpart of the `0xA4 'U'` read (which is `[0xA4,'U', addr8hex, len8hex]`). `0xA5 'R'`
 /// writes the value to ANY address (needs level 2). This is the command the dump uses to put LO/HI/START/
 /// END into the mailbox - the old `0xA5 'T'` path wrote the directory, so the mailbox never got the args.
-fn exec_write_word(addr: u32, value: u32) -> Vec<u8> {
+pub(crate) fn exec_write_word(addr: u32, value: u32) -> Vec<u8> {
     let mut p = vec![0xA5u8, b'R'];
     p.extend_from_slice(format!("{addr:08X}").as_bytes());
     p.extend_from_slice(format!("{value:08X}").as_bytes());
@@ -1656,7 +1656,7 @@ fn stage_to_upper_sram_stats(
 /// address/value fields land shifted), so each mailbox word is written and verified in isolation. Returns
 /// the value actually read back (== `value` on success; the last mismatching read otherwise). A short
 /// drain before each attempt clears a leftover ack so the write frame stays aligned.
-fn write_word_verified(br: &mut Bridge, addr: u32, value: u32) -> u32 {
+pub(crate) fn write_word_verified(br: &mut Bridge, addr: u32, value: u32) -> u32 {
     let mut seen = 0u32;
     for _ in 0..4 {
         let _ = kline_drain_stale(br, Duration::from_millis(12), Duration::from_millis(60));
@@ -2158,14 +2158,14 @@ const MBOX_ADDR: u32 = MBOX_START - MBOX_HDR; // 0x4012E8  mailbox header base (
 /// Runtime SRAM layout for 6 KB (`0x00400000..0x004017FF`: 811.3/817.3/818.3/820.3/870.3)
 /// vs 4 KB (`0x00400000..0x00400FFF`: 862.3 and other early 256 KB / 4 KB MK60 variants).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct SramLayout {
-    sram_end: u32,
-    buf_end: u32,
-    disc_scratch: u32,
-    exec_mark: u32,
-    reg_scratch: u32,
-    mbox_start: u32,
-    mbox_addr: u32,
+pub(crate) struct SramLayout {
+    pub(crate) sram_end: u32,
+    pub(crate) buf_end: u32,
+    pub(crate) disc_scratch: u32,
+    pub(crate) exec_mark: u32,
+    pub(crate) reg_scratch: u32,
+    pub(crate) mbox_start: u32,
+    pub(crate) mbox_addr: u32,
     /// Guaranteed-free upper SRAM slot for small internal helpers (`TOUCAN_DETECT_ASM`,
     /// `PARITY_CLEAR_ASM`, `PARITY_READ_ASM`, `FF_SCAN_ASM`, `CAN_DUMP_ASM`, max 234 B), clear of
     /// `MBOX+0x00..0x23`, VBR table, and `CAN_STREAM_ASM`.
@@ -2285,7 +2285,7 @@ impl SramLayout {
 /// Safely auto-detect 4 KB vs 6 KB SRAM using ONLY a read-only `0xA4 'U'` probe at `0x00401000`.
 /// Directly proven on 862.3 (4 KB SRAM): `0xA4 'U'` on unmapped `0x00401000` returns no reply and
 /// keeps the MCU alive, whereas `0xA5 'R'` writes to unmapped SRAM hang the MCU.
-fn detect_sram_layout(br: &mut Bridge, sink: Option<Sink>) -> SramLayout {
+pub(crate) fn detect_sram_layout(br: &mut Bridge, sink: Option<Sink>) -> SramLayout {
     let layout = match mfg_read_reply_probe(br, 0x0040_1000, 4) {
         Some((0x72, b)) if b.len() >= 4 => {
             let non_zero = b[..4].iter().any(|&x| x != 0);
@@ -2367,7 +2367,7 @@ fn discover_desc_zero_overflow(br: &mut Bridge, layout: SramLayout) -> Option<u3
 /// Discover `desc` on an already-open level-3 session. Tries zero-overflow signature probing first
 /// (zero bytes written past `desc+5`, ~150 ms) and falls back to the 24-byte `discovery_stub_at`
 /// only for unseen MK60 firmware layouts.
-fn mailbox_discover(br: &mut Bridge, layout: SramLayout, sink: Sink) -> Option<u32> {
+pub(crate) fn mailbox_discover(br: &mut Bridge, layout: SramLayout, sink: Sink) -> Option<u32> {
     let mbox_addr = layout.mbox_addr;
     if let Some(desc) = discover_desc_zero_overflow(br, layout) {
         sink(Event::Log(format!(
@@ -3601,13 +3601,13 @@ fn write_can_verify_hdr(br: &mut Bridge, hdr_addr: u32, entry_addr: u32, padded_
 /// Prepared upper-SRAM staging state for a routine (either CAN-loaded into free upper SRAM with
 /// `CAN_VERIFY_JUMP_ASM` staged in upper SRAM via `desc[0]`, or K-line upper-SRAM staged directly
 /// via `desc[0]` — writing ZERO bytes past `desc+5` in both paths).
-struct StagedRoutine {
-    desc: u32,
-    stage_addr: u32,
-    stage_bytes: Vec<u8>,
-    o_exec: Vec<u8>,
+pub(crate) struct StagedRoutine {
+    pub(crate) desc: u32,
+    pub(crate) stage_addr: u32,
+    pub(crate) stage_bytes: Vec<u8>,
+    pub(crate) o_exec: Vec<u8>,
     /// `Some((toucan, hdr_addr, load_addr, padded_len, sum16))` when uploaded via `CAN_LOADER_ASM`.
-    can_loaded: Option<(ToucanChannel, u32, u32, u32, u16)>,
+    pub(crate) can_loaded: Option<(ToucanChannel, u32, u32, u32, u16)>,
 }
 
 impl StagedRoutine {
@@ -3624,7 +3624,7 @@ impl StagedRoutine {
 
 /// Active Motorola TouCAN controller channel on dual-TouCAN MK60 silicon.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ToucanChannel {
+pub(crate) enum ToucanChannel {
     /// TouCAN A at `0x00FFFC80` (`MB15 = 0x00FFFDF0`, `IFLAG = 0x00FFFCA4`): 870.3, 820.3, 817.3.
     A,
     /// TouCAN B at `0x007FFC80` (`MB15 = 0x007FFDF0`, `IFLAG = 0x007FFCA4`): 862.3.
@@ -3640,10 +3640,17 @@ impl ToucanChannel {
         }
     }
 
-    fn label(self) -> &'static str {
+    pub(crate) fn label(self) -> &'static str {
         match self {
             ToucanChannel::A => "TouCAN A (0x00FFFC80)",
             ToucanChannel::B => "TouCAN B (0x007FFC80)",
+        }
+    }
+
+    pub(crate) fn base_addr(self) -> u32 {
+        match self {
+            ToucanChannel::A => 0x00FF_FC80,
+            ToucanChannel::B => 0x007F_FC80,
         }
     }
 }
@@ -3740,7 +3747,7 @@ fn select_toucan_channel(tcn_a: u16, tcn_b: u16, cfg_a: u16, cfg_b: u16) -> (Tou
 /// Detect which TouCAN controller (`0x00FFFC80` vs `0x007FFC80`) is active on this MK60, and
 /// whether it was halted (`was_halted = true`, meaning `run_parity_clear_once` should unhalt it).
 /// Staged in guaranteed-free upper SRAM (`layout.helper_stage_addr`) with zero bytes past `desc+5`.
-fn detect_toucan_channel(br: &mut Bridge, layout: SramLayout, desc: u32, sink: Sink) -> Result<(ToucanChannel, bool)> {
+pub(crate) fn detect_toucan_channel(br: &mut Bridge, layout: SramLayout, desc: u32, sink: Sink) -> Result<(ToucanChannel, bool)> {
     let mbox = layout.mbox_addr;
     let stub = crate::masm::assemble(TOUCAN_DETECT_ASM)
         .map_err(|e| anyhow!("internal TOUCAN_DETECT_ASM assembly error: {e}"))?;
@@ -3821,7 +3828,7 @@ fn run_parity_clear_once(br: &mut Bridge, layout: SramLayout, desc: u32, toucan:
 /// cables, `--kline-stage`, or unattached CAN.
 /// NOTE: must be called BEFORE writing user `MBOX+0x00..0x0F` args, since `can_upload_payload`
 /// temporarily uses `MBOX+0x00..0x0F` during the CAN upload and closes CAN before returning.
-fn stage_routine_auto(
+pub(crate) fn stage_routine_auto(
     br: &mut Bridge,
     layout: SramLayout,
     desc: u32,
@@ -5414,7 +5421,7 @@ fn log_frame_reply(br: &mut Bridge, frame: &[u8], sink: Sink) {
 /// other tag (e.g. 'c' negative) means the address wasn't readable but THE SESSION IS STILL ALIVE - the
 /// caller must advance, not re-enter. Distinguishing these is what keeps a scan from looping forever on an
 /// unreadable address.
-fn mfg_read_reply(br: &mut Bridge, addr: u32, len: u8) -> Option<(u8, Vec<u8>)> {
+pub(crate) fn mfg_read_reply(br: &mut Bridge, addr: u32, len: u8) -> Option<(u8, Vec<u8>)> {
     mfg_read_reply_raw(br, addr, len).0
 }
 
@@ -5933,7 +5940,7 @@ fn mfg_try_reuse(br: &mut Bridge, baud: u32, fmt: u8, sink: Sink) -> Option<Vec<
 /// the session LIVE (relay energised, K-line open) so the next op reuses it via [`mfg_try_reuse`] and skips
 /// the knock. A kept-alive session is ended explicitly with [`mfg_end_session`] (or by the module's ~14 s
 /// inactivity timeout). Every single-shot mfg op ends through this instead of dropping the relay directly.
-fn mfg_session_teardown(br: &mut Bridge, sink: Sink) {
+pub(crate) fn mfg_session_teardown(br: &mut Bridge, sink: Sink) {
     if keep_session_alive() {
         sink(Event::Log("  session left LIVE for reuse (KL15 still on) - the next op skips the knock. Run 'mfg end-session' to power down.".into()));
     } else {
@@ -5959,7 +5966,7 @@ pub fn mfg_end_session(br: &mut Bridge, sink: Sink) -> Result<()> {
 /// (read/frame/handshake/scan/dump) uses, so all of them work on both links. When keep-alive is enabled it
 /// first tries [`mfg_try_reuse`] to reuse a still-live session and skip the knock entirely.
 #[allow(clippy::too_many_arguments)]
-fn mfg_enter(
+pub(crate) fn mfg_enter(
     br: &mut Bridge,
     off_ms: u64,
     threshold_mv: u16,
@@ -6308,7 +6315,7 @@ pub fn mfg_dump_auto(
 /// Auto-detect the flash window top on an already-open mfg session using read-only `0xA4 'U'`
 /// boundary probes (`128 / 256 / 384 / 512 KB`). Shared by both `mfg_dump_fw` (slow K-line)
 /// and `mfg_can_dump` (fast CAN) so neither wastes time reading unmapped memory or clips 512 KB.
-fn detect_flash_top(br: &mut Bridge, prefix: &str, sink: Sink) -> u32 {
+pub(crate) fn detect_flash_top(br: &mut Bridge, prefix: &str, sink: Sink) -> u32 {
     let at_40k = matches!(mfg_read_reply_probe(br, 0x0004_0000, 4), Some((0x72, _)));
     br.kline_reset().ok();
     if !at_40k {
