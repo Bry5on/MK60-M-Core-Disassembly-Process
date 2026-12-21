@@ -63,6 +63,7 @@ enum Action {
     MfgLoopExec,
     MfgDump,
     SblInstall,
+    SblInstallHook,
     SblBoot,
     SblBootMfg,
     SblFlash,
@@ -98,7 +99,6 @@ enum LiveSession {
 /// Commands routed into an active `Boot to Bootloader` or `Boot to Mfg Diag` live session.
 enum RblCmd {
     Dump {
-        truncated: bool,
         cancel: Arc<AtomicBool>,
     },
     Update {
@@ -113,6 +113,9 @@ enum RblCmd {
     Delete {
         backup_dir: PathBuf,
         kline_only: bool,
+    },
+    InstallHook {
+        backup_dir: PathBuf,
     },
     BootMfg,
     MfgExec {
@@ -147,6 +150,12 @@ enum Msg {
     /// Worker installed or found an unhooked Recovery Bootloader and asks the UI thread whether to
     /// also install the Block 0 boot hook while keeping Layer 2 alive.
     PromptBootHook {
+        reply: Sender<bool>,
+    },
+    /// Worker detected that `Flash Binary` will modify Block 0 on an already-hooked module and
+    /// asks the UI thread for explicit confirmation while keeping Layer 2 alive.
+    PromptBlock0Change {
+        info: rbl::Block0ChangeInfo,
         reply: Sender<bool>,
     },
     /// Live Bootloader Session connected and ready for routed Dump / Flash / Update / Delete commands.
@@ -266,9 +275,9 @@ struct App {
     nvm_restore_base: String, // base address for "Restore NVM from file"
     fast_dump_can: bool,      // DUMP: use fast 500 kbps CAN (Gauge.S only); defaults off (stepped-up K-line)
     fast_flash_can: bool,     // FLASH: use fast 500 kbps CAN (Gauge.S only); defaults off (stepped-up K-line)
-    truncated_dump: bool,     // Dump Binary: stop at the data top (skip the erased 0xFF tail) instead of the full window
     pending_rbl_prompt: Option<(u32, u32, Sender<rbl::RblUpdateDecision>)>,
     pending_hook_prompt: Option<Sender<bool>>,
+    pending_block0_prompt: Option<(rbl::Block0ChangeInfo, Sender<bool>)>,
     // Live Bootloader or OEM Mfg Diag session (started by "Boot to Bootloader", optionally
     // transitioned to Mfg Diag via "Boot to Mfg Diag", closed by "Exit Bootloader" / "Exit Mfg Diag"):
     // holds the session alive with quiet 5 s keepalives so ops run with zero extra ignition cycles.
@@ -392,9 +401,9 @@ impl Default for App {
             nvm_restore_base: "0x000".into(),
             fast_dump_can: false,
             fast_flash_can: false,
-            truncated_dump: false,
             pending_rbl_prompt: None,
             pending_hook_prompt: None,
+            pending_block0_prompt: None,
             rbl_cmd: None,
             rbl_label: None,
             session_kind: LiveSession::None,
@@ -467,6 +476,28 @@ fn prompt_boot_hook_blocking(
 ) -> bool {
     let (rtx, rrx) = channel();
     if tx.send(Msg::PromptBootHook { reply: rtx }).is_err() {
+        return false;
+    }
+    loop {
+        match rrx.recv_timeout(Duration::from_secs(5)) {
+            Ok(yes) => return yes,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                let _ = sess.ping();
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return false,
+        }
+    }
+}
+
+/// Worker-side helper: warn the user before `Flash Binary` modifies Block 0 on an already-hooked
+/// module, pinging Layer 2 every 5 s so its 60 s idle auto-release never fires while reading.
+fn prompt_block0_change_blocking(
+    tx: &MsgTx,
+    sess: &mut e46_mk60_tool_core::sbl::SblSession<'_>,
+    info: rbl::Block0ChangeInfo,
+) -> bool {
+    let (rtx, rrx) = channel();
+    if tx.send(Msg::PromptBlock0Change { info, reply: rtx }).is_err() {
         return false;
     }
     loop {
@@ -658,8 +689,8 @@ impl App {
 
                     loop {
                         match cmd_rx.recv_timeout(Duration::from_secs(5)) {
-                            Ok(RblCmd::Dump { truncated, cancel }) => {
-                                let op_res = rbl::dump_flash_on_session(&mut sess, truncated, &cancel);
+                            Ok(RblCmd::Dump { cancel }) => {
+                                let op_res = rbl::dump_flash_on_session(&mut sess, &cancel);
                                 match op_res {
                                     Ok(data) => {
                                         let _ = tx.send(Msg::DumpData(data));
@@ -682,6 +713,7 @@ impl App {
                             }
                             Ok(RblCmd::Flash { path, backup_dir, kline_only: ko }) => {
                                 let tx_p = tx.clone();
+                                let tx_b0 = tx.clone();
                                 let op_res = rbl::sbl_flash_on_session(
                                     &mut sess,
                                     &path,
@@ -690,7 +722,19 @@ impl App {
                                     ko,
                                     None,
                                     move |s, st| prompt_outdated_rbl_blocking(&tx_p, s, st),
+                                    move |s, info| prompt_block0_change_blocking(&tx_b0, s, info),
                                 );
+                                let _ = tx.send(Msg::RblOpDone(op_res.map_err(|e| e.to_string())));
+                            }
+                            Ok(RblCmd::InstallHook { backup_dir }) => {
+                                let op_res = rbl::hook_block0_on_session(&mut sess, &backup_dir);
+                                if op_res.is_ok() {
+                                    let new_lbl = format!(
+                                        "Bootloader Active ({} KB, {tr_lbl})",
+                                        flash_size / 1024
+                                    );
+                                    let _ = tx.send(Msg::RblSessionReady { label: new_lbl });
+                                }
                                 let _ = tx.send(Msg::RblOpDone(op_res.map_err(|e| e.to_string())));
                             }
                             Ok(RblCmd::Delete { backup_dir, kline_only: ko }) => {
@@ -1186,6 +1230,9 @@ impl App {
                 Msg::PromptBootHook { reply } => {
                     self.pending_hook_prompt = Some(reply);
                 }
+                Msg::PromptBlock0Change { info, reply } => {
+                    self.pending_block0_prompt = Some((info, reply));
+                }
                 Msg::RblSessionReady { label } => {
                     self.rbl_label = Some(label);
                     self.session_kind = LiveSession::Bootloader;
@@ -1234,6 +1281,7 @@ impl App {
         let running_title = match self.current {
             Some(Action::MfgDump) => Some("FLASH DUMP"),
             Some(Action::SblInstall) => Some("INSTALL / UPDATE BOOTLOADER"),
+            Some(Action::SblInstallHook) => Some("INSTALL BOOT HOOK"),
             Some(Action::SblFlash) => Some("FLASH BINARY"),
             Some(Action::SblDelete) => Some("DELETE BOOTLOADER"),
             _ => None,
@@ -1590,21 +1638,6 @@ fn confirm_disable_cycle_ignition() -> bool {
     primary_chosen(result, "Relay")
 }
 
-/// Warn before enabling a truncated dump. Returns true to enable truncation, false to keep full dumps.
-fn confirm_enable_truncated_dump() -> bool {
-    let result = rfd::MessageDialog::new()
-        .set_level(rfd::MessageLevel::Warning)
-        .set_title("Truncated dump?")
-        .set_description(
-            "Truncated Dump stops at the top of real data and skips the erased 0xFF tail of the flash window, \
-             so it finishes faster.\n\nIf a module variant stores data in assumed 0xFF tail, a truncated dump \
-             will miss it. Leave this off for a complete image of the whole flash window.",
-        )
-        .set_buttons(rfd::MessageButtons::OkCancelCustom("Truncate".to_owned(), "Full".to_owned()))
-        .show();
-    primary_chosen(result, "Truncate")
-}
-
 /// Read live link status for the top-bar monitors, over the shared persistent connection (the caller opens
 /// it). Gauge.S: ping for identity + A5 ADC for ignition (battery/KL30 has no ADC -> None). K+DCAN cable:
 /// port open = present; ignition from the pin-1 modem line (battery/pin-16 isn't exposed -> None).
@@ -1709,7 +1742,7 @@ impl eframe::App for App {
         // Track start time for flash dump / flash / install / delete ops so the right-pane diagram shows B/s + ETA.
         if matches!(
             self.current,
-            Some(Action::MfgDump | Action::SblInstall | Action::SblFlash | Action::SblDelete)
+            Some(Action::MfgDump | Action::SblInstall | Action::SblInstallHook | Action::SblFlash | Action::SblDelete)
         ) {
             self.dump_t0.get_or_insert_with(Instant::now);
         } else {
@@ -1934,22 +1967,20 @@ impl eframe::App for App {
                 .on_hover_text(dump_hover)
                 .clicked()
             {
-                let truncated = self.truncated_dump;
                 let cancel = self.cancel.clone();
                 if rbl_on {
                     self.log("Dump Binary: dumping directly from active Bootloader Session...".to_string());
-                    self.send_rbl_cmd(Action::MfgDump, RblCmd::Dump { truncated, cancel });
+                    self.send_rbl_cmd(Action::MfgDump, RblCmd::Dump { cancel });
                 } else {
-                    self.log(match (use_can_dump, truncated) {
-                        (true, true) => "Dump Binary (CAN fast): probing Recovery Bootloader / OEM mfg, truncated at data top. Cancel with the top-bar X.",
-                        (true, false) => "Dump Binary (CAN fast): probing Recovery Bootloader / OEM mfg, full flash window over 500 kbps CAN. Cancel with the top-bar X.",
-                        (false, true) => "Dump Binary (K-line): probing Recovery Bootloader / OEM mfg (auto-negotiating fastest K-line baud), truncated at data top. Cancel with the top-bar X.",
-                        (false, false) => "Dump Binary (K-line): probing Recovery Bootloader / OEM mfg (auto-negotiating fastest K-line baud), full flash window. Cancel with the top-bar X.",
+                    self.log(if use_can_dump {
+                        "Dump Binary (CAN fast): probing Recovery Bootloader / OEM mfg, full flash window over 500 kbps CAN. Cancel with the top-bar X."
+                    } else {
+                        "Dump Binary (K-line): probing Recovery Bootloader / OEM mfg (auto-negotiating fastest K-line baud), full flash window. Cancel with the top-bar X."
                     });
                     self.start(Action::MfgDump, move |br, tx| {
                         let mut sink = |e: Event| { let _ = tx.send(Msg::Event(e)); };
                         let data = rbl::dump_binary_op(
-                            br, use_can_dump, truncated, 500, 10000, 40, 4, auto_ign, &cancel, &mut sink,
+                            br, use_can_dump, 500, 10000, 40, 4, auto_ign, &cancel, &mut sink,
                         )?;
                         let _ = tx.send(Msg::DumpData(data));
                         Ok(())
@@ -1960,17 +1991,6 @@ impl eframe::App for App {
             if !cable {
                 ui.add_enabled(idle_k, egui::Checkbox::new(&mut self.fast_dump_can, "Fast dump over CAN"))
                     .on_hover_text("Stream flash over 500 kbps CAN (Gauge.S only). Leave unchecked to use K-line (automatically negotiates the fastest stable K-line baud).");
-            }
-            // Truncated Dump: stop at the top of real data (skip the erased 0xFF tail) - faster, but may miss
-            // data in the upper flash on some variant. Enabling it pops a warning (native dialog, like the
-            // other checkboxes); cancelling the warning reverts to a full-window dump.
-            if ui.add_enabled(idle_k, egui::Checkbox::new(&mut self.truncated_dump, "Truncated Dump"))
-                .on_hover_text("Stop at the top of real data instead of dumping the whole 0x0..0x60000 window - faster, but could miss data in the erased upper region on some module variant. Off (full window) is the safe default.")
-                .changed()
-                && self.truncated_dump
-                && !confirm_enable_truncated_dump()
-            {
-                self.truncated_dump = false; // user cancelled the truncation warning - keep full-window dumps
             }
 
             // ---- FLASH ----
@@ -2133,6 +2153,7 @@ impl eframe::App for App {
                                         self.start(Action::SblFlash, move |br, tx| {
                                             let mut sink = |e: Event| { let _ = tx.send(Msg::Event(e)); };
                                             let tx_prompt = tx.clone();
+                                            let tx_b0 = tx.clone();
                                             rbl::sbl_flash_interactive_op(
                                                 br,
                                                 &path,
@@ -2145,6 +2166,7 @@ impl eframe::App for App {
                                                 !use_can_flash,
                                                 None,
                                                 move |sess, st| prompt_outdated_rbl_blocking(&tx_prompt, sess, st),
+                                                move |sess, info| prompt_block0_change_blocking(&tx_b0, sess, info),
                                                 &mut sink,
                                             )
                                         });
@@ -2194,6 +2216,50 @@ impl eframe::App for App {
             // 1. BOOTLOADER
             ui.add_space(12.0);
             ui.label(egui::RichText::new("BOOTLOADER").weak().small());
+            if ui
+                .add_enabled(rbl_action_ok, egui::Button::new("Install Boot Hook").min_size(big))
+                .on_hover_text(
+                    "Installs ONLY the Block 0 boot hook by talking directly to an already-installed flash Recovery Bootloader (never uses a RAM SBL). Verifies RBL3 CRC/parity, runs the 4-part live self-test, backs up stock Block 0 & Bank 0 shadow, and refuses if no valid bootloader is installed.",
+                )
+                .clicked()
+            {
+                self.kick_repaint();
+                let ok = rfd::MessageDialog::new()
+                    .set_level(rfd::MessageLevel::Info)
+                    .set_title("Install Block 0 Boot Hook?")
+                    .set_description(
+                        "This connects directly to the Recovery Bootloader already installed in flash (never uses a RAM SBL), verifies its CRC/parity and runs the 4-part live self-test, backs up stock Block 0 + Bank 0 shadow, and installs the Block 0 boot hook.\n\n\
+                         If no valid Recovery Bootloader is installed in flash, nothing will be modified. Continue?",
+                    )
+                    .set_buttons(rfd::MessageButtons::OkCancelCustom(
+                        "Install Boot Hook".to_owned(),
+                        "Cancel".to_owned(),
+                    ))
+                    .show();
+                if primary_chosen(ok, "Install Boot Hook") {
+                    let backup_dir = rbl::mk60_backup_dir();
+                    self.log("Install Boot Hook: connecting to flash Recovery Bootloader and running pre-hook verification...".to_string());
+                    if rbl_on {
+                        self.send_rbl_cmd(
+                            Action::SblInstallHook,
+                            RblCmd::InstallHook { backup_dir },
+                        );
+                    } else {
+                        self.start(Action::SblInstallHook, move |br, tx| {
+                            let mut sink = |e: Event| { let _ = tx.send(Msg::Event(e)); };
+                            rbl::sbl_install_hook_auto_op(
+                                br,
+                                &backup_dir,
+                                500,
+                                10000,
+                                auto_ign,
+                                true,
+                                &mut sink,
+                            )
+                        });
+                    }
+                }
+            }
             if ui
                 .add_enabled(rbl_action_ok, egui::Button::new("Delete Bootloader").min_size(big))
                 .on_hover_text(
@@ -2733,6 +2799,37 @@ impl eframe::App for App {
                 ))
                 .show();
             let _ = reply.send(primary_chosen(res, "Install Boot Hook"));
+        }
+
+        // Block 0 modification safety gate (only when Flash Binary finds Block 0 differs on an
+        // already-hooked module; never fires during Install Boot Hook or normal calibration flashes).
+        if let Some((info, reply)) = self.pending_block0_prompt.take() {
+            use rfd::{MessageButtons as B, MessageDialog as D, MessageLevel as L};
+            self.kick_repaint();
+            let detail = if info.live_orig_vec0 != info.target_orig_vec0 {
+                format!(
+                    "This image modifies Block 0 AND changes the app reset vector (orig_vec0 0x{:08X} -> 0x{:08X}).\n\n\
+                     This usually indicates a different MK60 software version.\n\
+                     Block 0 CRC: 0x{:08X} -> 0x{:08X}\n\n\
+                     The Recovery Bootloader hook will be preserved, but erasing Block 0 carries a brief power-loss risk. Continue?",
+                    info.live_orig_vec0, info.target_orig_vec0, info.live_crc, info.target_crc
+                )
+            } else {
+                format!(
+                    "This image modifies Block 0 on a module with the boot hook installed.\n\n\
+                     Block 0 CRC: 0x{:08X} -> 0x{:08X} (perr {} -> {}, orig_vec0 0x{:08X} unchanged)\n\n\
+                     Routine calibration/custom patches on the same SW base normally leave Block 0 untouched. \
+                     The boot hook will be preserved, but erasing Block 0 carries a brief power-loss risk. Continue?",
+                    info.live_crc, info.target_crc, info.live_perr, info.expected_perr, info.target_orig_vec0
+                )
+            };
+            let res = D::new()
+                .set_level(L::Warning)
+                .set_title("Block 0 will be modified")
+                .set_description(detail)
+                .set_buttons(B::OkCancelCustom("Flash Block 0".into(), "Cancel".into()))
+                .show();
+            let _ = reply.send(primary_chosen(res, "Flash Block 0"));
         }
 
         // Outdated Recovery Bootloader prompt (sent by Flash Binary worker while keeping Layer 2 alive).

@@ -4007,12 +4007,8 @@ fn can_upload_payload(
 /// CAN MB15 @ 0x00FFFDF0 streams 8-byte frames on IDs 0x680..0x69F with automatic burst retry
 /// and generic STATUS=0xEE parity-self-test verification + K-line fallback).
 ///
-/// Auto-sizing (when `len == 0` or `auto_truncate == true`): enters the mfg session ONCE and reuses
-/// it with zero extra ignition cycles:
-///   - `auto_truncate == true`: backward-scans from `ceiling` (default `0x80000`, safely below the
-///     `0x100000` parity mirror) via `mfg_find_data_top` to stop at the top of real non-0xFF data.
-///   - `len == 0 && !auto_truncate`: probes `0x060000` / `0x080000` to auto-size the full flash window
-///     (384 KB on 820.3/870.3, 512 KB on 817.3/862.3).
+/// Auto-sizing (when `len == 0`): enters the mfg session ONCE and probes `0x040000` / `0x060000` /
+/// `0x080000` to auto-size the full flash window (256 / 384 / 512 KB) with zero extra ignition cycles.
 #[allow(clippy::too_many_arguments)]
 pub fn mfg_can_dump(
     br: &mut Bridge,
@@ -4026,8 +4022,6 @@ pub fn mfg_can_dump(
     auto_ign: bool,
     addr: u32,
     len: u32,
-    auto_truncate: bool,
-    ceiling: u32,
     mut pace: u32,
     burst_frames: u32,
     mut stream: bool,
@@ -4061,27 +4055,7 @@ pub fn mfg_can_dump(
     sink(Event::Ign(true));
 
     // Resolve dump length on the already-live session (single ignition cycle).
-    let len = if auto_truncate {
-        let at_60k = matches!(mfg_read_reply(br, 0x0006_0000, 16), Some((0x72, _)));
-        br.kline_reset().ok();
-        let raw_top = if ceiling > addr { ceiling } else { 0x0008_0000 };
-        let scan_top = if at_60k { raw_top } else { raw_top.min(0x0006_0000) };
-        let top = match mfg_find_data_top(
-            br, off_ms, threshold_mv, first_delay, attempts, auto_ign, scan_top, addr, 0x1000, true, cancel, sink,
-        )? {
-            Some(t) if t > addr => t,
-            _ => {
-                mfg_session_teardown(br, sink);
-                sink(Event::Log("mfg can-dump auto-size: no data found above start address; nothing dumped.".into()));
-                return Ok(Vec::new());
-            }
-        };
-        let total = top.saturating_sub(addr);
-        sink(Event::Log(format!(
-            "mfg can-dump auto-size: 0x{addr:08X}..0x{top:08X} ({total} B) on the open session."
-        )));
-        total
-    } else if len == 0 {
+    let len = if len == 0 {
         let fw_top = detect_flash_top(br, "mfg can-dump auto-size", sink);
         ensure!(fw_top > addr, "mfg-can-dump: --addr (0x{addr:08X}) >= detected flash top (0x{fw_top:08X}).");
         fw_top - addr
@@ -6112,111 +6086,6 @@ pub fn mfg_dump(
 ///
 /// Recovery matches the dump: on a read miss it does the cheap dongle-side flush (`kline_reset`) + one retry
 /// and otherwise just keeps descending. It NEVER re-knocks - a re-knock on the car is an ignition cycle, and
-/// a miss during a backward scan means "past the top of readable memory", not a dead session, so descending
-/// is the right move. On success the session is left OPEN (`leave_open` via the `Some` return): the caller
-/// dumps on the same session, so the whole auto-size flow costs a single entry.
-#[allow(clippy::too_many_arguments)]
-fn mfg_find_data_top(
-    br: &mut Bridge,
-    off_ms: u64,
-    threshold_mv: u16,
-    first_delay: u64,
-    attempts: u64,
-    auto_ign: bool,
-    ceiling: u32,
-    floor: u32,
-    stride: u32,
-    // Skip the initial knock when the caller already holds an open mfg session (e.g. after a boundary check).
-    assume_live: bool,
-    cancel: &std::sync::atomic::AtomicBool,
-    sink: Sink,
-) -> Result<Option<u32>> {
-    let stride = stride.max(0x100);
-    sink(Event::Log(format!(
-        "auto-size: scanning backward from 0x{ceiling:08X} (step 0x{stride:X}, 16-byte samples) for the top of real data; the dump begins as soon as data is seen."
-    )));
-    // First sample is the stride-aligned address just below the ceiling.
-    let mut addr = (ceiling / stride).saturating_mul(stride);
-    addr = addr.saturating_sub(stride);
-    // Enter once, up front (unless the caller already holds the session open). We never re-knock during the
-    // scan (see the doc comment).
-    if !assume_live {
-        if mfg_enter(br, off_ms, threshold_mv, first_delay, attempts, b'0', 4800, 1, auto_ign, sink)?.is_none() {
-            sink(Event::Log("auto-size: could not enter the session; aborting.".into()));
-            return Ok(None);
-        }
-        std::thread::sleep(Duration::from_millis(200));
-    }
-    loop {
-        if cancel.load(Ordering::Relaxed) || cancel_requested() {
-            sink(Event::Log("auto-size: cancelled.".into()));
-            br.kline_close().ok();
-            return Ok(None);
-        }
-        if addr < floor {
-            br.kline_close().ok();
-            return Ok(None);
-        }
-        // Same recovery ladder as the dump: on a miss, flush (kline_reset) + one retry. No re-knock.
-        let reply = mfg_read_reply(br, addr, 16).or_else(|| {
-            br.kline_reset().ok();
-            std::thread::sleep(Duration::from_millis(10));
-            mfg_read_reply(br, addr, 16)
-        });
-        match reply {
-            // Readable ('r') and not entirely erased -> this is the top of the data. Leave the session OPEN
-            // so the caller dumps on it (no second entry = no second ignition cycle).
-            Some((0x72, d)) if !d.is_empty() && !d.iter().all(|&b| b == 0xFF) => {
-                let top = addr.saturating_add(stride);
-                sink(Event::Log(format!("auto-size: data at 0x{addr:08X} -> top 0x{top:08X}.")));
-                return Ok(Some(top));
-            }
-            // Readable but all-FF (erased), or not readable (past the top of mapped memory / a transient
-            // stall the flush didn't clear) -> keep descending. Either way we do NOT re-knock.
-            _ => {}
-        }
-        if addr % 0x10000 < stride {
-            sink(Event::Log(format!("  auto-size: 0x{addr:08X} blank, descending...")));
-        }
-        addr = addr.saturating_sub(stride);
-    }
-}
-
-/// Auto-sizing dump: find the top of the data with a backward scan (so the length is not a hardcoded guess),
-/// then dump `start`..top. Avoids truncating a flash that is larger than expected (e.g. the ZCP's calibration
-/// tail past 0x40000). `ceiling` is where the backward scan starts; `stride` its step (also the round-up).
-#[allow(clippy::too_many_arguments)]
-pub fn mfg_dump_auto(
-    br: &mut Bridge,
-    off_ms: u64,
-    threshold_mv: u16,
-    first_delay: u64,
-    attempts: u64,
-    start: u32,
-    ceiling: u32,
-    stride: u32,
-    auto_ign: bool,
-    cancel: &std::sync::atomic::AtomicBool,
-    sink: Sink,
-) -> Result<Vec<u8>> {
-    let top = match mfg_find_data_top(
-        br, off_ms, threshold_mv, first_delay, attempts, auto_ign, ceiling, start, stride, false, cancel, sink,
-    )? {
-        Some(t) if t > start => t,
-        _ => {
-            sink(Event::Log("auto-size: no data found above the start address; nothing dumped.".into()));
-            return Ok(Vec::new());
-        }
-    };
-    let total = top.saturating_sub(start);
-    sink(Event::Log(format!(
-        "auto-size: dumping 0x{start:08X}..0x{top:08X} ({total} bytes) on the same session (no re-entry)."
-    )));
-    // The scan left the session OPEN at the data top, so dump on it directly (assume_live = true): the whole
-    // auto-size flow is a single ignition cycle, not two.
-    mfg_dump(br, off_ms, threshold_mv, first_delay, attempts, start, total, auto_ign, true, cancel, sink)
-}
-
 /// Auto-detect the flash window top on an already-open mfg session using read-only `0xA4 'U'`
 /// boundary probes (`128 / 256 / 384 / 512 KB`). Shared by both `mfg_dump_fw` (slow K-line)
 /// and `mfg_can_dump` (fast CAN) so neither wastes time reading unmapped memory or clips 512 KB.
@@ -6259,11 +6128,9 @@ pub(crate) fn detect_flash_top(br: &mut Bridge, prefix: &str, sink: Sink) -> u32
     }
 }
 
-/// Dump the MK60 flash window over K-line (`0xA4 'U'`). Enters the mfg session ONCE, auto-detects
-/// the flash window top (`128 / 256 / 384 / 512 KB`) via [`detect_flash_top`], then dumps on the
-/// same session (one ignition cycle):
-///   - full (`truncated` = false): `0x0..fw_top` including the erased `0xFF` tail.
-///   - truncated (`truncated` = true): stops at the top of real data (first non-FF below `fw_top`).
+/// Dump the full MK60 flash window over K-line (`0xA4 'U'`). Enters the mfg session ONCE,
+/// auto-detects the flash window top (`128 / 256 / 384 / 512 KB`) via [`detect_flash_top`],
+/// then dumps `0x0..fw_top` on the same session (one ignition cycle).
 #[allow(clippy::too_many_arguments)]
 pub fn mfg_dump_fw(
     br: &mut Bridge,
@@ -6271,12 +6138,10 @@ pub fn mfg_dump_fw(
     threshold_mv: u16,
     first_delay: u64,
     attempts: u64,
-    truncated: bool,
     auto_ign: bool,
     cancel: &std::sync::atomic::AtomicBool,
     sink: Sink,
 ) -> Result<Vec<u8>> {
-    const STRIDE: u32 = 0x1000;
     // Enter once; keep the session open for auto-sizing AND the dump (one ignition cycle total).
     if mfg_enter(br, off_ms, threshold_mv, first_delay, attempts, b'0', 4800, 1, auto_ign, sink)?.is_none() {
         sink(Event::Log("dump: could not enter the mfg session; nothing dumped.".into()));
@@ -6284,29 +6149,11 @@ pub fn mfg_dump_fw(
     }
     std::thread::sleep(Duration::from_millis(200));
     let fw_top = detect_flash_top(br, "dump auto-size", sink);
-    // Decide the dump top.
-    let top = if truncated {
-        // Stop at the top of real data. Backward scan from fw_top - far below the 0x100000 ECC window, so the
-        // parity mirror can't fool it - and assume_live so we reuse the session we already entered.
-        match mfg_find_data_top(
-            br, off_ms, threshold_mv, first_delay, attempts, auto_ign, fw_top, 0, STRIDE, true, cancel, sink,
-        )? {
-            Some(t) if t > 0 => t.min(fw_top),
-            _ => {
-                sink(Event::Log("dump: no data found below the top; nothing dumped.".into()));
-                br.kline_close().ok();
-                return Ok(Vec::new());
-            }
-        }
-    } else {
-        fw_top
-    };
     sink(Event::Log(format!(
-        "dump: reading 0x00000000..0x{top:08X} ({top} bytes){} on the open session.",
-        if truncated { " - truncated at the data top" } else { " - full flash window" },
+        "dump: reading 0x00000000..0x{fw_top:08X} ({fw_top} bytes) - full flash window on the open session.",
     )));
     // assume_live = true: dump on the session we already entered (no second ignition cycle).
-    mfg_dump(br, off_ms, threshold_mv, first_delay, attempts, 0, top, auto_ign, true, cancel, sink)
+    mfg_dump(br, off_ms, threshold_mv, first_delay, attempts, 0, fw_top, auto_ign, true, cancel, sink)
 }
 
 

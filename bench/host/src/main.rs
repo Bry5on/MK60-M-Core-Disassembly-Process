@@ -208,19 +208,11 @@ enum Cmd {
     /// session (re-entering on any drop). The firmware dump over the OBD K-line.
     #[command(name = "mfg-dump")]
     MfgDump {
-        #[arg(long, value_parser = parse_hex32)]
+        #[arg(long, default_value = "0x00000000", value_parser = parse_hex32)]
         addr: u32,
-        /// Bytes to dump. Ignored with --auto (the length is found by the backward scan).
+        /// Bytes to dump (0/omitted = auto-size full flash window 256 / 384 / 512 KB).
         #[arg(long, default_value_t = 0, value_parser = parse_hex32)]
         len: u32,
-        /// Auto-size: backward-scan from --ceiling for the top of real data, then dump --addr..top (so a
-        /// flash larger than expected isn't truncated).
-        #[arg(long)]
-        auto: bool,
-        /// Where the auto-size backward scan starts (hex). Default 0x100000 (clears the E5 main body ~0xF6A24
-        /// and the E46 ZCP tail ~0x402F7).
-        #[arg(long, default_value = "0x100000", value_parser = parse_hex32)]
-        ceiling: u32,
         #[arg(long)]
         out: String,
         #[arg(long, default_value_t = 500)]
@@ -331,15 +323,9 @@ enum Cmd {
         /// Start address (hex, halfword-aligned; default 0x00000000).
         #[arg(long, default_value = "0x00000000", value_parser = parse_hex32)]
         addr: u32,
-        /// Byte length to dump (hex; 0/omitted = auto-size full flash 256 / 384 / 512 KB). Ignored with --auto.
+        /// Byte length to dump (hex; 0/omitted = auto-size full flash 256 / 384 / 512 KB).
         #[arg(long, default_value_t = 0, value_parser = parse_hex32)]
         len: u32,
-        /// Auto-size truncated: backward-scan from --ceiling to stop at the top of real non-0xFF data.
-        #[arg(long)]
-        auto: bool,
-        /// Where --auto backward scan starts (hex; default 0x80000, safely below the 0x100000 parity mirror).
-        #[arg(long, default_value = "0x80000", value_parser = parse_hex32)]
-        ceiling: u32,
         /// Output .bin file path.
         #[arg(long, default_value = "can_dump.bin")]
         out: String,
@@ -404,9 +390,6 @@ enum Cmd {
         /// Use fast 500 kbps CAN (Gauge.S only); defaults to off (stepped-up K-line).
         #[arg(long)]
         can: bool,
-        /// Stop at the top of real non-0xFF data instead of dumping the full flash window.
-        #[arg(long)]
-        truncated: bool,
         /// Output .bin file path.
         #[arg(long, default_value = "dump.bin")]
         out: String,
@@ -541,6 +524,9 @@ enum Cmd {
         /// Automatically update an outdated Recovery Bootloader in-place via CHAIN_SRAM before flashing.
         #[arg(long)]
         auto_update: bool,
+        /// Allow rewriting Block 0 on a hooked module without prompting (useful for non-interactive scripts).
+        #[arg(long)]
+        allow_block0: bool,
         /// Power-loss recovery drill: intentionally drop KL15 relay immediately after erasing this block index.
         #[arg(long)]
         abort_after_erase_block: Option<u8>,
@@ -834,11 +820,11 @@ fn main() -> Result<()> {
         Cmd::MfgMmioSweep { start, end, step, width, fast, off_ms, threshold_mv, first_delay, attempts } => {
             ops::mfg_mmio_sweep(&mut br, off_ms, threshold_mv, first_delay, attempts, b'0', 4800, 1, ext_edge, start, end, step, width, fast, &mut log)?
         }
-        Cmd::MfgDump { addr, len, auto, ceiling, out, off_ms, threshold_mv, first_delay, attempts, auto_ign } => {
+        Cmd::MfgDump { addr, len, out, off_ms, threshold_mv, first_delay, attempts, auto_ign } => {
             let never = std::sync::atomic::AtomicBool::new(false);
             let ext = auto_ign || cli.on_car;
-            let data = if auto {
-                ops::mfg_dump_auto(&mut br, off_ms, threshold_mv, first_delay, attempts, addr, ceiling, 0x1000, ext, &never, &mut log)?
+            let data = if len == 0 && addr == 0 {
+                ops::mfg_dump_fw(&mut br, off_ms, threshold_mv, first_delay, attempts, ext, &never, &mut log)?
             } else {
                 ops::mfg_dump(&mut br, off_ms, threshold_mv, first_delay, attempts, addr, len, ext, false, &never, &mut log)?
             };
@@ -891,12 +877,12 @@ fn main() -> Result<()> {
                 }
             }
         }
-        Cmd::MfgCanDump { addr, len, auto, ceiling, out, pace, burst, no_stream, off_ms, threshold_mv, first_delay, attempts, keep_alive } => {
+        Cmd::MfgCanDump { addr, len, out, pace, burst, no_stream, off_ms, threshold_mv, first_delay, attempts, keep_alive } => {
             ops::set_keep_session_alive(keep_alive);
             let cancel = std::sync::atomic::AtomicBool::new(false);
             let bytes = ops::mfg_can_dump(
                 &mut br, off_ms, threshold_mv, first_delay, attempts, b'0', 4800, 1, ext_edge,
-                addr, len, auto, ceiling, pace, burst, !no_stream, &cancel, &mut log,
+                addr, len, pace, burst, !no_stream, &cancel, &mut log,
             )?;
             if bytes.is_empty() {
                 log(Event::Log("mfg-can-dump produced no data - nothing to save.".into()));
@@ -917,10 +903,10 @@ fn main() -> Result<()> {
                 kline_only, &mut log,
             )?;
         }
-        Cmd::DumpBinary { can, truncated, out, off_ms, threshold_mv, first_delay, attempts } => {
+        Cmd::DumpBinary { can, out, off_ms, threshold_mv, first_delay, attempts } => {
             let cancel = std::sync::atomic::AtomicBool::new(false);
             let bytes = rbl::dump_binary_op(
-                &mut br, can, truncated, off_ms, threshold_mv, first_delay, attempts, ext_edge, &cancel, &mut log,
+                &mut br, can, off_ms, threshold_mv, first_delay, attempts, ext_edge, &cancel, &mut log,
             )?;
             if bytes.is_empty() {
                 log(Event::Log("dump-binary produced no data - nothing to save.".into()));
@@ -1013,7 +999,7 @@ fn main() -> Result<()> {
         Cmd::SblUpdate { no_cycle, kline_only, force, knock_baud, off_ms } => {
             rbl::sbl_update_op(&mut br, !no_cycle && !ext_edge, off_ms, kline_only, force, knock_baud, &mut log)?;
         }
-        Cmd::SblFlash { file, backup_dir, no_cycle, no_parallel, kline_only, auto_update, abort_after_erase_block, off_ms } => {
+        Cmd::SblFlash { file, backup_dir, no_cycle, no_parallel, kline_only, auto_update, allow_block0, abort_after_erase_block, off_ms } => {
             rbl::sbl_flash_op(
                 &mut br,
                 std::path::Path::new(&file),
@@ -1024,6 +1010,48 @@ fn main() -> Result<()> {
                 kline_only,
                 auto_update,
                 abort_after_erase_block,
+                |sess, info| {
+                    if allow_block0 {
+                        return true;
+                    }
+                    if !std::io::stdin().is_terminal() {
+                        eprintln!(
+                            "ERROR: Block 0 differs on a hooked module (orig_vec0 0x{:08X} -> 0x{:08X}, CRC 0x{:08X} -> 0x{:08X}). Re-run interactively or pass --allow-block0 to confirm.",
+                            info.live_orig_vec0, info.target_orig_vec0, info.live_crc, info.target_crc
+                        );
+                        return false;
+                    }
+                    if info.live_orig_vec0 != info.target_orig_vec0 {
+                        eprintln!(
+                            "\nWARNING: Block 0 differs AND app reset vector orig_vec0 changed (0x{:08X} -> 0x{:08X})!",
+                            info.live_orig_vec0, info.target_orig_vec0
+                        );
+                        eprintln!("This usually means the file is from a different SW version.");
+                    } else {
+                        eprintln!(
+                            "\nWARNING: Block 0 differs from the module (CRC 0x{:08X} -> 0x{:08X}, perr {} -> {}, orig_vec0 0x{:08X} unchanged).",
+                            info.live_crc, info.target_crc, info.live_perr, info.expected_perr, info.target_orig_vec0
+                        );
+                    }
+                    eprint!("Erase & rewrite Block 0 (preserving the boot hook)? [y/N]: ");
+                    let _ = std::io::stderr().flush();
+                    let (rtx, rrx) = std::sync::mpsc::channel();
+                    std::thread::spawn(move || {
+                        let mut line = String::new();
+                        let ok = std::io::stdin().read_line(&mut line).is_ok()
+                            && matches!(line.trim().to_ascii_lowercase().as_str(), "y" | "yes");
+                        let _ = rtx.send(ok);
+                    });
+                    loop {
+                        match rrx.recv_timeout(std::time::Duration::from_secs(5)) {
+                            Ok(yes) => return yes,
+                            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                                let _ = sess.ping();
+                            }
+                            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return false,
+                        }
+                    }
+                },
                 &mut log,
             )?;
         }
