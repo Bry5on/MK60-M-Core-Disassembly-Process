@@ -18,6 +18,7 @@ use eframe::egui;
 use e46_mk60_tool_core::bridge::{Bridge, Info, LinkKind};
 use e46_mk60_tool_core::masm;
 use e46_mk60_tool_core::ops::{self, Event};
+use e46_mk60_tool_core::rbl;
 use serialport::SerialPortType;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -58,12 +59,14 @@ enum Action {
     RelayOn,
     RelayOff,
     AdcRead,
-    MfgMmioRead,
-    MfgMmioSweep,
     MfgExecRoutine,
     MfgLoopExec,
-    MfgEndSession,
     MfgDump,
+    SblInstall,
+    SblBoot,
+    SblBootMfg,
+    SblFlash,
+    SblDelete,
     DumpNvm,
     Flash,
     Backup,
@@ -84,6 +87,48 @@ struct StatusReading {
     relay_trip_mv: Option<u16>, // firmware auto-dropped the relay (12V lost), if seen this poll
 }
 
+/// Active live session mode held by the background session worker thread.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LiveSession {
+    None,
+    Bootloader,
+    MfgDiag,
+}
+
+/// Commands routed into an active `Boot to Bootloader` or `Boot to Mfg Diag` live session.
+enum RblCmd {
+    Dump {
+        truncated: bool,
+        cancel: Arc<AtomicBool>,
+    },
+    Update {
+        backup_dir: PathBuf,
+        kline_only: bool,
+    },
+    Flash {
+        path: PathBuf,
+        backup_dir: PathBuf,
+        kline_only: bool,
+    },
+    Delete {
+        backup_dir: PathBuf,
+        kline_only: bool,
+    },
+    BootMfg,
+    MfgExec {
+        code: Vec<u8>,
+        no_mailbox: bool,
+        args: Vec<u32>,
+        verbose: bool,
+    },
+    MfgLoop {
+        code: Vec<u8>,
+        args: Vec<u32>,
+        data_mode: LoopSink,
+    },
+    Exit,
+}
+
 /// Messages from a worker thread to the UI thread.
 enum Msg {
     Event(Event),
@@ -92,8 +137,30 @@ enum Msg {
     DumpData(Vec<u8>),
     BackupSaved(PathBuf),
     Done(Result<(), String>),
-    /// The keepalive session worker exited (channel closed or bus error); carries any error.
-    KeepaliveEnded(Result<(), String>),
+    /// Worker discovered an outdated Recovery Bootloader during `Flash Binary` and needs a UI-thread
+    /// modal confirmation while keeping the Layer 2 session alive.
+    PromptOutdatedRbl {
+        live_crc: u32,
+        latest_crc: u32,
+        reply: Sender<rbl::RblUpdateDecision>,
+    },
+    /// Worker installed or found an unhooked Recovery Bootloader and asks the UI thread whether to
+    /// also install the Block 0 boot hook while keeping Layer 2 alive.
+    PromptBootHook {
+        reply: Sender<bool>,
+    },
+    /// Live Bootloader Session connected and ready for routed Dump / Flash / Update / Delete commands.
+    RblSessionReady {
+        label: String,
+    },
+    /// Bootloader transitioned cleanly into a live OEM manufacturing diag session (5 s keepalive).
+    MfgSessionReady {
+        label: String,
+    },
+    /// One routed command inside the live Bootloader/Mfg session completed (session stays open).
+    RblOpDone(Result<(), String>),
+    /// The live Bootloader Session exited cleanly or on error (port released).
+    RblSessionEnded(Result<(), String>),
 }
 
 /// The Loop Data selector. Reuses the core `LoopData` so the GUI and CLI share one enum and one
@@ -189,16 +256,6 @@ struct App {
     status_inflight: bool, // a status-poll worker is currently holding the port
     status_at: Instant,    // last status poll
     kwp_bytes: String,
-    // Seed->key calculator (offline): seed, the even sendKey subfn, and an optional per-image constant
-    // (for the 0x7E/0x7F folds, read from 1A 94). Plus the 1A 94 response to decode into those constants.
-    did_can: bool,
-    mmio_addr: String,    // mfg mmio-read: one MMIO/register address (exec stub)
-    mmio_width: u8,       // mfg mmio-read: access width 1/2/4 (non-M peripherals are 16-bit)
-    mfg_keep_alive: bool, // mfg: reuse a live session across ops (skip the per-op ignition knock)
-    mmio_sweep_start: String, // mfg mmio-sweep: first address (hex)
-    mmio_sweep_end: String,   // mfg mmio-sweep: last address (hex, inclusive)
-    mmio_sweep_step: String,  // mfg mmio-sweep: address stride (hex; blank = width)
-    mmio_sweep_fast: bool,    // mfg mmio-sweep: fast 0xA4 byte read (no exec stub), byte-width only
     exec_routine: String,     // mfg exec-routine: routine source - M-CORE assembly or raw hex (auto-detected)
     exec_no_mailbox: bool,    // mfg exec: skip mailbox setup (no r5=MBOX, no data buffer, no read-back) - raw exec
     exec_verbose: bool,       // mfg exec (single): log the full per-frame K/L/K/O staging transcript
@@ -207,8 +264,17 @@ struct App {
     exec_args: String,        // mfg exec Loop: hex arg words - LO, HI (START/END auto-derived; optional 3rd/4th override)
     scan_ms: String, // duration (ms) for Sniff + Wake-decode
     nvm_restore_base: String, // base address for "Restore NVM from file"
-    slow_dump: bool,          // Dump Binary: use legacy K-line 0xA4 'U' read instead of fast CAN stream
-    truncated_dump: bool, // Dump Binary: stop at the data top (skip the erased 0xFF tail) instead of the full window
+    fast_dump_can: bool,      // DUMP: use fast 500 kbps CAN (Gauge.S only); defaults off (stepped-up K-line)
+    fast_flash_can: bool,     // FLASH: use fast 500 kbps CAN (Gauge.S only); defaults off (stepped-up K-line)
+    truncated_dump: bool,     // Dump Binary: stop at the data top (skip the erased 0xFF tail) instead of the full window
+    pending_rbl_prompt: Option<(u32, u32, Sender<rbl::RblUpdateDecision>)>,
+    pending_hook_prompt: Option<Sender<bool>>,
+    // Live Bootloader or OEM Mfg Diag session (started by "Boot to Bootloader", optionally
+    // transitioned to Mfg Diag via "Boot to Mfg Diag", closed by "Exit Bootloader" / "Exit Mfg Diag"):
+    // holds the session alive with quiet 5 s keepalives so ops run with zero extra ignition cycles.
+    rbl_cmd: Option<Sender<RblCmd>>,
+    rbl_label: Option<String>,
+    session_kind: LiveSession,
 
     progress: Option<(u32, u32)>,
     dump_t0: Option<Instant>, // when the current Dump Binary (MfgDump) started, for the B/s + ETA readout
@@ -217,6 +283,8 @@ struct App {
     saved_oncar_lead: Option<u64>, // the Gauge.S on-car settle persisted to disk, same idea
 
     can: BTreeMap<u16, CanRow>,
+    show_can_monitor: bool, // hidden by default; auto-shown when Sniff / Wake + sniff + decode is used
+    adv_open: bool,         // tracks Advanced collapsible state so the left panel snaps back on close
     log: Vec<String>,
 
     backups: Vec<flash::BackupEntry>,
@@ -229,9 +297,6 @@ struct App {
     cancel: Arc<AtomicBool>, // cooperative stop for the dump loop
     // The single persistent serial connection, shared and serialized across all workers (see Conn).
     conn: Arc<Mutex<Conn>>,
-    // Live keepalive session: while Some, a dedicated worker holds the transport open and fires 3E every
-    // ~2s; the KWP box routes sends into it. Dropping this sender stops the worker (releases the port).
-    ka_cmd: Option<Sender<ops::KaCmd>>,
 }
 
 impl Default for App {
@@ -270,14 +335,6 @@ impl Default for App {
             status_inflight: false,
             status_at: Instant::now() - Duration::from_secs(10),
             kwp_bytes: "1A 94".into(),
-            did_can: false,
-            mmio_addr: "0x00FF8032".into(),
-            mmio_width: 2,
-            mfg_keep_alive: false,
-            mmio_sweep_start: "0x00EF8600".into(),
-            mmio_sweep_end: "0x00EF8F00".into(),
-            mmio_sweep_step: "0x100".into(),
-            mmio_sweep_fast: false,
             // default routine = a mailbox routine scaffold. mfg exec (mailbox setup on) prepends `r5 = MBOX`,
             // so this runs with r5 = the mailbox: it elevates via the SS4 gate, loads the args, sets up the
             // STATUS/COUNT outputs, leaves the main logic as a `<Fill me in>` placeholder, then de-elevates.
@@ -333,14 +390,22 @@ impl Default for App {
             exec_args: "0x00000000, 0x000000FF".into(),
             scan_ms: "3000".into(),
             nvm_restore_base: "0x000".into(),
-            slow_dump: false,
+            fast_dump_can: false,
+            fast_flash_can: false,
             truncated_dump: false,
+            pending_rbl_prompt: None,
+            pending_hook_prompt: None,
+            rbl_cmd: None,
+            rbl_label: None,
+            session_kind: LiveSession::None,
             progress: None,
             dump_t0: None,
             last_dump_total: None,
             saved_cable_lead,
             saved_oncar_lead,
             can: BTreeMap::new(),
+            show_can_monitor: false,
+            adv_open: false,
             log: vec!["Ready. Connect a K+DCAN Cable or a Gauge.S.".into()],
             backups: flash::list_backups(),
             restore_sel: 0,
@@ -350,8 +415,67 @@ impl Default for App {
             frames_drawn: 0,
             repaint_until: Instant::now(),
             cancel: Arc::new(AtomicBool::new(false)),
-            ka_cmd: None,
             conn: Arc::new(Mutex::new(Conn::default())),
+        }
+    }
+}
+
+impl Drop for App {
+    fn drop(&mut self) {
+        if let Some(tx) = self.rbl_cmd.take() {
+            let _ = tx.send(RblCmd::Exit);
+        }
+    }
+}
+
+/// Worker-side helper: ask the UI thread whether to update an outdated Recovery Bootloader, pinging
+/// Layer 2 every 5 s so its 60 s idle auto-release never fires while the user reads the dialog.
+fn prompt_outdated_rbl_blocking(
+    tx: &MsgTx,
+    sess: &mut e46_mk60_tool_core::sbl::SblSession<'_>,
+    st: rbl::RblStatus,
+) -> rbl::RblUpdateDecision {
+    let (rtx, rrx) = channel();
+    if tx
+        .send(Msg::PromptOutdatedRbl {
+            live_crc: st.live_crc,
+            latest_crc: st.latest_crc,
+            reply: rtx,
+        })
+        .is_err()
+    {
+        return rbl::RblUpdateDecision::Cancel;
+    }
+    loop {
+        match rrx.recv_timeout(Duration::from_secs(5)) {
+            Ok(dec) => return dec,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                let _ = sess.ping();
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                return rbl::RblUpdateDecision::Cancel;
+            }
+        }
+    }
+}
+
+/// Worker-side helper: ask the UI thread whether to install the Block 0 boot hook, pinging Layer 2
+/// every 5 s so its 60 s idle auto-release never fires while the user reads the dialog.
+fn prompt_boot_hook_blocking(
+    tx: &MsgTx,
+    sess: &mut e46_mk60_tool_core::sbl::SblSession<'_>,
+) -> bool {
+    let (rtx, rrx) = channel();
+    if tx.send(Msg::PromptBootHook { reply: rtx }).is_err() {
+        return false;
+    }
+    loop {
+        match rrx.recv_timeout(Duration::from_secs(5)) {
+            Ok(yes) => return yes,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                let _ = sess.ping();
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return false,
         }
     }
 }
@@ -405,8 +529,8 @@ impl App {
         if self.busy {
             return;
         }
-        if self.ka_cmd.is_some() {
-            self.log("Keepalive is holding the port - turn it off first.");
+        if self.rbl_cmd.is_some() {
+            self.log("Bootloader session is active - click \"Exit Bootloader\" first.");
             return;
         }
         self.busy = true;
@@ -444,8 +568,8 @@ impl App {
         if self.busy {
             return;
         }
-        if self.ka_cmd.is_some() {
-            self.log("Keepalive is holding the port - turn it off first.");
+        if self.rbl_cmd.is_some() {
+            self.log("Bootloader session is active - click \"Exit Bootloader\" first.");
             return;
         }
         self.busy = true;
@@ -473,68 +597,287 @@ impl App {
         });
     }
 
-    /// Start the keepalive session worker: it opens its own Bridge, holds the chosen transport open, and
-    /// fires 3E every ~2s so an extended session (e.g. after `10 87`) does not time out between the
-    /// manual steps of an auth chain. While it runs, the KWP box routes sends into it (same open
-    /// transport) and the other bus buttons are refused - the worker owns the port. NOT gated by `busy`,
-    /// so the UI stays live; stopped by dropping the sender (see `stop_keepalive`).
-    fn start_keepalive(&mut self) {
-        if self.ka_cmd.is_some() || self.busy {
+    /// Start a live Layer 2 Bootloader Session ("Boot to Bootloader"):
+    /// tries the 9600-baud boot-hook knock first and falls back to OEM mfg + tiny RAM jump stub if
+    /// unhooked, then holds Layer 2 alive with quiet 5 s PINGs so Dump / Flash / Update / Delete run
+    /// back-to-back with zero extra ignition cycles until the user clicks "Exit Bootloader".
+    fn start_rbl_session(&mut self, auto_ign: bool, kline_only: bool) {
+        if self.busy || self.rbl_cmd.is_some() {
             return;
         }
-        let (cmd_tx, cmd_rx) = channel::<ops::KaCmd>();
-        self.ka_cmd = Some(cmd_tx);
+        let (cmd_tx, cmd_rx) = channel::<RblCmd>();
+        self.rbl_cmd = Some(cmd_tx);
+        self.rbl_label = Some("Connecting to Bootloader...".into());
+        self.busy = true;
+        self.current = Some(Action::SblBoot);
+        self.progress = None;
+        self.cancel.store(false, Ordering::Relaxed);
+        ops::reset_cancel();
+
         let tx = self.tx.clone();
         let port = self.port_opt();
         let baud = self.baud;
         let link = self.link;
-        let can = self.did_can;
         let conn = self.conn.clone();
+        self.log("Boot to Bootloader: trying 9600-baud knock (falling back to OEM mfg + RAM stub if unhooked)...".to_string());
         thread::spawn(move || {
-            let r = (|| -> anyhow::Result<()> {
-                // Hold the connection lock for the whole keepalive session (it owns the port until stopped).
-                // Actions refuse and the status poll is gated off while keepalive runs, so nothing else waits.
-                let mut c = conn.lock().unwrap_or_else(|e| e.into_inner());
+            let mut c = conn.lock().unwrap_or_else(|e| e.into_inner());
+            let res = (|| -> anyhow::Result<()> {
                 let br = c.get(port.as_deref(), baud, link)?;
                 let mut sink = |e: Event| {
                     let _ = tx.send(Msg::Event(e));
                 };
-                let res = ops::keepalive_run(br, can, cmd_rx, &mut sink);
-                if res.is_err() {
-                    c.close();
+                let Some(mut sess) = rbl::connect_rbl_or_ram_jump(
+                    br, auto_ign, 500, 10000, 40, 4, kline_only, &mut sink,
+                )? else {
+                    return Ok(());
+                };
+
+                'session_loop: loop {
+                    let st = rbl::check_rbl_status(&mut sess)?;
+                    let meta_raw = sess.read_mem(rbl::RBL_META_ADDR, rbl::RBL_META_SIZE as u16)?;
+                    let hooked = rbl::SblMeta::parse(&meta_raw).is_ok();
+                    let flash_size = sess.flash_size;
+                    let tr_lbl = match sess.transport {
+                        e46_mk60_tool_core::sbl::SblTransport::Can => "500k CAN",
+                        e46_mk60_tool_core::sbl::SblTransport::Kline => "K-line",
+                    };
+                    let label = format!(
+                        "Bootloader Active ({} KB, {tr_lbl}{})",
+                        flash_size / 1024,
+                        if hooked { "" } else { ", no hook" }
+                    );
+                    sess.log(format!(
+                        "Bootloader session LIVE: {} KB, {tr_lbl}, CRC=0x{:08X} ({}), boot_hook={}. Dump / Flash / Update / Delete / Boot to Mfg Diag now run with zero extra ignition cycles.",
+                        flash_size / 1024,
+                        st.live_crc,
+                        if st.up_to_date { "up to date" } else { "update available" },
+                        hooked
+                    ));
+                    let _ = tx.send(Msg::RblSessionReady { label });
+
+                    loop {
+                        match cmd_rx.recv_timeout(Duration::from_secs(5)) {
+                            Ok(RblCmd::Dump { truncated, cancel }) => {
+                                let op_res = rbl::dump_flash_on_session(&mut sess, truncated, &cancel);
+                                match op_res {
+                                    Ok(data) => {
+                                        let _ = tx.send(Msg::DumpData(data));
+                                        let _ = tx.send(Msg::RblOpDone(Ok(())));
+                                    }
+                                    Err(e) => {
+                                        let _ = tx.send(Msg::RblOpDone(Err(e.to_string())));
+                                    }
+                                }
+                            }
+                            Ok(RblCmd::Update { backup_dir, kline_only: ko }) => {
+                                let tx_p = tx.clone();
+                                let op_res = rbl::sbl_update_on_session(
+                                    &mut sess,
+                                    &backup_dir,
+                                    ko,
+                                    move |s| prompt_boot_hook_blocking(&tx_p, s),
+                                );
+                                let _ = tx.send(Msg::RblOpDone(op_res.map_err(|e| e.to_string())));
+                            }
+                            Ok(RblCmd::Flash { path, backup_dir, kline_only: ko }) => {
+                                let tx_p = tx.clone();
+                                let op_res = rbl::sbl_flash_on_session(
+                                    &mut sess,
+                                    &path,
+                                    &backup_dir,
+                                    true,
+                                    ko,
+                                    None,
+                                    move |s, st| prompt_outdated_rbl_blocking(&tx_p, s, st),
+                                );
+                                let _ = tx.send(Msg::RblOpDone(op_res.map_err(|e| e.to_string())));
+                            }
+                            Ok(RblCmd::Delete { backup_dir, kline_only: ko }) => {
+                                let op_res = rbl::sbl_uninstall_on_session(&mut sess, &backup_dir, ko);
+                                let ok = op_res.is_ok();
+                                let _ = tx.send(Msg::RblOpDone(op_res.map_err(|e| e.to_string())));
+                                if ok {
+                                    sess.close();
+                                    break 'session_loop;
+                                }
+                            }
+                            Ok(RblCmd::BootMfg) => {
+                                break;
+                            }
+                            Ok(RblCmd::Exit) => {
+                                sess.log("Exiting Bootloader (REBOOT mode=0 -> normal app, keeping ignition ON)...".into());
+                                sess.close_keep_ign();
+                                break 'session_loop;
+                            }
+                            Ok(_) => {
+                                let _ = tx.send(Msg::RblOpDone(Err(
+                                    "Command not available in Bootloader session — click \"Boot to Mfg Diag\" or \"Exit Bootloader\" first."
+                                        .into(),
+                                )));
+                            }
+                            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                                sess.log("Bootloader channel closed — exiting Bootloader cleanly...".into());
+                                sess.close();
+                                break 'session_loop;
+                            }
+                            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                                if let Err(e) = sess.ping() {
+                                    sess.log(format!("Bootloader keepalive PING failed ({e}) — closing session."));
+                                    sess.close();
+                                    return Err(e);
+                                }
+                            }
+                        }
+                    }
+
+                    // Transition Bootloader -> live OEM Mfg Diag session (consumes `sess`, releasing `br` & `sink`).
+                    let mfg_baud = match rbl::boot_to_mfg_on_session(sess) {
+                        Ok(baud) => baud,
+                        Err(e) => {
+                            let _ = tx.send(Msg::RblOpDone(Err(e.to_string())));
+                            break 'session_loop;
+                        }
+                    };
+                    let label = format!("Mfg Diag Active ({mfg_baud} baud)");
+                    let _ = tx.send(Msg::MfgSessionReady { label });
+                    let _ = tx.send(Msg::RblOpDone(Ok(())));
+
+                    // Hold the OEM mfg diag session alive with a lightweight 4-byte 0xA4 'U'
+                    // keepalive every 5 s (preventing the MK60's ~14 s OEM idle timeout) so
+                    // MFG EXEC runs directly on this session with zero ignition cycles.
+                    loop {
+                        match cmd_rx.recv_timeout(Duration::from_secs(5)) {
+                            Ok(RblCmd::MfgExec { code, no_mailbox, args, verbose }) => {
+                                let op_res = ops::mfg_exec_routine_on_live_session(
+                                    br, &code, no_mailbox, &args, false, verbose, &mut sink,
+                                );
+                                let _ = tx.send(Msg::RblOpDone(op_res.map_err(|e| e.to_string())));
+                            }
+                            Ok(RblCmd::MfgLoop { code, args, data_mode }) => {
+                                let op_res = ops::mfg_loop_run_on_live_session(
+                                    br, &code, &args, data_mode, false, &mut sink,
+                                );
+                                match op_res {
+                                    Ok(out) => {
+                                        if data_mode == LoopSink::SaveBin {
+                                            let _ = tx.send(Msg::DumpData(out));
+                                        }
+                                        let _ = tx.send(Msg::RblOpDone(Ok(())));
+                                    }
+                                    Err(e) => {
+                                        let _ = tx.send(Msg::RblOpDone(Err(e.to_string())));
+                                    }
+                                }
+                            }
+                            Ok(RblCmd::Exit) => {
+                                break;
+                            }
+                            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                                br.kline_close().ok();
+                                if !auto_ign && !br.kind().is_cable() {
+                                    br.relay_set(false).ok();
+                                    sink(Event::Ign(false));
+                                }
+                                break 'session_loop;
+                            }
+                            Ok(_) => {
+                                let _ = tx.send(Msg::RblOpDone(Err(
+                                    "Command not available in Mfg Diag session — click \"Exit Mfg Diag\" first."
+                                        .into(),
+                                )));
+                            }
+                            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                                if !ops::mfg_session_ping(br) {
+                                    sink(Event::Log(
+                                        "Mfg Diag keepalive failed (module disconnected or timed out) — closing session."
+                                            .into(),
+                                    ));
+                                    br.kline_close().ok();
+                                    return Err(anyhow::anyhow!("Mfg Diag keepalive failed"));
+                                }
+                            }
+                        }
+                    }
+
+                    // Transition Mfg Diag -> Bootloader via RAM jump stub (zero ignition cycle!).
+                    sink(Event::Log(
+                        "Exit Mfg Diag: jumping back into Recovery Bootloader via RAM stub (zero ignition cycle)..."
+                            .into(),
+                    ));
+                    let jump_err = match rbl::jump_to_rbl_on_live_mfg(br, flash_size, kline_only, &mut sink) {
+                        Ok(new_sess) => {
+                            sess = new_sess;
+                            continue 'session_loop;
+                        }
+                        Err(e) => e,
+                    };
+                    sink(Event::Log(format!(
+                        "Exit Mfg Diag: could not jump back to Bootloader ({jump_err}) — closing session."
+                    )));
+                    br.kline_close().ok();
+                    if !auto_ign && !br.kind().is_cable() {
+                        br.relay_set(false).ok();
+                        sink(Event::Ign(false));
+                    } else {
+                        sink(Event::Log(
+                            "Cycle ignition OFF/ON to resume normal operation.".into(),
+                        ));
+                    }
+                    let _ = tx.send(Msg::RblOpDone(Err(jump_err.to_string())));
+                    break 'session_loop;
                 }
-                res
+                Ok(())
             })();
-            let _ = tx.send(Msg::KeepaliveEnded(r.map_err(|e| e.to_string())));
+            if res.is_err() {
+                c.close();
+            }
+            let _ = tx.send(Msg::RblSessionEnded(res.map_err(|e| e.to_string())));
         });
     }
 
-    /// Stop the keepalive session: dropping the command sender closes the worker's channel, so it
-    /// releases the transport and exits (reported back as `Msg::KeepaliveEnded`).
-    fn stop_keepalive(&mut self) {
-        self.ka_cmd = None;
+    fn stop_rbl_session(&mut self) {
+        if let Some(tx) = self.rbl_cmd.take() {
+            self.busy = true;
+            self.rbl_label = Some(match self.session_kind {
+                LiveSession::MfgDiag => "Exiting Mfg Diag...".into(),
+                _ => "Exiting Bootloader...".into(),
+            });
+            let _ = tx.send(RblCmd::Exit);
+        } else {
+            self.rbl_label = None;
+            self.session_kind = LiveSession::None;
+        }
     }
 
-    /// Send raw KWP service bytes. If a keepalive session is holding the transport, route them into that
-    /// worker (same open session - the one that keeps a seed valid between steps); otherwise fire a
-    /// one-shot `KwpCmd` job that opens/closes the transport itself. Shared by the KWP box and the
-    /// seed->key calculator's Send button.
-    fn send_kwp(&mut self, raw: Vec<u8>) {
-        if let Some(ka) = &self.ka_cmd {
-            if ka.send(ops::KaCmd::Send(raw)).is_err() {
-                self.ka_cmd = None;
-                self.log("Keepalive worker is gone; send not delivered.");
-            }
-        } else {
-            let can = self.did_can;
-            self.start(Action::KwpCmd, move |br, tx| {
-                let mut sink = |e: Event| {
-                    let _ = tx.send(Msg::Event(e));
-                };
-                ops::kwp_cmd(br, &raw, can, &mut sink)?;
-                Ok(())
-            });
+    /// Dispatch a command into an already-active live Bootloader Session.
+    fn send_rbl_cmd(&mut self, action: Action, cmd: RblCmd) {
+        let Some(ref tx) = self.rbl_cmd else {
+            return;
+        };
+        self.busy = true;
+        self.current = Some(action);
+        self.progress = None;
+        self.cancel.store(false, Ordering::Relaxed);
+        ops::reset_cancel();
+        if tx.send(cmd).is_err() {
+            self.rbl_cmd = None;
+            self.rbl_label = None;
+            self.busy = false;
+            self.current = None;
+            self.log("Bootloader session is gone; command not delivered.");
         }
+    }
+
+    /// Send raw KWP service bytes over K-line (one-shot `KwpCmd` job).
+    fn send_kwp(&mut self, raw: Vec<u8>) {
+        self.start(Action::KwpCmd, move |br, tx| {
+            let mut sink = |e: Event| {
+                let _ = tx.send(Msg::Event(e));
+            };
+            ops::kwp_cmd(br, &raw, &mut sink)?;
+            Ok(())
+        });
     }
 
     fn refresh_backups(&mut self) {
@@ -692,7 +1035,7 @@ impl App {
         // Title + default name follow the action that produced the bytes (still set until Msg::Done).
         let (title, name) = match self.current {
             Some(Action::MfgLoopExec) => ("Save loop data", "loopdata.bin"),
-            _ => ("Save CCP dump", "dump.bin"),
+            _ => ("Save MK60 binary dump", "dump.bin"),
         };
         match rfd::FileDialog::new()
             .set_title(title)
@@ -837,11 +1180,43 @@ impl App {
                     self.current = None;
                     self.kick_repaint();
                 }
-                Msg::KeepaliveEnded(res) => {
+                Msg::PromptOutdatedRbl { live_crc, latest_crc, reply } => {
+                    self.pending_rbl_prompt = Some((live_crc, latest_crc, reply));
+                }
+                Msg::PromptBootHook { reply } => {
+                    self.pending_hook_prompt = Some(reply);
+                }
+                Msg::RblSessionReady { label } => {
+                    self.rbl_label = Some(label);
+                    self.session_kind = LiveSession::Bootloader;
+                    self.busy = false;
+                    self.current = None;
+                    self.kick_repaint();
+                }
+                Msg::MfgSessionReady { label } => {
+                    self.rbl_label = Some(label);
+                    self.session_kind = LiveSession::MfgDiag;
+                    self.busy = false;
+                    self.current = None;
+                    self.kick_repaint();
+                }
+                Msg::RblOpDone(res) => {
                     if let Err(e) = res {
-                        self.log(format!("Keepalive error. {e}"));
+                        self.log(format!("Error. {e}"));
                     }
-                    self.ka_cmd = None; // worker gone; reflect in the toggle
+                    self.busy = false;
+                    self.current = None;
+                    self.kick_repaint();
+                }
+                Msg::RblSessionEnded(res) => {
+                    if let Err(e) = res {
+                        self.log(format!("Session error. {e}"));
+                    }
+                    self.rbl_cmd = None;
+                    self.rbl_label = None;
+                    self.session_kind = LiveSession::None;
+                    self.busy = false;
+                    self.current = None;
                     self.kick_repaint();
                 }
             }
@@ -856,9 +1231,16 @@ impl App {
         // Fallback end address before the first dump has reported a real total (auto-size discovers the
         // true top at dump time; this is just the initial bar scale).
         const FLASH: u32 = 0x40000;
-        let running = self.current == Some(Action::MfgDump);
+        let running_title = match self.current {
+            Some(Action::MfgDump) => Some("FLASH DUMP"),
+            Some(Action::SblInstall) => Some("INSTALL / UPDATE BOOTLOADER"),
+            Some(Action::SblFlash) => Some("FLASH BINARY"),
+            Some(Action::SblDelete) => Some("DELETE BOOTLOADER"),
+            _ => None,
+        };
+        let running = running_title.is_some();
         ui.horizontal(|ui| {
-            ui.label(egui::RichText::new("FLASH DUMP").weak().small());
+            ui.label(egui::RichText::new(running_title.unwrap_or("FLASH DUMP / TRANSFER")).weak().small());
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let (txt, col) = if running {
                     ("running", egui::Color32::from_rgb(60, 200, 120))
@@ -1182,13 +1564,13 @@ fn confirm_disable_auto_ign() -> bool {
         .set_title("Turn off auto-respond to ignition?")
         .set_description(
             "Without a cable that accurately reports ignition on the OBD port, it is MUCH harder to hit the \
-             knock window. Entry might take many, many key cycles and might never work.\n\nLeave this setting \
-             on if your cable accurately reports ignition. Only turn it off if you've confirmed your cable \
-             does not support this.",
+             knock window. Entry might take many, many key cycles and might never work.\n\nLeave Auto-Respond \
+             selected if your cable accurately reports ignition. Only switch to Manual if you've confirmed your \
+             cable does not support this.",
         )
-        .set_buttons(rfd::MessageButtons::OkCancelCustom("Turn Off".to_owned(), "Keep On".to_owned()))
+        .set_buttons(rfd::MessageButtons::OkCancelCustom("Manual".to_owned(), "Keep Auto-Respond".to_owned()))
         .show();
-    primary_chosen(result, "Turn Off")
+    primary_chosen(result, "Manual")
 }
 
 /// Warn before turning OFF "cycle ignition manually" on the Gauge.S. Unchecked = the dongle drives KL15
@@ -1198,10 +1580,10 @@ fn confirm_disable_cycle_ignition() -> bool {
         .set_level(rfd::MessageLevel::Warning)
         .set_title("Drive the ignition with a relay?")
         .set_description(
-            "Unchecking this means the dongle switches the module's ignition itself, which needs a relay \
+            "Switching to Relay mode means the dongle switches the module's ignition itself, which needs a relay \
              wired to Gauge.S.\n\nThe relay's low-trigger input has to go to pin EE on Gauge.S and the \
              ignition feedback (switched 12 V) to pin A5. Without that relay the dongle can't cycle the \
-             ignition.\n\nLeave this checked to cycle the key by hand on a live car.",
+             ignition.\n\nKeep Manual selected to cycle the key by hand on a live car.",
         )
         .set_buttons(rfd::MessageButtons::OkCancelCustom("Relay".to_owned(), "Manual".to_owned()))
         .show();
@@ -1275,6 +1657,20 @@ fn pill(ui: &mut egui::Ui, on: bool, label: &str) {
     ui.colored_label(col, label);
 }
 
+/// Button-styled segmented toggle option: matches standard buttons' shape/height, with toned-down
+/// light-grey fill + dark text when selected and standard grey when unselected.
+fn toggle_button(ui: &mut egui::Ui, selected: bool, label: &str, size: egui::Vec2) -> egui::Response {
+    let btn = if selected {
+        egui::Button::new(egui::RichText::new(label).color(egui::Color32::from_rgb(20, 20, 20)))
+            .fill(egui::Color32::from_rgb(184, 184, 184))
+            .wrap()
+            .min_size(size)
+    } else {
+        egui::Button::new(label).wrap().min_size(size)
+    };
+    ui.add(btn)
+}
+
 /// INPA-style status indicator for a RIGHT-TO-LEFT parent layout: adds value, dot, then label so it still
 /// reads `Label: ● 13.2V` left-to-right (a nested left-to-right `horizontal` gets reversed by the parent).
 /// `on` drives the dot colour (green/grey/dim); `text` is the value shown. `None` = not readable.
@@ -1310,8 +1706,11 @@ impl eframe::App for App {
             }
             self.saved_oncar_lead = oncar_hint;
         }
-        // Track the Dump Binary (MfgDump) start time so the right-pane diagram can show B/s + ETA.
-        if self.current == Some(Action::MfgDump) {
+        // Track start time for flash dump / flash / install / delete ops so the right-pane diagram shows B/s + ETA.
+        if matches!(
+            self.current,
+            Some(Action::MfgDump | Action::SblInstall | Action::SblFlash | Action::SblDelete)
+        ) {
             self.dump_t0.get_or_insert_with(Instant::now);
         } else {
             self.dump_t0 = None;
@@ -1328,8 +1727,8 @@ impl eframe::App for App {
             }
             // Live status poll (connection + ignition/battery) when idle. A short-lived worker opens the
             // port, reads, and reports, so the top-bar monitors refresh on their own - not just on Ping.
-            // Gated on idle so it never contends with a running op or the keepalive.
-            if self.ka_cmd.is_none() && !self.status_inflight
+            // Gated on idle so it never contends with a running op or live bootloader session.
+            if self.rbl_cmd.is_none() && !self.status_inflight
                 && self.status_at.elapsed() >= Duration::from_millis(1500)
             {
                 self.status_at = Instant::now();
@@ -1383,6 +1782,14 @@ impl eframe::App for App {
                     };
                     pill(ui, self.connected, label);
                     ui.separator();
+                    if !self.link.is_cable() && !self.on_car {
+                        ui.colored_label(
+                            egui::Color32::from_rgb(235, 175, 60),
+                            egui::RichText::new("[Relay]").small().strong(),
+                        )
+                        .on_hover_text("Relay ignition mode is active (Advanced -> RELAY / IGNITION).");
+                        ui.add_space(4.0);
+                    }
                     let ign_txt = match self.ign {
                         Some(true) => "on",
                         Some(false) => "off",
@@ -1397,6 +1804,10 @@ impl eframe::App for App {
                         (None, _) => "n/a".to_string(),
                     };
                     monitor_rtl(ui, "Battery", self.batt, &batt_txt);
+                    if let Some(ref lbl) = self.rbl_label {
+                        ui.add_space(8.0);
+                        pill(ui, true, lbl);
+                    }
                     if self.connected && self.link == LinkKind::GaugeS {
                         ui.add_space(8.0);
                         ui.label(
@@ -1410,26 +1821,32 @@ impl eframe::App for App {
             ui.add_space(4.0);
         });
 
-        egui::SidePanel::left("actions")
+        let adv_id = egui::Id::new("advanced_section");
+        let adv_open = self.adv_open;
+        let (panel_id, default_w) = if adv_open { ("actions_adv", 340.0) } else { ("actions", 200.0) };
+        egui::SidePanel::left(panel_id)
             .resizable(true)
-            .default_width(200.0)
+            .default_width(default_w)
             .width_range(170.0..=560.0)
             .show(ctx, |ui| {
-            // Free = not busy and keepalive not holding the port (the KWP box is the one exception - it
-            // routes its sends into the keepalive worker instead of opening the port itself).
-            let busy_free = !self.busy && self.ka_cmd.is_none();
+            // Free = not busy and no live Bootloader or Mfg Diag session holding the port.
+            let session_active = self.rbl_cmd.is_some();
+            let rbl_on = session_active && self.session_kind == LiveSession::Bootloader;
+            let mfg_on = session_active && self.session_kind == LiveSession::MfgDiag;
+            let busy_free = !self.busy && !session_active;
             let cable = self.link.is_cable();
-            // On a K+DCAN cable only the K-line path works: relay, A5 ADC, CAN, SPI, CCP and firmware flash
-            // are unavailable, so those buttons use `idle` (disabled on a cable) while cable-capable K-line /
-            // own-device actions use `idle_k`. The CAN KWP transport is also forced off below on a cable.
+            // On a K+DCAN cable only the K-line path works: relay, A5 ADC, CAN, and firmware flash
+            // are unavailable, so those buttons use `idle` (disabled on a cable) while cable-capable
+            // K-line / own-device actions use `idle_k`. Bootloader-capable actions (`rbl_action_ok`)
+            // stay enabled during a live Bootloader session; MFG EXEC (`mfg_action_ok`) stays enabled
+            // during a live Mfg Diag session and routes straight into it with zero ignition cycles!
             let idle = busy_free && !cable;
             let idle_k = busy_free;
+            let rbl_action_ok = !self.busy && !mfg_on;
+            let mfg_action_ok = !self.busy && !rbl_on;
             // The "external ignition edge" flag the mfg ops take: on a cable it's auto-respond-to-ignition
-            // (default on); on the Gauge.S it's on-car mode (default off = normal relay bench flow).
+            // (default on); on the Gauge.S it's on-car mode (default on = manual key cycle).
             let auto_ign = if cable { self.auto_ign } else { self.on_car };
-            if cable {
-                self.did_can = false; // KWP services must use K-line on a cable
-            }
             // Scroll only when the controls overflow a short window; the bar auto-hides otherwise.
             egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
             let big = egui::vec2(ui.available_width(), 30.0);
@@ -1499,89 +1916,50 @@ impl eframe::App for App {
                 });
             }
 
-            ui.add_space(12.0);
-            ui.label(egui::RichText::new("CAN").weak().small());
-            // Listen duration (ms) shared by Sniff and Wake + sniff + decode.
-            ui.horizontal(|ui| {
-                ui.label("ms");
-                ui.add_enabled(
-                    idle,
-                    egui::TextEdit::singleline(&mut self.scan_ms)
-                        .desired_width(60.0)
-                        .font(egui::TextStyle::Monospace),
-                );
-            });
-            let scan_ms = self.scan_ms.parse::<u64>().unwrap_or(3000);
-            if ui.add_enabled(idle, egui::Button::new("Sniff").min_size(big)).clicked() {
-                self.can.clear();
-                self.log(format!("Sniffing for {scan_ms} ms."));
-                let dur = Duration::from_millis(scan_ms);
-                self.start(Action::Sniff, move |br, tx| {
-                    let mut sink = |e: Event| {
-                        let _ = tx.send(Msg::Event(e));
-                    };
-                    let ids = ops::sniff(br, dur, &mut sink)?;
-                    let _ = tx.send(Msg::Event(Event::Log(format!("Saw {} IDs.", ids.len()))));
-                    Ok(())
-                });
-            }
-            // Wake the MK60 (handshake) so it broadcasts, then decode its telemetry.
-            if ui.add_enabled(idle, egui::Button::new("Wake + sniff + decode").min_size(big)).clicked() {
-                self.can.clear();
-                self.log(format!("Waking the MK60, then decoding its telemetry for {scan_ms} ms."));
-                let dur = Duration::from_millis(scan_ms);
-                self.start(Action::CanMonitor, move |br, tx| {
-                    let mut sink = |e: Event| {
-                        let _ = tx.send(Msg::Event(e));
-                    };
-                    ops::can_monitor(br, dur, true, &mut sink)?;
-                    Ok(())
-                });
-            }
-
             // ---- DUMP ----
             ui.add_space(12.0);
             ui.label(egui::RichText::new("DUMP").weak().small());
-            // One click dumps the whole E46 MK60 flash window (384 KB or 512 KB, auto-sized) - no address/length
-            // input. On Gauge.S, uses the fast 500 kbps CAN stream (~23 s) by default unless "Slow" is checked
-            // (legacy K-line 0xA4 'U'). K+DCAN cables always use K-line. Both paths honor "Truncated Dump" and
-            // "Cycle Ignition Manually".
-            let use_can = !cable && !self.slow_dump;
-            let dump_hover = if use_can {
-                "Dump the MK60 flash window into a .bin via the fast 500 kbps CAN stream (~21 s for 384 KB), auto-sizing 256 / 384 / 512 KB. Check \"Slow\" to use legacy K-line instead, or \"Truncated Dump\" to stop at the data top. Progress shows in the right pane; cancel with the top-bar X."
+            // One click dumps the whole MK60 flash window (256 / 384 / 512 KB, auto-sized).
+            // Tries Layer 2 Recovery Bootloader first (immune to the 180 ms cold-boot knock shift),
+            // falling back to OEM mfg mode on stock modules. Defaults to stepped-up K-line
+            // (auto-negotiating the fastest stable K-line baud); Gauge.S users can check
+            // "Fast dump over CAN" for 500 kbps CAN.
+            let use_can_dump = !cable && self.fast_dump_can;
+            let dump_hover = if use_can_dump {
+                "Dump the MK60 flash window into a .bin over 500 kbps CAN (tries Recovery Bootloader first, falling back to OEM mfg mode on stock modules). Progress shows in the right pane; cancel with the top-bar X."
             } else {
-                "Dump the whole E46 MK60 flash window 0x0..0x60000 via legacy K-line 0xA4 'U' into a .bin, including the erased 0xFF tail. Check \"Truncated Dump\" to stop at the data top instead. Progress shows in the right pane; cancel with the top-bar X."
+                "Dump the MK60 flash window into a .bin over K-line, automatically negotiating the fastest stable K-line baud (tries Recovery Bootloader first, falling back to OEM mfg mode on stock modules). Progress shows in the right pane; cancel with the top-bar X."
             };
-            if ui.add_enabled(idle_k, egui::Button::new("Dump Binary").min_size(big))
+            if ui.add_enabled(rbl_action_ok, egui::Button::new("Dump Binary").min_size(big))
                 .on_hover_text(dump_hover)
                 .clicked()
             {
                 let truncated = self.truncated_dump;
-                self.log(match (use_can, truncated) {
-                    (true, true) => "Dump Binary (CAN fast): auto-sizing data top, then streaming 0x0 to the data top (truncated). Cancel with the top-bar X.",
-                    (true, false) => "Dump Binary (CAN fast): auto-sizing flash window, then streaming full binary over 500 kbps CAN. Cancel with the top-bar X.",
-                    (false, true) => "Dump Binary (K-line slow): boundary check, then dumping 0x0 to the data top (truncated). Cancel with the top-bar X.",
-                    (false, false) => "Dump Binary (K-line slow): boundary check, then dumping the full flash window 0x0..0x60000. Cancel with the top-bar X.",
-                });
                 let cancel = self.cancel.clone();
-                self.start(Action::MfgDump, move |br, tx| {
-                    let mut sink = |e: Event| { let _ = tx.send(Msg::Event(e)); };
-                    let data = if use_can {
-                        ops::mfg_can_dump(
-                            br, 500, 10000, 40, 4, b'0', 4800, 1, auto_ign,
-                            0, 0, truncated, 0x80000, 0, 24, true, &cancel, &mut sink,
-                        )?
-                    } else {
-                        ops::mfg_dump_fw(br, 500, 10000, 40, 4, truncated, auto_ign, &cancel, &mut sink)?
-                    };
-                    let _ = tx.send(Msg::DumpData(data));
-                    Ok(())
-                });
+                if rbl_on {
+                    self.log("Dump Binary: dumping directly from active Bootloader Session...".to_string());
+                    self.send_rbl_cmd(Action::MfgDump, RblCmd::Dump { truncated, cancel });
+                } else {
+                    self.log(match (use_can_dump, truncated) {
+                        (true, true) => "Dump Binary (CAN fast): probing Recovery Bootloader / OEM mfg, truncated at data top. Cancel with the top-bar X.",
+                        (true, false) => "Dump Binary (CAN fast): probing Recovery Bootloader / OEM mfg, full flash window over 500 kbps CAN. Cancel with the top-bar X.",
+                        (false, true) => "Dump Binary (K-line): probing Recovery Bootloader / OEM mfg (auto-negotiating fastest K-line baud), truncated at data top. Cancel with the top-bar X.",
+                        (false, false) => "Dump Binary (K-line): probing Recovery Bootloader / OEM mfg (auto-negotiating fastest K-line baud), full flash window. Cancel with the top-bar X.",
+                    });
+                    self.start(Action::MfgDump, move |br, tx| {
+                        let mut sink = |e: Event| { let _ = tx.send(Msg::Event(e)); };
+                        let data = rbl::dump_binary_op(
+                            br, use_can_dump, truncated, 500, 10000, 40, 4, auto_ign, &cancel, &mut sink,
+                        )?;
+                        let _ = tx.send(Msg::DumpData(data));
+                        Ok(())
+                    });
+                }
             }
-            // Slow (Gauge.S only): fall back to legacy K-line 0xA4 'U' readout instead of fast 500 kbps CAN.
+            // Fast dump over CAN (Gauge.S only; defaults off): use 500 kbps CAN instead of stepped-up K-line.
             if !cable {
-                ui.add_enabled(idle_k, egui::Checkbox::new(&mut self.slow_dump, "Slow"))
-                    .on_hover_text("Use the legacy K-line 0xA4 'U' readout (~15-20 min) instead of the fast 500 kbps CAN stream (~23 s). Useful if CAN isn't wired.");
+                ui.add_enabled(idle_k, egui::Checkbox::new(&mut self.fast_dump_can, "Fast dump over CAN"))
+                    .on_hover_text("Stream flash over 500 kbps CAN (Gauge.S only). Leave unchecked to use K-line (automatically negotiates the fastest stable K-line baud).");
             }
             // Truncated Dump: stop at the top of real data (skip the erased 0xFF tail) - faster, but may miss
             // data in the upper flash on some variant. Enabling it pops a warning (native dialog, like the
@@ -1594,421 +1972,437 @@ impl eframe::App for App {
             {
                 self.truncated_dump = false; // user cancelled the truncation warning - keep full-window dumps
             }
-            // Gauge.S: cycle KL15 by hand (default) - the dongle times the knock off the A5 ignition edge, no
-            // relay needed. Unchecking -> the dongle drives the ignition via a wired relay (confirm dialog).
-            if !cable
-                && ui.add_enabled(idle_k, egui::Checkbox::new(&mut self.on_car, "Cycle Ignition Manually"))
-                    .on_hover_text("On a live car the key switches KL15; the dongle senses the ignition-on edge on A5 and knocks (no relay needed). Uncheck only if a relay is wired - low-trigger on EE, ignition feedback on A5 - to let the dongle drive the ignition itself.")
-                    .changed()
-                && !self.on_car
-                && !confirm_disable_cycle_ignition()
-            {
-                self.on_car = true; // user cancelled the relay-mode warning - keep manual cycling on
-            }
-            // K+DCAN cable: auto-respond to a sensed ignition edge (OBD pin 1) instead of blasting the knock
-            // while you cycle the key. Only shown on a cable; the Gauge.S uses the A5 ADC instead.
-            if cable
-                && ui.add_enabled(idle_k, egui::Checkbox::new(&mut self.auto_ign, "Auto-Respond to Ignition"))
-                    .on_hover_text("If the cable wires OBD pin 1 to a modem line, time the knock to the sensed ignition edge. Leave off to blast the knock while you cycle the key. Watch the log's ign-line readout to tune.")
-                    .changed()
-                && !self.auto_ign
-                && !confirm_disable_auto_ign()
-            {
-                self.auto_ign = true; // user cancelled the warning - keep it on
-            }
 
-            // ---- GAUGE.S FIRMWARE ----
+            // ---- FLASH ----
             ui.add_space(12.0);
-            ui.label(egui::RichText::new("GAUGE.S FIRMWARE").weak().small());
-            if ui.add_enabled(idle, egui::Button::new("Flash firmware").min_size(big)).clicked() {
-                self.flash_clicked();
-            }
-            if ui.add_enabled(idle, egui::Button::new("Back up FW").min_size(big)).clicked() {
-                self.backup_clicked();
-            }
-            // Indented: these act on existing backups (a subset of "Back up FW"), not new actions.
-            ui.indent("backups_group", |ui| {
-                if self.backups.is_empty() {
-                    ui.label(egui::RichText::new("no backups yet").weak().small());
+            ui.label(egui::RichText::new("FLASH").weak().small());
+            let use_can_flash = !cable && self.fast_flash_can;
+            if ui
+                .add_enabled(rbl_action_ok, egui::Button::new("Install/Update Bootloader").min_size(big))
+                .on_hover_text(
+                    "Install the persistent MK60 Recovery Bootloader (automatically backing up full stock flash + shadow rows first, with an optional Block 0 boot hook prompt), update an older bootloader in-place, or recover a module via the transient SRAM SBL.",
+                )
+                .clicked()
+            {
+                self.kick_repaint();
+                let transport_lbl = if use_can_flash { "Fast CAN (500 kbps)" } else { "K-line (auto-baud)" };
+                let backup_dir = rbl::mk60_backup_dir();
+                if rbl_on {
+                    self.log("Install/Update Bootloader: checking version & hook state on active Bootloader Session...".to_string());
+                    self.send_rbl_cmd(
+                        Action::SblInstall,
+                        RblCmd::Update { backup_dir, kline_only: !use_can_flash },
+                    );
                 } else {
-                    let n = self.backups.len();
-                    let sel_text = self
-                        .backups
-                        .get(self.restore_sel)
-                        .map(|b| b.display())
-                        .unwrap_or_default();
-                    egui::ComboBox::from_id_salt("restore_sel")
-                        .width(ui.available_width())
-                        // Elide the button text so a long name can't grow the combo past the panel.
-                        .selected_text(egui::RichText::new(elide(&sel_text, 22)).small())
-                        .show_ui(ui, |ui| {
-                            // Bound the width AND force wrap mode, so long names wrap to multiple
-                            // lines instead of growing the popup off-window.
-                            ui.set_max_width(220.0);
-                            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
-                            for i in 0..n {
-                                let text = egui::RichText::new(self.backups[i].display()).small();
-                                if ui.selectable_label(self.restore_sel == i, text).clicked() {
-                                    self.restore_sel = i;
+                    let ok = rfd::MessageDialog::new()
+                        .set_level(rfd::MessageLevel::Info)
+                        .set_title("Install / Update Recovery Bootloader")
+                        .set_description(format!(
+                            "Transport: {transport_lbl}\n\n\
+                             - If the Recovery Bootloader is already installed and outdated, it will be updated in-place (Block 0 untouched).\n\
+                             - If not yet installed, this backs up full stock flash + shadow rows to:\n  {}\n  verifies hardware guards, flashes & self-tests the Recovery Bootloader, then asks whether to also add the Block 0 boot hook.\n\n\
+                             Continue?",
+                            backup_dir.display()
+                        ))
+                        .set_buttons(rfd::MessageButtons::OkCancelCustom(
+                            "Continue".to_owned(),
+                            "Cancel".to_owned(),
+                        ))
+                        .show();
+                    if primary_chosen(ok, "Continue") {
+                        self.log(format!(
+                            "Install/Update Bootloader ({transport_lbl}): starting (backups -> {})...",
+                            backup_dir.display()
+                        ));
+                        let cancel = self.cancel.clone();
+                        self.start(Action::SblInstall, move |br, tx| {
+                            let mut sink = |e: Event| { let _ = tx.send(Msg::Event(e)); };
+                            let tx_p = tx.clone();
+                            rbl::sbl_install_or_update_op(
+                                br,
+                                &backup_dir,
+                                None,
+                                500,
+                                10000,
+                                40,
+                                4,
+                                auto_ign,
+                                !use_can_flash,
+                                &cancel,
+                                move |s| prompt_boot_hook_blocking(&tx_p, s),
+                                &mut sink,
+                            )
+                        });
+                    }
+                }
+            }
+            if rbl_on {
+                if ui
+                    .add_enabled(!self.busy, egui::Button::new("Boot to Mfg Diag").min_size(big))
+                    .on_hover_text(
+                        "Jump directly from the Recovery Bootloader into the OEM manufacturing diagnostic protocol (REBOOT mode=0 + immediate knock, zero ignition cycle) and hold the session alive for MFG EXEC.",
+                    )
+                    .clicked()
+                {
+                    self.log("Boot to Mfg Diag: jumping from Bootloader straight into OEM manufacturing diag protocol...".to_string());
+                    self.send_rbl_cmd(Action::SblBootMfg, RblCmd::BootMfg);
+                }
+                if ui
+                    .add_enabled(!self.busy, egui::Button::new("Exit Bootloader").min_size(big))
+                    .on_hover_text("Send REBOOT(mode=0) to resume the normal application while keeping ignition/relay ON.")
+                    .clicked()
+                {
+                    self.stop_rbl_session();
+                }
+            } else if mfg_on {
+                if ui
+                    .add_enabled(!self.busy, egui::Button::new("Exit Mfg Diag").min_size(big))
+                    .on_hover_text("Jump back from OEM manufacturing diagnostic mode into the Recovery Bootloader via RAM stub (zero ignition cycle).")
+                    .clicked()
+                {
+                    self.rbl_label = Some("Returning to Bootloader...".into());
+                    self.send_rbl_cmd(Action::SblBoot, RblCmd::Exit);
+                }
+            } else if ui
+                .add_enabled(idle_k, egui::Button::new("Boot to Bootloader").min_size(big))
+                .on_hover_text(
+                    "Connect to the MK60 Recovery Bootloader and hold the session live (tries the 9600-baud boot-hook knock first; if no hook is installed, enters OEM mfg and jumps via a tiny RAM stub). Dump Binary, Flash Binary, Install/Update, and Delete Bootloader then run with zero extra ignition cycles.",
+                )
+                .clicked()
+            {
+                self.start_rbl_session(auto_ign, !use_can_flash);
+            }
+            if ui
+                .add_enabled(rbl_action_ok, egui::Button::new("Flash Binary").min_size(big))
+                .on_hover_text(
+                    "Flash a 256 KB or 512 KB MK60 .bin via the installed Recovery Bootloader (uses active Bootloader Session if open; otherwise tries 9600-baud knock then OEM mfg + RAM jump stub). Auto-checks bootloader version and preserves current Block 0 hook state & shadow rows.",
+                )
+                .clicked()
+            {
+                self.kick_repaint();
+                let transport_lbl = if rbl_on {
+                    self.rbl_label.as_deref().unwrap_or("Active Bootloader Session").to_string()
+                } else if use_can_flash {
+                    "Fast CAN (500 kbps)".to_string()
+                } else {
+                    "K-line (auto-baud)".to_string()
+                };
+                match rfd::FileDialog::new()
+                    .set_title("Select MK60 binary (.bin) to flash")
+                    .add_filter("MK60 binary", &["bin"])
+                    .pick_file()
+                {
+                    Some(path) => {
+                        match std::fs::read(&path)
+                            .map_err(|e| anyhow::anyhow!("Could not read {}: {e}", path.display()))
+                            .and_then(|raw| rbl::validate_flash_image(&raw))
+                        {
+                            Ok((flash_size, _)) => {
+                                let ok = rfd::MessageDialog::new()
+                                    .set_level(rfd::MessageLevel::Warning)
+                                    .set_title("Flash MK60 Binary")
+                                    .set_description(format!(
+                                        "File: {}\nSize: {} KB\nTransport: {transport_lbl}\n\n\
+                                         Only modified blocks will be erased and reprogrammed (preserving your current Block 0 hook state and Bank 0/1 shadow rows).\n\n\
+                                         Start flashing?",
+                                        path.display(),
+                                        flash_size / 1024
+                                    ))
+                                    .set_buttons(rfd::MessageButtons::OkCancelCustom(
+                                        "Flash".to_owned(),
+                                        "Cancel".to_owned(),
+                                    ))
+                                    .show();
+                                if primary_chosen(ok, "Flash") {
+                                    let backup_dir = rbl::mk60_backup_dir();
+                                    self.log(format!(
+                                        "Flash Binary ({transport_lbl}): flashing {} ({} KB)...",
+                                        path.display(),
+                                        flash_size / 1024
+                                    ));
+                                    if rbl_on {
+                                        self.send_rbl_cmd(
+                                            Action::SblFlash,
+                                            RblCmd::Flash {
+                                                path,
+                                                backup_dir,
+                                                kline_only: !use_can_flash,
+                                            },
+                                        );
+                                    } else {
+                                        self.start(Action::SblFlash, move |br, tx| {
+                                            let mut sink = |e: Event| { let _ = tx.send(Msg::Event(e)); };
+                                            let tx_prompt = tx.clone();
+                                            rbl::sbl_flash_interactive_op(
+                                                br,
+                                                &path,
+                                                &backup_dir,
+                                                true,
+                                                auto_ign,
+                                                500,
+                                                10000,
+                                                true,
+                                                !use_can_flash,
+                                                None,
+                                                move |sess, st| prompt_outdated_rbl_blocking(&tx_prompt, sess, st),
+                                                &mut sink,
+                                            )
+                                        });
+                                    }
                                 }
                             }
-                        });
-                    ui.horizontal(|ui| {
-                        if ui.add_enabled(idle, egui::Button::new("Restore")).clicked() {
-                            self.restore_clicked();
+                            Err(e) => {
+                                self.log(format!("Flash Binary refused ({}): {e}", path.display()));
+                                rfd::MessageDialog::new()
+                                    .set_level(rfd::MessageLevel::Error)
+                                    .set_title("Invalid MK60 binary")
+                                    .set_description(format!(
+                                        "Cannot flash {}:\n\n{e}",
+                                        path.display()
+                                    ))
+                                    .set_buttons(rfd::MessageButtons::Ok)
+                                    .show();
+                            }
                         }
-                        if ui.add_enabled(idle, egui::Button::new("Delete")).clicked() {
-                            self.delete_selected_backup();
-                        }
-                    });
+                    }
+                    None => self.log("Flash Binary cancelled (no file selected)."),
                 }
-            });
+            }
+            if !cable {
+                ui.add_enabled(idle_k, egui::Checkbox::new(&mut self.fast_flash_can, "Fast flash over CAN"))
+                    .on_hover_text("Transfer flash data over 500 kbps CAN (Gauge.S only). Leave unchecked to use K-line (auto-negotiates the fastest stable K-line baud).");
+            }
 
             // ---- ADVANCED (everything else; collapsed by default) ----
-            // Use an UNINDENTED collapsing body: the default CollapsingHeader indents its content, which makes
-            // the full-width buttons (and long checkbox labels) request indent + full width and force the whole
-            // pane wider when expanded (egui grows a side panel to fit non-wrapping content). Unindented, the
-            // body lays out exactly like the flat panel, so the pane width stays put.
+            // Use an UNINDENTED collapsing body so full-width buttons don't grow the side panel.
+            // Only render the body once `panel_id` has switched to `"actions_adv"` so `"actions"`
+            // keeps its compact collapsed width and snaps right back when Advanced closes.
             ui.add_space(12.0);
-            let adv_id = ui.make_persistent_id("advanced_section");
-            egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), adv_id, false)
-                .show_header(ui, |ui| {
-                    ui.label(egui::RichText::new("Advanced").strong());
-                })
-                .body_unindented(|ui| {
+            let mut adv_state = egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), adv_id, false);
+            adv_state.set_open(self.adv_open);
+            let adv_header = adv_state.show_header(ui, |ui| {
+                ui.label(egui::RichText::new("Advanced").strong());
+            });
+            let adv_now_open = adv_header.is_open();
+            if adv_now_open != self.adv_open {
+                self.adv_open = adv_now_open;
+                ctx.request_repaint();
+            }
+            if adv_open && adv_now_open {
+            adv_header.body_unindented(|ui| {
 
+            // 1. BOOTLOADER
             ui.add_space(12.0);
-            // Top-level KWP transport selector: governs every KWP service below - the generic Send KWP,
-            // Read/Scan/Sweep common id (22), Read faults (17). Label on its own line + short toggle
-            // buttons so the row stays narrow (can't overflow the left panel).
-            ui.label(egui::RichText::new("KWP transport").weak().small());
-            let ka_on = self.ka_cmd.is_some();
-            // Transport is fixed while the keepalive holds a session open (can't switch bus mid-session).
-            ui.add_enabled_ui(!ka_on, |ui| {
+            ui.label(egui::RichText::new("BOOTLOADER").weak().small());
+            if ui
+                .add_enabled(rbl_action_ok, egui::Button::new("Delete Bootloader").min_size(big))
+                .on_hover_text(
+                    "Checks that the Recovery Bootloader is present in the second-to-last block, restores bit-exact stock Block 0 if hooked (preserving Bank 0 shadow), and erases the bootloader block back to 0xFF via the transient SRAM SBL.",
+                )
+                .clicked()
+            {
+                self.kick_repaint();
+                let ok = rfd::MessageDialog::new()
+                    .set_level(rfd::MessageLevel::Warning)
+                    .set_title("Delete Recovery Bootloader?")
+                    .set_description(
+                        "This checks if the Recovery Bootloader is installed in the second-to-last block, restores stock Block 0 if hooked (preserving the Bank 0 shadow row), and erases the bootloader block cleanly back to 0xFF.\n\n\
+                         The module will be returned to 100% factory stock. Continue?",
+                    )
+                    .set_buttons(rfd::MessageButtons::OkCancelCustom(
+                        "Delete Bootloader".to_owned(),
+                        "Cancel".to_owned(),
+                    ))
+                    .show();
+                if primary_chosen(ok, "Delete Bootloader") {
+                    let backup_dir = rbl::mk60_backup_dir();
+                    self.log("Delete Bootloader: verifying RBL3 presence, restoring stock Block 0 (if hooked), and erasing bootloader block...".to_string());
+                    if rbl_on {
+                        self.send_rbl_cmd(
+                            Action::SblDelete,
+                            RblCmd::Delete { backup_dir, kline_only: true },
+                        );
+                    } else {
+                        self.start(Action::SblDelete, move |br, tx| {
+                            let mut sink = |e: Event| { let _ = tx.send(Msg::Event(e)); };
+                            rbl::sbl_uninstall_auto_op(
+                                br,
+                                &backup_dir,
+                                500,
+                                10000,
+                                auto_ign,
+                                true,
+                                &mut sink,
+                            )
+                        });
+                    }
+                }
+            }
+
+            // 2. RELAY / IGNITION
+            ui.add_space(8.0);
+            ui.separator();
+            ui.add_space(4.0);
+            ui.label(egui::RichText::new("RELAY / IGNITION").weak().small());
+            // Segmented ignition-control toggle (global across DUMP, FLASH, and MFG EXEC).
+            // Always defaults on launch to Manual (Gauge.S) / Auto-Respond to Ignition (K+DCAN cable).
+            ui.add_enabled_ui(idle_k, |ui| {
                 ui.horizontal(|ui| {
-                    ui.selectable_value(&mut self.did_can, false, "K-line")
-                        .on_hover_text("E46 MK60 (DS2/KWP over K-line)");
-                    // CAN ISO-TP needs the Gauge.S; a K+DCAN cable has no CAN path here.
-                    ui.add_enabled_ui(!cable, |ui| {
-                        ui.selectable_value(&mut self.did_can, true, "CAN")
-                            .on_hover_text("E5/E9x MK60E5 (DCAN ISO-TP, 0x6F1/0x629)");
-                    });
+                    ui.spacing_mut().item_spacing.x = 3.0;
+                    let w = ((ui.available_width() - ui.spacing().item_spacing.x) / 2.0).max(40.0);
+                    let bsize = egui::vec2(w, 30.0);
+                    if !cable {
+                        if toggle_button(ui, self.on_car, "Manual", bsize)
+                            .on_hover_text("Cycle ignition by hand (default on a live car): the dongle senses the ignition-on edge on A5 and knocks — no relay needed.")
+                            .clicked()
+                        {
+                            self.on_car = true;
+                        }
+                        if toggle_button(ui, !self.on_car, "Relay", bsize)
+                            .on_hover_text("Bench relay mode: the dongle switches ignition itself via a wired relay (low-trigger on EE, ignition feedback on A5).")
+                            .clicked()
+                            && self.on_car
+                            && confirm_disable_cycle_ignition()
+                        {
+                            self.on_car = false;
+                        }
+                    } else {
+                        if toggle_button(ui, self.auto_ign, "Auto-Respond to Ignition", bsize)
+                            .on_hover_text("Auto-Respond to Ignition (default): time the knock to the sensed OBD pin 1 ignition edge.")
+                            .clicked()
+                        {
+                            self.auto_ign = true;
+                        }
+                        if toggle_button(ui, !self.auto_ign, "Manual", bsize)
+                            .on_hover_text("Blast the knock while you cycle the key (only use if your cable does not report OBD pin 1 ignition).")
+                            .clicked()
+                            && self.auto_ign
+                            && confirm_disable_auto_ign()
+                        {
+                            self.auto_ign = false;
+                        }
+                    }
                 });
             });
-            // Generic KWP sender: type the service bytes, the tool frames + checksums the rest. Stays
-            // usable while the keepalive holds the session - sends route into that worker (same open
-            // transport), so a seed from 27 FD survives while you compute and send 27 FE <key>.
-            let kwp_live = idle_k || ka_on;
+            if !cable {
+                let relay_ok = idle && self.batt != Some(false);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 3.0;
+                    let w = ((ui.available_width() - ui.spacing().item_spacing.x) / 2.0).max(40.0);
+                    let bsize = egui::vec2(w, 30.0);
+                    if ui.add_enabled(relay_ok, egui::Button::new("Relay ON").min_size(bsize))
+                        .on_hover_text("Energise the relay (ignition on). Needs 12 V on the board's main input.")
+                        .clicked()
+                    {
+                        self.start(Action::RelayOn, move |br, tx| {
+                            let mut sink = |e: Event| { let _ = tx.send(Msg::Event(e)); };
+                            ops::relay_on_checked(br, &mut sink).map(|_| ())
+                        });
+                    }
+                    if ui.add_enabled(idle, egui::Button::new("Relay OFF").min_size(bsize)).clicked() {
+                        self.start(Action::RelayOff, move |br, tx| {
+                            let mut sink = |e: Event| { let _ = tx.send(Msg::Event(e)); };
+                            ops::relay_set(br, false, &mut sink)
+                        });
+                    }
+                });
+                if self.batt == Some(false) {
+                    ui.label(egui::RichText::new("relay disabled: no 12 V on the main input").weak().small());
+                }
+                if ui.add_enabled(idle, egui::Button::new("Read Ignition Status").min_size(big))
+                    .on_hover_text("Read the A5 ignition-feedback pin (Gauge.S only).")
+                    .clicked()
+                {
+                    self.start(Action::AdcRead, move |br, tx| {
+                        let mut sink = |e: Event| { let _ = tx.send(Msg::Event(e)); };
+                        ops::adc_read(br, &mut sink)
+                    });
+                }
+            }
+
+            // 3. KWP (K-line only)
+            ui.add_space(8.0);
+            ui.separator();
+            ui.add_space(4.0);
+            ui.label(egui::RichText::new("KWP").weak().small());
             ui.horizontal(|ui| {
                 ui.label("kwp");
                 let w = (ui.available_width() - 8.0).max(60.0);
                 ui.add_enabled(
-                    kwp_live,
+                    idle_k,
                     egui::TextEdit::singleline(&mut self.kwp_bytes)
                         .desired_width(w)
                         .hint_text("1A 94")
                         .font(egui::TextStyle::Monospace),
                 );
             });
-            if ui.add_enabled(kwp_live, egui::Button::new("Send KWP").min_size(big)).clicked() {
+            if ui.add_enabled(idle_k, egui::Button::new("Send KWP").min_size(big)).clicked() {
                 match ops::parse_hex_bytes(&self.kwp_bytes) {
                     Ok(raw) => self.send_kwp(raw),
                     Err(e) => self.log(format!("bad KWP bytes: {e}")),
                 }
             }
-            // Keepalive toggle: hold the diagnostic session open (3E every ~2s) across the manual steps of
-            // an auth chain (10 87 -> 27 FD -> 27 FE <key> -> 27 FB) so it doesn't revert on the ~5s P3
-            // timeout. While on, the worker owns the port and the other bus buttons are disabled.
-            let mut hold = ka_on;
-            if ui
-                .add_enabled(idle_k || ka_on, egui::Checkbox::new(&mut hold, "Hold session (3E keepalive)"))
-                .on_hover_text(
-                    "Fire TesterPresent (3E) every ~2s to keep a 10 87 session alive between manual \
-                     commands - needed for seed/key chains. Other bus buttons are disabled while on.",
-                )
-                .changed()
-            {
-                if hold {
-                    self.start_keepalive();
-                } else {
-                    self.stop_keepalive();
+
+            // 4. CAN (Gauge.S only)
+            if !cable {
+                ui.add_space(8.0);
+                ui.separator();
+                ui.add_space(4.0);
+                ui.label(egui::RichText::new("CAN").weak().small());
+                ui.horizontal(|ui| {
+                    ui.label("ms");
+                    ui.add_enabled(
+                        idle,
+                        egui::TextEdit::singleline(&mut self.scan_ms)
+                            .desired_width(60.0)
+                            .font(egui::TextStyle::Monospace),
+                    );
+                });
+                let scan_ms = self.scan_ms.parse::<u64>().unwrap_or(3000);
+                if ui.add_enabled(idle, egui::Button::new("Sniff").min_size(big)).clicked() {
+                    self.can.clear();
+                    self.show_can_monitor = true;
+                    self.log(format!("Sniffing for {scan_ms} ms."));
+                    let dur = Duration::from_millis(scan_ms);
+                    self.start(Action::Sniff, move |br, tx| {
+                        let mut sink = |e: Event| {
+                            let _ = tx.send(Msg::Event(e));
+                        };
+                        let ids = ops::sniff(br, dur, &mut sink)?;
+                        let _ = tx.send(Msg::Event(Event::Log(format!("Saw {} IDs.", ids.len()))));
+                        Ok(())
+                    });
+                }
+                if ui.add_enabled(idle, egui::Button::new("Wake + sniff + decode").min_size(big)).clicked() {
+                    self.can.clear();
+                    self.show_can_monitor = true;
+                    self.log(format!("Waking the MK60, then decoding its telemetry for {scan_ms} ms."));
+                    let dur = Duration::from_millis(scan_ms);
+                    self.start(Action::CanMonitor, move |br, tx| {
+                        let mut sink = |e: Event| {
+                            let _ = tx.send(Msg::Event(e));
+                        };
+                        ops::can_monitor(br, dur, true, &mut sink)?;
+                        Ok(())
+                    });
                 }
             }
 
-            ui.add_space(8.0);
-            ui.separator();
-            ui.add_space(4.0);
-            ui.label(egui::RichText::new("Relay / ignition").weak().small());
-            // Ignition-timing relay rig (EE drive + A5 feedback on ANALOG2). FW >= 0x0012.
-            // Relay ON | Relay OFF share one row (both short, so they fit a narrow pane); "Read Ignition
-            // Status" gets its own full-width row below. (A 3-in-a-row layout forced the whole left pane wide
-            // because the long label couldn't wrap.) Relay ON is checked for 12 V (see relay_on_checked).
-            // Energising the relay needs 12 V present (else the coil chatters/buzzes). Grey those controls
-            // when the battery monitor says the supply is absent. Unknown (None, e.g. FW < 0x0013) stays
-            // enabled - relay_on_checked then does the reactive A5 check as a backstop.
-            let relay_ok = idle && self.batt != Some(false);
-            ui.horizontal(|ui| {
-                let w = ((ui.available_width() - ui.spacing().item_spacing.x) / 2.0).max(40.0);
-                let bsize = egui::vec2(w, 30.0);
-                if ui.add_enabled(relay_ok, egui::Button::new("Relay ON").min_size(bsize))
-                    .on_hover_text("Energise the relay (ignition on). Needs 12 V on the board's main input.")
-                    .clicked()
-                {
-                    self.start(Action::RelayOn, move |br, tx| {
-                        let mut sink = |e: Event| { let _ = tx.send(Msg::Event(e)); };
-                        ops::relay_on_checked(br, &mut sink).map(|_| ())
-                    });
-                }
-                if ui.add_enabled(idle, egui::Button::new("Relay OFF").min_size(bsize)).clicked() {
-                    self.start(Action::RelayOff, move |br, tx| {
-                        let mut sink = |e: Event| { let _ = tx.send(Msg::Event(e)); };
-                        ops::relay_set(br, false, &mut sink)
-                    });
-                }
-            });
-            if self.batt == Some(false) {
-                ui.label(egui::RichText::new("relay disabled: no 12 V on the main input").weak().small());
-            }
-            if ui.add_enabled(idle, egui::Button::new("Read Ignition Status").min_size(big))
-                .on_hover_text("Read the A5 ignition-feedback pin (Gauge.S only).")
-                .clicked()
-            {
-                self.start(Action::AdcRead, move |br, tx| {
-                    let mut sink = |e: Event| { let _ = tx.send(Msg::Event(e)); };
-                    ops::adc_read(br, &mut sink)
-                });
-            }
-            ui.add_space(8.0);
-            ui.separator();
-            ui.add_space(4.0);
-            ui.label(egui::RichText::new("mfg MMIO").weak().small());
-            // single-address MMIO read probe: a stub reads ONE register (word by default) into scratch and
-            // reports it. One address per run so a faulting/hanging probe is isolated. Hunts the flash ctrl.
-            ui.horizontal(|ui| {
-                ui.label("read");
-                ui.add_enabled(idle_k, egui::TextEdit::singleline(&mut self.mmio_addr).desired_width(90.0).font(egui::TextStyle::Monospace))
-                    .on_hover_text("MMIO/register address to read via an exec stub. Sanity: 0xFF8032 (UART) = 0x00D8. Hunt the flash controller in the 0xEF8xxx gaps. A bad read can HANG (KL30 power-cycle to recover).");
-                egui::ComboBox::from_id_salt("mmio_width")
-                    .selected_text(match self.mmio_width { 1 => "byte", 4 => "word", _ => "halfword" })
-                    .show_ui(ui, |ui| {
-                        ui.selectable_value(&mut self.mmio_width, 2, "halfword");
-                        ui.selectable_value(&mut self.mmio_width, 1, "byte");
-                        ui.selectable_value(&mut self.mmio_width, 4, "word");
-                    });
-            });
-            // mfg mmio-sweep inputs sit directly under the single-read address, so both actions share one
-            // combined input group: the single read uses mmio+width, the range sweep uses start..=end + step.
-            ui.horizontal(|ui| {
-                ui.label("sweep");
-                ui.add_enabled(idle_k, egui::TextEdit::singleline(&mut self.mmio_sweep_start).desired_width(80.0).font(egui::TextStyle::Monospace))
-                    .on_hover_text("First address (hex, inclusive).");
-                ui.label("..");
-                ui.add_enabled(idle_k, egui::TextEdit::singleline(&mut self.mmio_sweep_end).desired_width(80.0).font(egui::TextStyle::Monospace))
-                    .on_hover_text("Last address (hex, inclusive).");
-                ui.label("step");
-                ui.add_enabled(idle_k, egui::TextEdit::singleline(&mut self.mmio_sweep_step).desired_width(56.0).font(egui::TextStyle::Monospace))
-                    .on_hover_text("Address stride (hex). Blank = access width.");
-                ui.add_enabled(idle_k, egui::Checkbox::new(&mut self.mmio_sweep_fast, "fast (0xA4)"))
-                    .on_hover_text("Fast mode: one 0xA4 'U' byte read per address (no exec stub) - far quicker, but byte-width only, and an unreadable address just advances instead of stopping.");
-            });
-            if ui.add_enabled(idle_k, egui::Button::new("mfg mmio-read (one reg)").min_size(big)).clicked() {
-                let addr = parse_hex(&self.mmio_addr).unwrap_or(0x00FF_8032);
-                let width = self.mmio_width;
-                self.log(format!("mfg mmio-read: 0x{addr:08X} (w{width}) via exec stub. Read-only; one address."));
-                self.start(Action::MfgMmioRead, move |br, tx| {
-                    let mut sink = |e: Event| { let _ = tx.send(Msg::Event(e)); };
-                    ops::mfg_mmio_read(br, 500, 10000, 40, 4, b'0', 4800, 1, auto_ign, addr, width, &mut sink)
-                });
-            }
-            // mfg mmio-sweep: read a RANGE of registers in ONE reused session (one knock) at the chosen width.
-            // Compact per-address output + a mapped summary. Uses the same stub as mmio-read; keep-alive is
-            // forced on for the sweep. A hang stops it (KL30 to recover, resume from the next address).
-            if ui.add_enabled(idle_k, egui::Button::new("mfg mmio-sweep (range, one knock)").min_size(big))
-                .on_hover_text("Read start..=end at the mmio width, one exec per address, reusing one session. A hang stops the sweep - KL30 power-cycle, then resume from the next address.")
-                .clicked()
-            {
-                let start = parse_hex(&self.mmio_sweep_start).unwrap_or(0x00EF_8600);
-                let end = parse_hex(&self.mmio_sweep_end).unwrap_or(0x00EF_8F00);
-                let step = parse_hex(&self.mmio_sweep_step).unwrap_or(0);
-                let fast = self.mmio_sweep_fast;
-                let width = if fast { 1 } else { self.mmio_width };
-                self.log(format!("mfg mmio-sweep: 0x{start:08X}..=0x{end:08X} step 0x{step:X} (w{width}{}). One knock, reused per address.", if fast { ", fast 0xA4" } else { "" }));
-                self.start(Action::MfgMmioSweep, move |br, tx| {
-                    let mut sink = |e: Event| { let _ = tx.send(Msg::Event(e)); };
-                    ops::mfg_mmio_sweep(br, 500, 10000, 40, 4, b'0', 4800, 1, auto_ign, start, end, step, width, fast, &mut sink)
-                });
-            }
-            // Session reuse: when checked, the ops leave the mfg session LIVE (KL15 on) instead of dropping it,
-            // and each next op reuses it - skipping the ignition knock. The module still times the session out
-            // after ~14 s idle, so a stale session just re-knocks. "end session" powers the module down. (A bad
-            // read that HANGS the module still needs a KL30 cycle.) Sits below the mmio actions it governs.
-            ui.horizontal(|ui| {
-                if ui
-                    .add_enabled(idle_k, egui::Checkbox::new(&mut self.mfg_keep_alive, "Keep session alive (reuse, skip re-knock)"))
-                    .on_hover_text("Leave the mfg session live between ops and reuse it, so a run of probes needs one ignition knock instead of one per op. End it with the button to the right.")
-                    .changed()
-                {
-                    ops::set_keep_session_alive(self.mfg_keep_alive);
-                    self.log(if self.mfg_keep_alive {
-                        "mfg: keep-session-alive ON - ops leave KL15 on and reuse the live session (one knock per run)."
-                    } else {
-                        "mfg: keep-session-alive OFF - ops knock fresh and drop KL15 at the end (original behaviour)."
-                    });
-                }
-                if ui
-                    .add_enabled(idle_k, egui::Button::new("end session (KL15 off)"))
-                    .on_hover_text("Close the K-line and de-energise KL15/the relay to power the module down after a keep-alive run.")
-                    .clicked()
-                {
-                    self.log("mfg end-session: closing the K-line and dropping KL15/relay.");
-                    self.start(Action::MfgEndSession, move |br, tx| {
-                        let mut sink = |e: Event| { let _ = tx.send(Msg::Event(e)); };
-                        ops::mfg_end_session(br, &mut sink)
-                    });
-                }
-            });
-            ui.add_space(8.0);
-            ui.separator();
-            ui.add_space(4.0);
-            ui.label(egui::RichText::new("mfg exec").weak().small());
-            // The args box holds comma-separated 0x-hex words -> mailbox arg0..arg3 (MBOX+0x00..0x0F),
-            // written in BOTH modes (single-exec and loop). The routine derives its own data buffer, so
-            // all four slots are free user args. In loop mode the routine OWNS arg0 (the cursor) and
-            // advances it in place each exec; the host just re-execs and drains until COUNT = 0. The
-            // mailbox is discovered at runtime (no fixed address).
-            ui.horizontal(|ui| {
-                ui.add_enabled(idle_k, egui::Checkbox::new(&mut self.exec_loop, "Loop"))
-                    .on_hover_text("Re-exec a self-advancing routine until it flags DONE: the host writes the args once (arg0 = initial cursor, arg1 = end), then loops { exec, drain this pass's data } - the routine owns and advances its own cursor; the host never rewrites it. Loop is a LOOPER, not a dumper: what happens to each pass's data is the Data selector's job. Unchecked = a single exec (one window) that reads the whole mailbox back.");
-                ui.add_enabled(idle_k, egui::TextEdit::singleline(&mut self.exec_args).desired_width(230.0).font(egui::TextStyle::Monospace))
-                    .on_hover_text("Mailbox args, comma-separated 0x-hex words -> arg0..arg3 at MBOX+0x00..0x0F, read by the routine from (r5,0)/(r5,4)/(r5,8)/(r5,12). Used in BOTH modes. Single-exec: all four are plain inputs (0-4 words; empty = none). Loop mode: arg0 = initial cursor (the routine advances it in place), arg1 = end address, arg2/arg3 = optional extras (e.g. a step). The data buffer (START/END) is derived in-routine (START = MBOX+0x18), so you never type it. At most 4 words; every arg must be 0xXXXX or the run is refused.");
-                if self.exec_loop {
-                    ui.add_enabled_ui(idle_k, |ui| {
-                        egui::ComboBox::from_id_source("exec_loop_sink")
-                            .selected_text(match self.exec_loop_sink {
-                                LoopSink::None => "Data: none",
-                                LoopSink::SaveBin => "Data: save .bin",
-                                LoopSink::Sweep => "Data: sweep",
-                            })
-                            .show_ui(ui, |ui| {
-                                ui.selectable_value(&mut self.exec_loop_sink, LoopSink::SaveBin, "save .bin (dump)");
-                                ui.selectable_value(&mut self.exec_loop_sink, LoopSink::Sweep, "sweep (addr = value)");
-                                ui.selectable_value(&mut self.exec_loop_sink, LoopSink::None, "none (side effects)");
-                            })
-                            .response.on_hover_text("What the loop does with each pass's data buffer. save .bin = collect every pass and save a dump. sweep = read 16-bit big-endian samples and log addr = value using arg0 (start) + arg2 (stride), like mmio-sweep. none = run for side effects, persist nothing (logs a per-pass status line).");
-                    });
-                }
-            });
-            // Upload + run an ARBITRARY M-CORE routine via the proven 0xA6 K/L/K/O exec path, then read back a
-            // scratch block. The input is M-CORE assembly (assembled locally by `masm`) OR raw hex bytes,
-            // auto-detected. Default = the SS4/PSR supervisor-check stub in assembly.
-            ui.label(egui::RichText::new("routine (M-CORE asm or hex bytes)").small().weak());
-            ui.add_enabled(idle_k, egui::TextEdit::multiline(&mut self.exec_routine)
-                .desired_rows(8)
-                .desired_width(f32::INFINITY)
-                .code_editor())
-                .on_hover_text("M-CORE assembly (newline/';'-separated, '#' = comment) OR raw hex - auto-detected. With mailbox setup (default): the host prepends `r5 = MBOX`, so on entry r5 points at your mailbox - read args (arg0..arg3) from (r5,0..12), derive the data buffer (START = MBOX+0x18), write payload to START, set STATUS=0x55 and COUNT in the header; the host reads it back. With No Mailbox Setup: the code runs verbatim and r5 is not set. Either way keep r0/r2/r15 intact (the 'O' handler checks r2 != 0), use r1/r3-r14 as scratch, end in `jmp r15` (00 CF). Runs ARBITRARY code at the 'O' handler's privilege; the example routine elevates via the SS4 gate. A routine that doesn't return can HANG it (KL30 to recover).");
-            ui.horizontal(|ui| {
-                // Mailbox setup is the default for both single and loop exec; loop REQUIRES it, so the
-                // checkbox is greyed in loop mode (single exec only).
-                ui.add_enabled(idle_k && !self.exec_loop, egui::Checkbox::new(&mut self.exec_no_mailbox, "No Mailbox Setup"))
-                    .on_hover_text("Mailbox setup (default, unchecked): the host discovers this routine's mailbox, passes its address in r5 on entry, fills the derived data-buffer bounds (START/END), runs the routine, then reads the mailbox back - a STATUS/COUNT/PSR header plus COUNT bytes of payload from the data buffer. Check to run the routine RAW: no r5=MBOX, no data buffer, no read-back - you inspect memory yourself (e.g. mfg mmio-read). Loop mode always sets up the mailbox, so this is ignored there.");
-                ui.add_enabled(idle_k && !self.exec_loop, egui::Checkbox::new(&mut self.exec_verbose, "Verbose"))
-                    .on_hover_text("Log the full per-frame K/L/K/O staging transcript (each frame + parsed reply) instead of the one-line summary. For debugging a stage failure. Single-exec only; loop mode always stages quietly.");
-                if ui.add_enabled(idle_k, egui::Checkbox::new(&mut self.mfg_keep_alive, "Keep Session Alive"))
-                    .on_hover_text("Reuse a live mfg session instead of knocking: skip the KL15 ignition cycle when a session is already up (shares the keep-alive toggle in the mmio section). Lets you run routines back-to-back on one knock - and isolates whether the module self-recovers after a hang WITHOUT a KL15 cycle. Power down with the mmio section's 'end session' button.")
-                    .changed()
-                {
-                    ops::set_keep_session_alive(self.mfg_keep_alive);
-                }
-            });
-            let loop_mode = self.exec_loop;
-            let btn_label = if loop_mode { "mfg loop-exec-routine" } else { "mfg exec-routine (upload + run)" };
-            let btn_hover = if loop_mode {
-                "Loop mode: assemble the routine, write the args once, then repeatedly re-exec the self-advancing routine via the 0xA6 path and append each pass's data until it reports COUNT = 0 (saved to a .bin under the dumps dir). Every address it touches must be CPU-readable - a faulting access traps the stub mid-run and wedges the module (KL30 to recover)."
-            } else {
-                "Assemble (or parse hex) the routine, set up its mailbox (unless No Mailbox Setup), upload it via the 0xA6 K/L/K/O exec path, run it, and read the mailbox back (STATUS/COUNT/PSR + COUNT data bytes). Arbitrary code at the 'O' handler's privilege - a routine that doesn't return (00 CF) can wedge the module (KL30 to recover)."
-            };
-            if ui.add_enabled(idle_k, egui::Button::new(btn_label).min_size(big))
-                .on_hover_text(btn_hover)
-                .clicked()
-            {
-                // Honor the Keep Session Alive checkbox for this run regardless of toggle timing (reuse the
-                // live session + skip the KL15 knock when one is up).
-                ops::set_keep_session_alive(self.mfg_keep_alive);
-                // strip `;` comments first so hex input can carry comments too (and a comment's hex-digit
-                // letters can't be absorbed as bytes); the assembler strips them again, harmlessly.
-                let src = masm::strip_comments(&self.exec_routine);
-                let as_hex = looks_like_hex(&src);
-                let built = if as_hex {
-                    ops::parse_hex_bytes(&src).map_err(|e| e.to_string())
-                } else {
-                    masm::assemble(&src).map_err(|e| e.to_string())
-                };
-                match built {
-                    Ok(code) if loop_mode => {
-                        // Strict: refuse to run unless every arg is a 0x-prefixed hex word (<= 4). Loop needs
-                        // arg0 + arg1 (cursor, inclusive end); mfg_loop_exec enforces that minimum.
-                        match parse_hex_args(&self.exec_args) {
-                            Ok(args) => {
-                                self.log(format!(
-                                    "mfg loop-exec-routine: {} ({} bytes) via 0xA6 exec loop, args [{}].",
-                                    if as_hex { "hex" } else { "assembled" },
-                                    code.len(),
-                                    args.iter().map(|a| format!("0x{a:08X}")).collect::<Vec<_>>().join(", ")
-                                ));
-                                let loop_data = self.exec_loop_sink;
-                                self.start(Action::MfgLoopExec, move |br, tx| {
-                                    let mut sink = |e: Event| { let _ = tx.send(Msg::Event(e)); };
-                                    // ONE shared entry: ops::mfg_loop_run owns the save/sweep/none behavior AND
-                                    // its fault policy (derived from loop_data). SaveBin returns the collected
-                                    // bytes -> Save dialog; sweep/none log via sink and return empty.
-                                    let out = ops::mfg_loop_run(br, 500, 10000, 40, 4, b'0', 4800, 1, auto_ign, &code, &args, loop_data, false, &mut sink)?;
-                                    if loop_data == LoopSink::SaveBin {
-                                        let _ = tx.send(Msg::DumpData(out));
-                                    }
-                                    Ok(())
-                                });
-                            }
-                            Err(e) => self.log(format!("mfg loop-exec-routine: {e} (write args as 0xXXXX, 0xXXXX, ... - not run).")),
-                        }
-                    }
-                    Ok(code) => {
-                        let no_mailbox = self.exec_no_mailbox;
-                        let verbose = self.exec_verbose;
-                        match parse_hex_args(&self.exec_args) {
-                            Ok(args) => {
-                                self.log(format!(
-                                    "mfg exec-routine: {} ({} bytes) via 0xA6 exec, {}{}. Arbitrary code at the 'O' handler's privilege.",
-                                    if as_hex { "hex" } else { "assembled" },
-                                    code.len(),
-                                    if no_mailbox { "no mailbox setup (raw, no read-back)" } else { "mailbox setup (r5=MBOX, read-back)" },
-                                    if no_mailbox || args.is_empty() { String::new() } else {
-                                        format!(", args [{}]", args.iter().map(|a| format!("0x{a:08X}")).collect::<Vec<_>>().join(", "))
-                                    }
-                                ));
-                                self.start(Action::MfgExecRoutine, move |br, tx| {
-                                    let mut sink = |e: Event| { let _ = tx.send(Msg::Event(e)); };
-                                    ops::mfg_exec_routine(br, 500, 10000, 40, 4, b'0', 4800, 1, auto_ign, &code, no_mailbox, &args, false, verbose, &mut sink)
-                                });
-                            }
-                            Err(e) => self.log(format!("mfg exec-routine: {e} (args: 0xXXXX, 0xXXXX, ... up to 4 - not run).")),
-                        }
-                    }
-                    Err(e) => self.log(format!("mfg exec: {} - {e}", if as_hex { "bad hex" } else { "assembly error" })),
-                }
-            }
+            // 5. NVM (K-line: works on both Gauge.S and K+DCAN cable)
             ui.add_space(8.0);
             ui.separator();
             ui.add_space(4.0);
             ui.label(egui::RichText::new("NVM").weak().small());
-            // Restore ECU NVM from a backup .bin (write differing bytes + verify). Base auto-fills from
-            // the filename (flagsweep_<lo>_<hi>_* / nvm_*); the field overrides it.
             ui.horizontal(|ui| {
                 ui.label(egui::RichText::new("base").small().weak());
-                ui.add(egui::TextEdit::singleline(&mut self.nvm_restore_base).desired_width(52.0).font(egui::TextStyle::Monospace));
+                ui.add_enabled(
+                    idle_k,
+                    egui::TextEdit::singleline(&mut self.nvm_restore_base)
+                        .desired_width(52.0)
+                        .font(egui::TextStyle::Monospace),
+                );
             });
-            // Dump raw NVM 0x000..0x1FF to a file + hex log, for diffing CCP-enabled vs disabled units.
-            if ui.add_enabled(idle, egui::Button::new("Dump NVM (0x23)").min_size(big)).clicked() {
+            if ui.add_enabled(idle_k, egui::Button::new("Dump NVM (0x23)").min_size(big)).clicked() {
                 self.log("Dumping raw NVM 0x000..0x1FF to bench/dumps and logging the hex.");
                 self.start(Action::DumpNvm, move |br, tx| {
                     let mut sink = |e: Event| {
@@ -2017,7 +2411,7 @@ impl eframe::App for App {
                     ops::dump_nvm(br, &mut sink)
                 });
             }
-            if ui.add_enabled(idle, egui::Button::new("Restore NVM from file").min_size(big)).clicked() {
+            if ui.add_enabled(idle_k, egui::Button::new("Restore NVM from file").min_size(big)).clicked() {
                 let dir = e46_mk60_tool_core::ops::dumps_dir();
                 match rfd::FileDialog::new()
                     .set_title("Restore ECU NVM from .bin")
@@ -2028,15 +2422,11 @@ impl eframe::App for App {
                     Some(path) => {
                         let fname = path.file_name().and_then(|s| s.to_str()).unwrap_or("").to_string();
                         let (mut fname_base, expected_len) = parse_restore_base(&fname);
-                        // Any full 512-byte backup restores at base 0x000 (covers nvm_*, flagsweep_full_*,
-                        // or any other whole-NVM dump), regardless of name.
                         if fname_base.is_none()
                             && std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0) == 0x200
                         {
                             fname_base = Some(0x000);
                         }
-                        // The field wins when the user set it to something other than the default;
-                        // otherwise prefill it from the filename.
                         let field_default = {
                             let t = self.nvm_restore_base.trim();
                             t.is_empty() || parse_hex(t) == Some(0)
@@ -2074,12 +2464,236 @@ impl eframe::App for App {
                 }
             }
 
+            // 6. GAUGE.S FIRMWARE (Gauge.S only)
+            if !cable {
+                ui.add_space(8.0);
+                ui.separator();
+                ui.add_space(4.0);
+                ui.label(egui::RichText::new("GAUGE.S FIRMWARE").weak().small());
+                if ui.add_enabled(idle, egui::Button::new("Flash firmware").min_size(big)).clicked() {
+                    self.flash_clicked();
+                }
+                if ui.add_enabled(idle, egui::Button::new("Back up FW").min_size(big)).clicked() {
+                    self.backup_clicked();
+                }
+                ui.indent("backups_group", |ui| {
+                    if self.backups.is_empty() {
+                        ui.label(egui::RichText::new("no backups yet").weak().small());
+                    } else {
+                        let n = self.backups.len();
+                        let sel_text = self
+                            .backups
+                            .get(self.restore_sel)
+                            .map(|b| b.display())
+                            .unwrap_or_default();
+                        egui::ComboBox::from_id_salt("restore_sel")
+                            .width(ui.available_width())
+                            .selected_text(egui::RichText::new(elide(&sel_text, 22)).small())
+                            .show_ui(ui, |ui| {
+                                ui.set_max_width(220.0);
+                                ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
+                                for i in 0..n {
+                                    let text = egui::RichText::new(self.backups[i].display()).small();
+                                    if ui.selectable_label(self.restore_sel == i, text).clicked() {
+                                        self.restore_sel = i;
+                                    }
+                                }
+                            });
+                        ui.horizontal(|ui| {
+                            if ui.add_enabled(idle, egui::Button::new("Restore")).clicked() {
+                                self.restore_clicked();
+                            }
+                            if ui.add_enabled(idle, egui::Button::new("Delete")).clicked() {
+                                self.delete_selected_backup();
+                            }
+                        });
+                    }
+                });
+            }
+
+            // 7. MFG EXEC
+            ui.add_space(8.0);
+            ui.separator();
+            ui.add_space(4.0);
+            ui.label(egui::RichText::new("MFG EXEC").weak().small());
+            ui.horizontal(|ui| {
+                ui.add_enabled(mfg_action_ok, egui::Checkbox::new(&mut self.exec_loop, "Loop"))
+                    .on_hover_text("Re-exec a self-advancing routine until it flags DONE: the host writes the args once (arg0 = initial cursor, arg1 = end), then loops { exec, drain this pass's data } - the routine owns and advances its own cursor; the host never rewrites it. Loop is a LOOPER, not a dumper: what happens to each pass's data is the Data selector's job. Unchecked = a single exec (one window) that reads the whole mailbox back.");
+                ui.add_enabled(mfg_action_ok, egui::TextEdit::singleline(&mut self.exec_args).desired_width(230.0).font(egui::TextStyle::Monospace))
+                    .on_hover_text("Mailbox args, comma-separated 0x-hex words -> arg0..arg3 at MBOX+0x00..0x0F, read by the routine from (r5,0)/(r5,4)/(r5,8)/(r5,12). Used in BOTH modes. Single-exec: all four are plain inputs (0-4 words; empty = none). Loop mode: arg0 = initial cursor (the routine advances it in place), arg1 = end address, arg2/arg3 = optional extras (e.g. a step). The data buffer (START/END) is derived in-routine (START = MBOX+0x18), so you never type it. At most 4 words; every arg must be 0xXXXX or the run is refused.");
+                if self.exec_loop {
+                    ui.add_enabled_ui(mfg_action_ok, |ui| {
+                        egui::ComboBox::from_id_salt("exec_loop_sink")
+                            .selected_text(match self.exec_loop_sink {
+                                LoopSink::None => "Data: none",
+                                LoopSink::SaveBin => "Data: save .bin",
+                                LoopSink::Sweep => "Data: sweep",
+                            })
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(&mut self.exec_loop_sink, LoopSink::SaveBin, "save .bin (dump)");
+                                ui.selectable_value(&mut self.exec_loop_sink, LoopSink::Sweep, "sweep (addr = value)");
+                                ui.selectable_value(&mut self.exec_loop_sink, LoopSink::None, "none (side effects)");
+                            })
+                            .response.on_hover_text("What the loop does with each pass's data buffer. save .bin = collect every pass and save a dump. sweep = read 16-bit big-endian samples and log addr = value using arg0 (start) + arg2 (stride), like mmio-sweep. none = run for side effects, persist nothing (logs a per-pass status line).");
+                    });
+                }
+            });
+            ui.label(egui::RichText::new("routine (M-CORE asm or hex bytes)").small().weak());
+            ui.add_enabled(mfg_action_ok, egui::TextEdit::multiline(&mut self.exec_routine)
+                .desired_rows(8)
+                .desired_width(f32::INFINITY)
+                .code_editor())
+                .on_hover_text("M-CORE assembly (newline/';'-separated, '#' = comment) OR raw hex - auto-detected. With mailbox setup (default): the host prepends `r5 = MBOX`, so on entry r5 points at your mailbox - read args (arg0..arg3) from (r5,0..12), derive the data buffer (START = MBOX+0x18), write payload to START, set STATUS=0x55 and COUNT in the header; the host reads it back. With No Mailbox Setup: the code runs verbatim and r5 is not set. Either way keep r0/r2/r15 intact (the 'O' handler checks r2 != 0), use r1/r3-r14 as scratch, end in `jmp r15` (00 CF). Runs ARBITRARY code at the 'O' handler's privilege; the example routine elevates via the SS4 gate. A routine that doesn't return can HANG it (KL30 to recover).");
+            ui.horizontal(|ui| {
+                ui.add_enabled(mfg_action_ok && !self.exec_loop, egui::Checkbox::new(&mut self.exec_no_mailbox, "No Mailbox Setup"))
+                    .on_hover_text("Mailbox setup (default, unchecked): the host discovers this routine's mailbox, passes its address in r5 on entry, fills the derived data-buffer bounds (START/END), runs the routine, then reads the mailbox back - a STATUS/COUNT/PSR header plus COUNT bytes of payload from the data buffer. Check to run the routine RAW: no r5=MBOX, no data buffer, no read-back. Loop mode always sets up the mailbox, so this is ignored there.");
+                ui.add_enabled(mfg_action_ok && !self.exec_loop, egui::Checkbox::new(&mut self.exec_verbose, "Verbose"))
+                    .on_hover_text("Log the full per-frame K/L/K/O staging transcript (each frame + parsed reply) instead of the one-line summary. For debugging a stage failure. Single-exec only; loop mode always stages quietly.");
+            });
+            let loop_mode = self.exec_loop;
+            let btn_label = if loop_mode { "mfg loop-exec-routine" } else { "mfg exec-routine (upload + run)" };
+            let btn_hover = if loop_mode {
+                "Loop mode: assemble the routine, write the args once, then repeatedly re-exec the self-advancing routine via the 0xA6 path and append each pass's data until it reports COUNT = 0 (saved to a .bin under the dumps dir). Every address it touches must be CPU-readable - a faulting access traps the stub mid-run and wedges the module (KL30 to recover)."
+            } else {
+                "Assemble (or parse hex) the routine, set up its mailbox (unless No Mailbox Setup), upload it via the 0xA6 K/L/K/O exec path, run it, and read the mailbox back (STATUS/COUNT/PSR + COUNT data bytes). Arbitrary code at the 'O' handler's privilege - a routine that doesn't return (00 CF) can wedge the module (KL30 to recover)."
+            };
+            if ui.add_enabled(mfg_action_ok, egui::Button::new(btn_label).min_size(big))
+                .on_hover_text(btn_hover)
+                .clicked()
+            {
+                let src = masm::strip_comments(&self.exec_routine);
+                let as_hex = looks_like_hex(&src);
+                let built = if as_hex {
+                    ops::parse_hex_bytes(&src).map_err(|e| e.to_string())
+                } else {
+                    masm::assemble(&src).map_err(|e| e.to_string())
+                };
+                match built {
+                    Ok(code) if loop_mode => {
+                        match parse_hex_args(&self.exec_args) {
+                            Ok(args) => {
+                                self.log(format!(
+                                    "mfg loop-exec-routine: {} ({} bytes) via 0xA6 exec loop, args [{}].",
+                                    if as_hex { "hex" } else { "assembled" },
+                                    code.len(),
+                                    args.iter().map(|a| format!("0x{a:08X}")).collect::<Vec<_>>().join(", ")
+                                ));
+                                let loop_data = self.exec_loop_sink;
+                                if mfg_on {
+                                    self.send_rbl_cmd(
+                                        Action::MfgLoopExec,
+                                        RblCmd::MfgLoop { code, args, data_mode: loop_data },
+                                    );
+                                } else {
+                                    self.start(Action::MfgLoopExec, move |br, tx| {
+                                        let mut sink = |e: Event| { let _ = tx.send(Msg::Event(e)); };
+                                        let out = ops::mfg_loop_run(br, 500, 10000, 40, 4, b'0', 4800, 1, auto_ign, &code, &args, loop_data, false, &mut sink)?;
+                                        if loop_data == LoopSink::SaveBin {
+                                            let _ = tx.send(Msg::DumpData(out));
+                                        }
+                                        Ok(())
+                                    });
+                                }
+                            }
+                            Err(e) => self.log(format!("mfg loop-exec-routine: {e} (write args as 0xXXXX, 0xXXXX, ... - not run).")),
+                        }
+                    }
+                    Ok(code) => {
+                        let no_mailbox = self.exec_no_mailbox;
+                        let verbose = self.exec_verbose;
+                        match parse_hex_args(&self.exec_args) {
+                            Ok(args) => {
+                                self.log(format!(
+                                    "mfg exec-routine: {} ({} bytes) via 0xA6 exec, {}{}. Arbitrary code at the 'O' handler's privilege.",
+                                    if as_hex { "hex" } else { "assembled" },
+                                    code.len(),
+                                    if no_mailbox { "no mailbox setup (raw, no read-back)" } else { "mailbox setup (r5=MBOX, read-back)" },
+                                    if no_mailbox || args.is_empty() { String::new() } else {
+                                        format!(", args [{}]", args.iter().map(|a| format!("0x{a:08X}")).collect::<Vec<_>>().join(", "))
+                                    }
+                                ));
+                                if mfg_on {
+                                    self.send_rbl_cmd(
+                                        Action::MfgExecRoutine,
+                                        RblCmd::MfgExec { code, no_mailbox, args, verbose },
+                                    );
+                                } else {
+                                    self.start(Action::MfgExecRoutine, move |br, tx| {
+                                        let mut sink = |e: Event| { let _ = tx.send(Msg::Event(e)); };
+                                        ops::mfg_exec_routine(br, 500, 10000, 40, 4, b'0', 4800, 1, auto_ign, &code, no_mailbox, &args, false, verbose, &mut sink)
+                                    });
+                                }
+                            }
+                            Err(e) => self.log(format!("mfg exec-routine: {e} (args: 0xXXXX, 0xXXXX, ... up to 4 - not run).")),
+                        }
+                    }
+                    Err(e) => self.log(format!("mfg exec: {} - {e}", if as_hex { "bad hex" } else { "assembly error" })),
+                }
+            }
+
             }); // close Advanced (collapsible)
+            } else {
+                // Persist toggled state (triangle rotation) when skipping the body on the transition frame.
+                let mut s = egui::collapsing_header::CollapsingState::load_with_default_open(ctx, adv_id, false);
+                s.set_open(self.adv_open);
+                s.store(ctx);
+            }
             }); // close left-pane ScrollArea
         });
 
-        egui::TopBottomPanel::bottom("log").resizable(true).default_height(172.0).show(ctx, |ui| {
-            ui.add_space(4.0);
+        egui::CentralPanel::default().show(ctx, |ui| {
+            // Top: progress diagram for Dump / Install / Flash / Delete.
+            ui.add_space(6.0);
+            self.dump_diagram(ui);
+
+            // Optional CAN Monitor drawer: hidden by default (and hidden on K+DCAN cable); auto-opens when Sniff / Wake + sniff + decode is used.
+            if !self.link.is_cable() && self.show_can_monitor {
+                ui.add_space(8.0);
+                ui.separator();
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new("CAN MONITOR").weak().small());
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.small_button("hide").clicked() {
+                            self.show_can_monitor = false;
+                        }
+                        if ui.small_button("clear").clicked() {
+                            self.can.clear();
+                        }
+                        ui.label(egui::RichText::new(format!("{} ids", self.can.len())).weak().small());
+                    });
+                });
+                egui::ScrollArea::vertical()
+                    .id_salt("can_monitor_scroll")
+                    .max_height(220.0)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        egui::Grid::new("can").striped(true).num_columns(4).spacing([18.0, 4.0]).show(ui, |ui| {
+                            ui.strong("ID");
+                            ui.strong("DLC");
+                            ui.strong("Data");
+                            ui.strong("Count");
+                            ui.end_row();
+                            if self.can.is_empty() {
+                                ui.weak("-");
+                                ui.weak("");
+                                ui.weak("waiting for CAN frames...");
+                                ui.weak("");
+                                ui.end_row();
+                            }
+                            for (id, r) in &self.can {
+                                ui.monospace(format!("0x{id:03X}"));
+                                ui.monospace(format!("{}", r.dlc));
+                                ui.monospace(hexs(&r.data));
+                                ui.monospace(format!("{}", r.count));
+                                ui.end_row();
+                            }
+                        });
+                    });
+            }
+
+            // Full-height LOG filling all remaining vertical space in the right pane.
+            ui.add_space(8.0);
+            ui.separator();
             ui.horizontal(|ui| {
                 ui.label(egui::RichText::new("LOG").weak().small());
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -2088,56 +2702,65 @@ impl eframe::App for App {
                     }
                 });
             });
-            egui::ScrollArea::vertical().auto_shrink([false, false]).stick_to_bottom(true).show(ui, |ui| {
-                // One selectable text block: click-drag selects across lines to copy; wheel scrolls.
-                ui.add(
-                    egui::Label::new(egui::RichText::new(self.log.join("\n")).monospace())
-                        .selectable(true),
-                );
-            });
+            egui::ScrollArea::vertical()
+                .id_salt("main_log_scroll")
+                .auto_shrink([false, false])
+                .stick_to_bottom(true)
+                .show(ui, |ui| {
+                    ui.add(
+                        egui::Label::new(egui::RichText::new(self.log.join("\n")).monospace())
+                            .selectable(true),
+                    );
+                });
         });
 
-        egui::CentralPanel::default().show(ctx, |ui| {
-            // Outer scroll: the whole pane scrolls only when it overflows a short window.
-            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-            // Flash-dump progress diagram for the left-pane "Dump Binary" (MfgDump) flow.
-            ui.add_space(6.0);
-            self.dump_diagram(ui);
+        // Optional Block 0 boot-hook prompt (sent by Install/Update Bootloader while keeping Layer 2 alive).
+        if let Some(reply) = self.pending_hook_prompt.take() {
+            use rfd::{MessageButtons as B, MessageDialog as D, MessageLevel as L};
+            self.kick_repaint();
+            let res = D::new()
+                .set_level(L::Info)
+                .set_title("Install Block 0 boot hook?")
+                .set_description(
+                    "The Recovery Bootloader is installed and verified in the second-to-last flash block.\n\n\
+                     Do you also want to install the Block 0 boot hook?\n\n\
+                     - Install Boot Hook (Recommended): enters the bootloader on every boot via a fast 9600-baud knock (~180 ms window) and enables automatic mid-flash power-loss recovery even if application blocks are erased.\n\
+                     - Bootloader Only (No Hook): leaves Block 0 100% untouched stock (0 ms boot overhead), but future entry uses OEM mfg + RAM jump stub and cannot auto-recover if power drops mid-flash.",
+                )
+                .set_buttons(B::OkCancelCustom(
+                    "Install Boot Hook".into(),
+                    "Bootloader Only".into(),
+                ))
+                .show();
+            let _ = reply.send(primary_chosen(res, "Install Boot Hook"));
+        }
 
-            ui.add_space(8.0);
-            ui.separator();
-
-            // CAN monitor
-            ui.horizontal(|ui| {
-                ui.label(egui::RichText::new("CAN MONITOR").weak().small());
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.label(egui::RichText::new(format!("{} ids", self.can.len())).weak().small());
-                });
-            });
-            // CAN table flows inside the central pane's outer scroll (no nested scroller).
-                egui::Grid::new("can").striped(true).num_columns(4).spacing([18.0, 4.0]).show(ui, |ui| {
-                    ui.strong("ID");
-                    ui.strong("DLC");
-                    ui.strong("Data");
-                    ui.strong("Count");
-                    ui.end_row();
-                    if self.can.is_empty() {
-                        ui.weak("-");
-                        ui.weak("");
-                        ui.weak("run Sniff");
-                        ui.weak("");
-                        ui.end_row();
-                    }
-                    for (id, r) in &self.can {
-                        ui.monospace(format!("0x{id:03X}"));
-                        ui.monospace(format!("{}", r.dlc));
-                        ui.monospace(hexs(&r.data));
-                        ui.monospace(format!("{}", r.count));
-                        ui.end_row();
-                    }
-                });
-            });
-        });
+        // Outdated Recovery Bootloader prompt (sent by Flash Binary worker while keeping Layer 2 alive).
+        if let Some((live_crc, latest_crc, reply)) = self.pending_rbl_prompt.take() {
+            use rfd::{MessageButtons as B, MessageDialog as D, MessageDialogResult as R, MessageLevel as L};
+            self.kick_repaint();
+            let res = D::new()
+                .set_level(L::Info)
+                .set_title("Bootloader update available")
+                .set_description(format!(
+                    "The Recovery Bootloader on this module (CRC 0x{live_crc:08X}) differs from this tool's bundled version (CRC 0x{latest_crc:08X}).\n\n\
+                     Update the Recovery Bootloader in-place (zero ignition cycle, Block 0 untouched) before flashing?"
+                ))
+                .set_buttons(B::YesNoCancelCustom(
+                    "Update & Flash".into(),
+                    "Flash Anyway".into(),
+                    "Cancel".into(),
+                ))
+                .show();
+            let decision = match res {
+                R::Yes => rbl::RblUpdateDecision::UpdateNow,
+                R::Custom(ref s) if s == "Update & Flash" => rbl::RblUpdateDecision::UpdateNow,
+                R::No => rbl::RblUpdateDecision::ContinueWithoutUpdate,
+                R::Custom(ref s) if s == "Flash Anyway" => rbl::RblUpdateDecision::ContinueWithoutUpdate,
+                _ => rbl::RblUpdateDecision::Cancel,
+            };
+            let _ = reply.send(decision);
+        }
 
         // Gauge.S firmware update alert - wait until the main window has visibly rendered before blocking
         // the UI thread with a native modal dialog.

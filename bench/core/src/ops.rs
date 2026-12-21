@@ -9,7 +9,6 @@ use crate::bridge::Bridge;
 use crate::{kwp, mk60can, proto};
 use anyhow::{anyhow, ensure, Result};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
 /// A progress/log event emitted during an operation.
@@ -114,7 +113,7 @@ fn mfg_sel_post_baud(sel: u8, knock_baud: u32) -> u32 {
 /// `MFG_BAUD_LADDER` (or `LAST_GOOD_MFG_BAUD` if already learned) and descends to 4800 baud.
 /// Non-standard `109,375` is skipped on K+DCAN cables (starts at standard `57,600`).
 /// An explicit non-'0' `sel` pins that single choice.
-fn mfg_baud_candidates(sel: u8, knock_baud: u32, is_cable: bool) -> Vec<(u8, u32)> {
+pub(crate) fn mfg_baud_candidates(sel: u8, knock_baud: u32, is_cable: bool) -> Vec<(u8, u32)> {
     if sel != b'0' {
         return vec![(sel, mfg_sel_post_baud(sel, knock_baud))];
     }
@@ -136,7 +135,7 @@ fn mfg_baud_candidates(sel: u8, knock_baud: u32, is_cable: bool) -> Vec<(u8, u32
 /// verify stability with 3 consecutive identical checksummed 16-byte `0xA4 'U'` reads of
 /// `0x00000000`. Returns `true` if stable (recording `LAST_GOOD_MFG_BAUD`), or `false` if the
 /// link cannot sustain `post_baud` cleanly so `mfg_enter` can descend to the next baud.
-fn mfg_switch_and_verify_baud(
+pub(crate) fn mfg_switch_and_verify_baud(
     br: &mut Bridge,
     try_sel: u8,
     knock_baud: u32,
@@ -245,23 +244,19 @@ pub fn reuse_exec_probe() -> bool {
     REUSE_EXEC_PROBE.load(Ordering::Relaxed)
 }
 
-/// Send an arbitrary KWP2000/UDS service request and show the decoded reply. You supply the raw service
-/// bytes (e.g. `10 87`, `21 06`, `1A 94`, `27 FC <key>`); this builds the rest of the frame for you -
-/// the BMW-FAST header + XOR checksum on K-line, or ISO-TP on CAN - sends it on the chosen transport,
-/// opening and closing it around the one request. It does exactly what you type: no implicit session,
-/// no auth, no retries. `can` picks the transport (K-line/E46 or CAN ISO-TP/E5). Returns the response
-/// bytes (positive = request-SID + 0x40; `7F <sid> <nrc>` = negative; empty = no reply).
-pub fn kwp_cmd(br: &mut Bridge, raw: &[u8], can: bool, sink: Sink) -> Result<Vec<u8>> {
+/// Send an arbitrary KWP2000/UDS service request over K-line (BMW-FAST framing + XOR checksum) and
+/// log the decoded reply. You supply the raw service bytes (e.g. `10 87`, `21 06`, `1A 94`, `27 FC <key>`).
+/// Returns the response bytes (positive = request-SID + 0x40; `7F <sid> <nrc>` = negative; empty = no reply).
+pub fn kwp_cmd(br: &mut Bridge, raw: &[u8], sink: Sink) -> Result<Vec<u8>> {
     ensure!(!raw.is_empty(), "no request bytes - give at least a service id, e.g. `1A 94`");
-    did_open(br, can)?;
-    let resp = kwp_tx(br, can, raw);
-    did_close(br, can);
+    br.kline_open(9600)?;
+    let resp = kwp_tx(br, raw);
+    br.kline_close().ok();
     log_kwp_resp(raw, &resp, sink);
     Ok(resp)
 }
 
-/// Log a KWP request/response pair the way the raw sender does: positive (SID+0x40), negative (with the
-/// NRC name), no-reply, or anything else. Shared by [`kwp_cmd`] and [`keepalive_run`].
+/// Log a KWP request/response pair: positive (SID+0x40), negative (with the NRC name), no-reply, or raw.
 fn log_kwp_resp(raw: &[u8], resp: &[u8], sink: Sink) {
     let req_hex = hexs(raw);
     match resp.first() {
@@ -281,79 +276,17 @@ fn log_kwp_resp(raw: &[u8], resp: &[u8], sink: Sink) {
     }
 }
 
-/// A command handed to a running [`keepalive_run`] session over its channel: raw KWP service bytes to
-/// send on the held transport. Dropping the sender ends the session (closes the transport, releases the
-/// port). There is deliberately no explicit stop variant - closing the channel is the stop.
-pub enum KaCmd {
-    /// Send these raw KWP service bytes on the held transport and log the reply.
-    Send(Vec<u8>),
-}
-
-/// Hold a diagnostic session open: open the transport once and keep it up, firing `3E 01` TesterPresent
-/// every ~2 s so an extended session (e.g. after `10 87`) does not revert to default on the KWP P3
-/// timeout. User commands arrive on `rx` and are sent on the SAME open transport, so a seed from
-/// `27 FD` stays valid while you compute and send the key with `27 FE <key>` - the whole reason the
-/// keepalive exists. The keepalive tick is silent while the session holds; it logs only if a tick ever
-/// comes back non-positive (the session was lost). Returns when the channel is closed (sender dropped)
-/// or the bus errors. Caller owns the Bridge; one session per Bridge. BENCH ONLY.
-pub fn keepalive_run(br: &mut Bridge, can: bool, rx: Receiver<KaCmd>, sink: Sink) -> Result<()> {
-    did_open(br, can)?;
-    sink(Event::Log(format!(
-        "keepalive on ({}): holding the session with 3E every 2s. Send 10 87 to open the extended session.",
-        if can { "CAN" } else { "K-line" }
-    )));
-    loop {
-        match rx.recv_timeout(Duration::from_millis(2000)) {
-            Ok(KaCmd::Send(raw)) => {
-                if !raw.is_empty() {
-                    let resp = kwp_tx(br, can, &raw);
-                    log_kwp_resp(&raw, &resp, sink);
-                }
-            }
-            Err(RecvTimeoutError::Timeout) => {
-                // Keepalive tick. Bare 3E (no subfunction): the E46 MK60 rejects 3E 01 with
-                // subFunctionNotSupported, but answers a bare TesterPresent with a positive 7E.
-                let resp = kwp_tx(br, can, &[0x3E]);
-                if resp.first() != Some(&0x7E) {
-                    let shown = if resp.is_empty() { "no reply".into() } else { hexs(&resp) };
-                    sink(Event::Log(format!("keepalive: 3E -> {shown} (session may have dropped).")));
-                }
-            }
-            Err(RecvTimeoutError::Disconnected) => break,
-        }
-    }
-    did_close(br, can);
-    sink(Event::Log("keepalive off: session released.".into()));
-    Ok(())
-}
-
 pub(crate) fn hexs(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02X}")).collect::<Vec<_>>().join(" ")
 }
 
-/// Open the transport for a 0x22 read/sweep: K-line fast-init (the E46 path), or the CAN bus in normal
-/// mode for BMW ISO-TP (the E5/E9x path - diagnostics there are DCAN, 0x6F1/0x629).
-fn did_open(br: &mut Bridge, can: bool) -> Result<()> {
-    if can {
-        br.can_open(false)
-    } else {
-        br.kline_open(9600)
+/// Send raw KWP service bytes over an already-open K-line (BMW-FAST `B8` framing) and return the
+/// response bytes (service-id/NRC first), or empty on no reply.
+fn kwp_tx(br: &mut Bridge, raw: &[u8]) -> Vec<u8> {
+    if br.kline_tx(&kwp::req(raw)).is_err() {
+        return Vec::new();
     }
-}
-
-/// Close what [`did_open`] opened. K-line is closed; the CAN bus is left up (other ops reopen as needed).
-fn did_close(br: &mut Bridge, can: bool) {
-    if !can {
-        br.kline_close().ok();
-    }
-}
-
-/// Send raw UDS/KWP service bytes over the chosen transport (K-line BMW-FAST or CAN ISO-TP, DSC addr
-/// 0x29) on an already-open transport, and return the response (service-id/NRC first), or empty on no
-/// reply. The one place every transport-aware KWP op funnels its requests through.
-fn kwp_tx(br: &mut Bridge, can: bool, raw: &[u8]) -> Vec<u8> {
-    let t = if can { Transport::Can } else { Transport::Kline };
-    uds_request(br, t, kwp::DSC_ADDR, raw).ok().flatten().unwrap_or_default()
+    kline_response(br).unwrap_or_default()
 }
 
 
@@ -550,8 +483,8 @@ fn kline_settle_before_tx(br: &mut Bridge) {
 /// reached (it stopped at the first that ran, 0x23). CAUTION: a routine that RUNS may be an
 /// actuator/self-test - low-risk on a bench module with no hydraulics, but not strictly read-only.
 /// Read the level-0x7F key constant from the 1A 94 ident appendix (block 0x14/0x15, after 90 00 0E).
-fn read_7f_constant(br: &mut Bridge, can: bool) -> Result<u16> {
-    let idr = kwp_tx(br, can, &[0x1A, 0x94]);
+fn read_7f_constant(br: &mut Bridge) -> Result<u16> {
+    let idr = kwp_tx(br, &[0x1A, 0x94]);
     ensure!(idr.first() == Some(&0x5A), "1A 94 read failed: {idr:02X?}.");
     let block = &idr[2..];
     let app = block
@@ -565,9 +498,9 @@ fn read_7f_constant(br: &mut Bridge, can: bool) -> Result<u16> {
 
 /// Unlock level 0x7F: 27 FD seed -> afb10 key (8-iter, constant direct - validated on hardware) ->
 /// 27 FE. Returns whether the key was accepted. Assumes session 0x87 is open.
-fn unlock_level_7f(br: &mut Bridge, can: bool, sink: Sink) -> Result<bool> {
-    let c = read_7f_constant(br, can)?;
-    let sr = kwp_tx(br, can, &[0x27, 0xFD]);
+fn unlock_level_7f(br: &mut Bridge, sink: Sink) -> Result<bool> {
+    let c = read_7f_constant(br)?;
+    let sr = kwp_tx(br, &[0x27, 0xFD]);
     ensure!(sr.first() == Some(&0x67) && sr.len() >= 4, "no 0x7F seed (27 FD): {sr:02X?}.");
     let seed = ((sr[2] as u16) << 8) | sr[3] as u16;
     // A zero seed means the level is already open (standard KWP). Sending a key against a zero/absent
@@ -578,7 +511,7 @@ fn unlock_level_7f(br: &mut Bridge, can: bool, sink: Sink) -> Result<bool> {
         return Ok(true);
     }
     let key = kwp::key_calc_7f(seed, c, 8);
-    let ok = kwp_tx(br, can, &[0x27, 0xFE, (key >> 8) as u8, (key & 0xFF) as u8]).first() == Some(&0x67);
+    let ok = kwp_tx(br, &[0x27, 0xFE, (key >> 8) as u8, (key & 0xFF) as u8]).first() == Some(&0x67);
     sink(Event::Log(if ok {
         format!("Unlocked level 0x7F (seed 0x{seed:04X}, key 0x{key:04X}, C=0x{c:04X}).")
     } else {
@@ -949,7 +882,7 @@ fn reestablish_7f(br: &mut Bridge, sink: Sink) -> Result<()> {
             br.kline_tx(&kwp::start_session(kwp::SESSION_CCP)).ok();
             let _ = kline_response(br); // the 50 87 reply is optional; the unlock is the real gate
             let mut quiet = |_: Event| {}; // suppress unlock_level_7f's per-attempt log lines
-            if unlock_level_7f(br, false, &mut quiet).unwrap_or(false) {
+            if unlock_level_7f(br, &mut quiet).unwrap_or(false) {
                 return Ok(());
             }
             br.kline_close().ok();
@@ -966,114 +899,6 @@ fn reestablish_7f(br: &mut Bridge, sink: Sink) -> Result<()> {
         let _ = br.reconnect();   // polls up to ~10 s for the port to re-enumerate after a reboot
         let _ = br.kline_reset(); // CMD_KLINE_RESET - hard UART re-init on the dongle (clears a desync)
         std::thread::sleep(Duration::from_millis(250));
-    }
-}
-
-
-
-
-
-
-
-
-
-
-
-
-// ======================= Bootloader comms: CAN ISO-TP + dual-transport probe =======================
-// BMW ISO-TP (the E5 flasher variant): REQUEST on CAN id 0x6F1 with data[0] = ECU address (DSC 0x29)
-// and the ISO-TP PCI+payload in data[1..]; RESPONSE on 0x629 (0x600+addr) with data[0] = 0xF1 (tester)
-// and the ISO-TP in data[1..]. With the address occupying data[0], a Single Frame carries <=6 payload
-// bytes, a First Frame 5, a Consecutive Frame 6.
-const ISOTP_REQ_ID: u16 = 0x6F1;
-const ISOTP_RESP_ID: u16 = 0x629;
-const ISOTP_TESTER: u8 = 0xF1;
-
-/// Read the next CAN frame on `want_id` within the deadline (returns its data bytes), else None.
-fn next_can(br: &mut Bridge, want_id: u16, deadline: Instant) -> Result<Option<Vec<u8>>> {
-    while Instant::now() < deadline {
-        if let Some(f) = br.poll()? {
-            if f.cmd == proto::EVT_CAN_RX && f.payload.len() >= 3 {
-                let id = (f.payload[0] as u16) | ((f.payload[1] as u16) << 8);
-                let dlc = f.payload[2] as usize;
-                if id == want_id {
-                    return Ok(Some(f.payload[3..(3 + dlc).min(f.payload.len())].to_vec()));
-                }
-            }
-        }
-    }
-    Ok(None)
-}
-
-/// One UDS/KWP request to ECU `addr` over BMW CAN ISO-TP. Sends a Single Frame (request <=6 bytes) and
-/// reassembles a single- or multi-frame response (sends Flow Control for a FirstFrame). Returns the UDS
-/// response bytes, or None on timeout. The caller must have CAN open (normal mode).
-fn isotp_request(br: &mut Bridge, addr: u8, req: &[u8]) -> Result<Option<Vec<u8>>> {
-    ensure!(req.len() <= 6, "ISO-TP single-frame request limited to 6 bytes (got {}).", req.len());
-    // Single Frame: [addr, 0x0L, payload...] padded to 8.
-    let mut sf = vec![addr, req.len() as u8];
-    sf.extend_from_slice(req);
-    sf.resize(8, 0x00);
-    br.can_tx(ISOTP_REQ_ID, &sf)?;
-
-    let deadline = Instant::now() + Duration::from_millis(700);
-    loop {
-        let frame = match next_can(br, ISOTP_RESP_ID, deadline)? {
-            Some(f) if f.first() == Some(&ISOTP_TESTER) && f.len() >= 2 => f,
-            Some(_) => continue, // wrong tester byte / too short - keep looking
-            None => return Ok(None),
-        };
-        let pci = frame[1];
-        match pci >> 4 {
-            0x0 => {
-                // Single Frame: len in low nibble, payload in frame[2..2+len].
-                let len = (pci & 0x0F) as usize;
-                let end = (2 + len).min(frame.len());
-                return Ok(Some(frame[2..end].to_vec()));
-            }
-            0x1 => {
-                // First Frame: 12-bit total length, first 5 payload bytes in frame[3..8].
-                let total = (((pci & 0x0F) as usize) << 8) | frame.get(2).copied().unwrap_or(0) as usize;
-                let mut out: Vec<u8> = frame.get(3..).map(|s| s.to_vec()).unwrap_or_default();
-                // Flow Control: [addr, 0x30 (ClearToSend), BS=0, STmin=0] padded.
-                let mut fc = vec![addr, 0x30, 0x00, 0x00];
-                fc.resize(8, 0x00);
-                br.can_tx(ISOTP_REQ_ID, &fc)?;
-                let cf_deadline = Instant::now() + Duration::from_millis(1500);
-                while out.len() < total {
-                    match next_can(br, ISOTP_RESP_ID, cf_deadline)? {
-                        Some(f) if f.first() == Some(&ISOTP_TESTER) && f.len() >= 2 && (f[1] >> 4) == 0x2 => {
-                            out.extend_from_slice(f.get(2..).unwrap_or(&[]));
-                        }
-                        Some(_) => continue, // not a Consecutive Frame - ignore
-                        None => break,       // timed out mid-reassembly
-                    }
-                }
-                out.truncate(total);
-                return Ok(Some(out));
-            }
-            _ => continue, // FlowControl/stray ConsecutiveFrame without a FirstFrame - ignore
-        }
-    }
-}
-
-/// Which transport a UDS request goes over.
-#[derive(Clone, Copy, PartialEq)]
-enum Transport {
-    Kline,
-    Can,
-}
-
-/// Transport-agnostic "send a UDS/KWP service, get the response". K-line uses the existing BMW-FAST `B8`
-/// framing; CAN uses BMW ISO-TP (0x6F1/0x629). The transport must already be open. Returns the response
-/// UDS bytes (service-id/NRC first), or None on no reply.
-fn uds_request(br: &mut Bridge, t: Transport, addr: u8, req: &[u8]) -> Result<Option<Vec<u8>>> {
-    match t {
-        Transport::Kline => {
-            br.kline_tx(&kwp::req(req))?;
-            Ok(kline_response(br).ok())
-        }
-        Transport::Can => isotp_request(br, addr, req),
     }
 }
 
@@ -1894,17 +1719,11 @@ pub fn mfg_mmio_read(
 /// general input array from `args`; the routine derives its own data buffer. CAUTION: arbitrary code at the
 /// 'O' handler's privilege; a routine that faults/loops wedges the
 /// module (KL30 to recover).
+/// Run a single routine on an ALREADY-OPEN OEM manufacturing session (no ignition cycle, no
+/// teardown — leaves K-line open and session live for subsequent runs).
 #[allow(clippy::too_many_arguments)]
-pub fn mfg_exec_routine(
+pub fn mfg_exec_routine_on_live_session(
     br: &mut Bridge,
-    off_ms: u64,
-    threshold_mv: u16,
-    first_delay: u64,
-    attempts: u64,
-    sel: u8,
-    baud: u32,
-    fmt: u8,
-    auto_ign: bool,
     routine: &[u8],
     no_mailbox_setup: bool,
     args: &[u32],
@@ -1918,7 +1737,7 @@ pub fn mfg_exec_routine(
     }
     let ends_ret = routine.len() >= 2 && routine[routine.len() - 2] == 0x00 && routine[routine.len() - 1] == 0xCF;
     sink(Event::Log(format!(
-        "mfg exec-routine: {} bytes [{}], {}. Runs ARBITRARY code at the 'O' handler's privilege; a routine that doesn't return can HANG the module (KL30 to recover).",
+        "mfg exec-routine (live session): {} bytes [{}], {}.",
         routine.len(),
         hexs(routine),
         if no_mailbox_setup { "NO mailbox setup (raw exec, no read-back)" } else { "mailbox setup (r5 = MBOX)" }
@@ -1926,12 +1745,6 @@ pub fn mfg_exec_routine(
     if !ends_ret {
         sink(Event::Log("  WARNING: routine does not end in 00 CF (jmp r15); it may not return and can wedge the session.".into()));
     }
-    if mfg_enter(br, off_ms, threshold_mv, first_delay, attempts, sel, baud, fmt, auto_ign, sink)?.is_none() {
-        br.relay_set(false).ok();
-        sink(Event::Log("mfg exec-routine: could not enter the session.".into()));
-        return Ok(());
-    }
-    std::thread::sleep(Duration::from_millis(200));
 
     let raise3 = mfg_build_frame(&[0xA3u8, b'3', 0x00, 0x00, b'1', b'6']);
     let rr = mfg_tx_one(br, &raise3, sink);
@@ -1946,7 +1759,6 @@ pub fn mfg_exec_routine(
         let frames = exec_frames(routine);
         stage_and_exec(br, &frames, verbose, sink);
         std::thread::sleep(Duration::from_millis(100));
-        mfg_session_teardown(br, sink);
         sink(Event::Log("  ran with no mailbox setup - no automatic read-back; inspect memory yourself (0xA4 'U' reads).".into()));
         return Ok(());
     }
@@ -1956,7 +1768,6 @@ pub fn mfg_exec_routine(
     let desc = match mailbox_discover(br, layout, sink) {
         Some(d) => d,
         None => {
-            mfg_session_teardown(br, sink);
             sink(Event::Log("mfg exec-routine: mailbox discovery failed; aborting (use No Mailbox Setup to exec raw).".into()));
             return Ok(());
         }
@@ -1967,7 +1778,6 @@ pub fn mfg_exec_routine(
     let code_room = mbox.saturating_sub(desc + 6);
 
     if args.len() > 4 {
-        mfg_session_teardown(br, sink);
         sink(Event::Log(format!(
             "mfg exec-routine: too many args ({}) - the mailbox header holds 4 words (arg0..arg3).",
             args.len()
@@ -1979,10 +1789,7 @@ pub fn mfg_exec_routine(
     // during upload and closes CAN cleanly before returning).
     let mut staged = match stage_routine_auto(br, layout, desc, routine, kline_stage, verbose, sink)? {
         Some(s) => s,
-        None => {
-            mfg_session_teardown(br, sink);
-            return Ok(());
-        }
+        None => return Ok(()),
     };
 
     // Write the general arg array (arg0..argN) into the mailbox header (MBOX+4*i). Zero all four slots
@@ -2002,7 +1809,6 @@ pub fn mfg_exec_routine(
         seen.iter().enumerate().map(|(i, s)| format!("arg{i}=0x{s:08X}")).collect::<Vec<_>>().join(", ")
     )));
     if seen.iter().zip(args).any(|(s, a)| s != a) {
-        mfg_session_teardown(br, sink);
         sink(Event::Log("mfg exec-routine: mailbox args would not stick (0xA5 'R' write/verify failed). Aborting.".into()));
         return Ok(());
     }
@@ -2058,7 +1864,6 @@ pub fn mfg_exec_routine(
     let (status, count, psr) = match hdr {
         Some(v) => v,
         None => {
-            mfg_session_teardown(br, sink);
             sink(Event::Log(
                 "  no mailbox reply - the routine trapped/hung (KL30 power-cycle to recover).".into()
             ));
@@ -2084,7 +1889,6 @@ pub fn mfg_exec_routine(
             count
         };
         let (data, ok) = drain_data(br, start_addr, cap);
-        mfg_session_teardown(br, sink);
         sink(Event::Log(format!(
             "  data @0x{start_addr:08X} x{}{}: {}",
             data.len(),
@@ -2092,10 +1896,42 @@ pub fn mfg_exec_routine(
             hexs(&data)
         )));
     } else {
-        mfg_session_teardown(br, sink);
         sink(Event::Log("  (COUNT = 0 - no data-buffer payload; any results are in the header above).".into()));
     }
     Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn mfg_exec_routine(
+    br: &mut Bridge,
+    off_ms: u64,
+    threshold_mv: u16,
+    first_delay: u64,
+    attempts: u64,
+    sel: u8,
+    baud: u32,
+    fmt: u8,
+    auto_ign: bool,
+    routine: &[u8],
+    no_mailbox_setup: bool,
+    args: &[u32],
+    kline_stage: bool,
+    verbose: bool,
+    sink: Sink,
+) -> Result<()> {
+    if routine.is_empty() {
+        sink(Event::Log("mfg exec-routine: empty routine; nothing to run.".into()));
+        return Ok(());
+    }
+    if mfg_enter(br, off_ms, threshold_mv, first_delay, attempts, sel, baud, fmt, auto_ign, sink)?.is_none() {
+        br.relay_set(false).ok();
+        sink(Event::Log("mfg exec-routine: could not enter the session.".into()));
+        return Ok(());
+    }
+    std::thread::sleep(Duration::from_millis(200));
+    let res = mfg_exec_routine_on_live_session(br, routine, no_mailbox_setup, args, kline_stage, verbose, sink);
+    mfg_session_teardown(br, sink);
+    res
 }
 
 // ---- Mailbox setup: discover the per-image descriptor, then hand the routine its mailbox in r5 ----
@@ -2483,17 +2319,11 @@ pub struct PassMeta {
 /// (arg0 = initial cursor, arg1 = end, arg2/arg3 = extras); arg0 <= arg1 is used only for the progress
 /// read-out. Cancellable. CAUTION: every address the routine touches must be CPU-readable - a faulting
 /// access traps the routine mid-run (KL30 to recover).
+/// Run the `0xA6` exec loop on an ALREADY-OPEN OEM manufacturing session (no ignition cycle, no
+/// teardown — leaves K-line open and session live for subsequent runs).
 #[allow(clippy::too_many_arguments)]
-pub fn mfg_loop_exec(
+pub fn mfg_loop_exec_on_live_session(
     br: &mut Bridge,
-    off_ms: u64,
-    threshold_mv: u16,
-    first_delay: u64,
-    attempts: u64,
-    sel: u8,
-    baud: u32,
-    fmt: u8,
-    auto_ign: bool,
     routine: &[u8],
     args: &[u32],
     skip_faults: bool,
@@ -2513,17 +2343,6 @@ pub fn mfg_loop_exec(
         sink(Event::Log("  WARNING: routine does not end in 00 CF (jmp r15); it may not return and can wedge the session.".into()));
     }
     let span = (hi as u64) - (lo as u64) + 1;
-    sink(Event::Log(format!(
-        "mfg loop-exec-routine 0x{lo:08X}..0x{hi:08X} via the A6 exec loop: {}-byte self-advancing routine, drain until DONE, auto-derived buffer. EVERY address it touches must be CPU-readable - a faulting access traps the routine mid-run and wedges the module (KL30 to recover).",
-        routine.len()
-    )));
-    if mfg_enter(br, off_ms, threshold_mv, first_delay, attempts, sel, baud, fmt, auto_ign, sink)?.is_none() {
-        br.relay_set(false).ok();
-        sink(Event::Log("mfg loop-exec-routine: could not enter the session.".into()));
-        return Ok(());
-    }
-    std::thread::sleep(Duration::from_millis(200));
-    sink(Event::Ign(true)); // session up (KL15 energised) - reflect it in the UI during the dump
     let raise3 = mfg_build_frame(&[0xA3u8, b'3', 0x00, 0x00, b'1', b'6']);
     let rr = mfg_tx_one(br, &raise3, sink);
     match mfg_parse_reply(&rr, &raise3) {
@@ -2536,7 +2355,6 @@ pub fn mfg_loop_exec(
     let desc = match mailbox_discover(br, layout, sink) {
         Some(d) => d,
         None => {
-            mfg_session_teardown(br, sink);
             sink(Event::Log("mfg loop-exec-routine: mailbox discovery failed; aborting.".into()));
             return Ok(());
         }
@@ -2553,10 +2371,7 @@ pub fn mfg_loop_exec(
     // upper-SRAM K-line staging on cable / --kline-stage; CAN is closed before returning).
     let mut staged = match stage_routine_auto(br, layout, desc, routine, kline_stage, false, sink)? {
         Some(s) => s,
-        None => {
-            mfg_session_teardown(br, sink);
-            return Ok(());
-        }
+        None => return Ok(()),
     };
 
     // Per-pass exec: write the 0x10 header word = clear STATUS/COUNT/DONE and set the PASS byte (0x13) to
@@ -2598,7 +2413,6 @@ pub fn mfg_loop_exec(
         seen.iter().enumerate().map(|(i, s)| format!("arg{i}=0x{s:08X}")).collect::<Vec<_>>().join(", ")
     )));
     if seen.iter().zip(args).any(|(s, a)| s != a) {
-        mfg_session_teardown(br, sink);
         sink(Event::Log("mfg loop-exec-routine: mailbox args would not stick (0xA5 'R' write/verify failed). Aborting.".into()));
         return Ok(());
     }
@@ -2751,12 +2565,51 @@ pub fn mfg_loop_exec(
             break; // routine flagged DONE - final window already handed to on_pass above
         }
     }
-    mfg_session_teardown(br, sink);
-
     sink(Event::Log(format!(
         "mfg loop-exec-routine: {total_bytes} bytes over {pass} pass(es), cursor 0x{lo:08X}..0x{last_cursor:08X} ({reason})."
     )));
     Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn mfg_loop_exec(
+    br: &mut Bridge,
+    off_ms: u64,
+    threshold_mv: u16,
+    first_delay: u64,
+    attempts: u64,
+    sel: u8,
+    baud: u32,
+    fmt: u8,
+    auto_ign: bool,
+    routine: &[u8],
+    args: &[u32],
+    skip_faults: bool,
+    kline_stage: bool,
+    on_pass: &mut dyn FnMut(&[u8], PassMeta, &mut dyn FnMut(Event)),
+    sink: Sink,
+) -> Result<()> {
+    ensure!(!routine.is_empty(), "loop-exec-routine: empty routine.");
+    ensure!(
+        (2..=4).contains(&args.len()),
+        "loop-exec-routine: need arg0 = initial cursor and arg1 = end (the routine owns + advances the cursor); arg2/arg3 are optional extras (e.g. a step). The mailbox holds 4 arg words."
+    );
+    let (lo, hi) = (args[0], args[1]);
+    ensure!(lo <= hi, "loop-exec-routine: arg0 (0x{lo:08X}) must be <= arg1 (0x{hi:08X}).");
+    sink(Event::Log(format!(
+        "mfg loop-exec-routine 0x{lo:08X}..0x{hi:08X} via the A6 exec loop: {}-byte self-advancing routine, drain until DONE, auto-derived buffer.",
+        routine.len()
+    )));
+    if mfg_enter(br, off_ms, threshold_mv, first_delay, attempts, sel, baud, fmt, auto_ign, sink)?.is_none() {
+        br.relay_set(false).ok();
+        sink(Event::Log("mfg loop-exec-routine: could not enter the session.".into()));
+        return Ok(());
+    }
+    std::thread::sleep(Duration::from_millis(200));
+    sink(Event::Ign(true));
+    let res = mfg_loop_exec_on_live_session(br, routine, args, skip_faults, kline_stage, on_pass, sink);
+    mfg_session_teardown(br, sink);
+    res
 }
 
 /// What a loop consumer does with each pass's data buffer. Picked by the GUI Data selector / CLI --data;
@@ -2780,6 +2633,39 @@ impl LoopData {
 /// accumulated bytes for `SaveBin` (the caller saves them); empty for `Sweep`/`None` (which log via `sink`).
 /// `Sweep` logs `addr = value` per 16-bit sample, anchoring each pass's samples to the cursor + arg2 stride
 /// (so faults/skips stay correctly addressed); `None` logs a per-pass status line.
+/// Like [`mfg_loop_run`], but executes directly on an ALREADY-OPEN live OEM manufacturing session
+/// (no ignition cycle, no teardown).
+pub fn mfg_loop_run_on_live_session(
+    br: &mut Bridge,
+    routine: &[u8],
+    args: &[u32],
+    data: LoopData,
+    kline_stage: bool,
+    sink: Sink,
+) -> Result<Vec<u8>> {
+    let step = args.get(2).copied().unwrap_or(1).max(1);
+    let mut out: Vec<u8> = Vec::new();
+    let mut consumer = |d: &[u8], meta: PassMeta, s: &mut dyn FnMut(Event)| match data {
+        LoopData::SaveBin => out.extend_from_slice(d),
+        LoopData::Sweep => {
+            let n = (d.len() / 2) as u32;
+            let base = meta.cursor.wrapping_sub(n.wrapping_mul(step));
+            for i in 0..n as usize {
+                let val = u16::from_be_bytes([d[2 * i], d[2 * i + 1]]);
+                let addr = base.wrapping_add((i as u32).wrapping_mul(step));
+                s(Event::Log(format!("    0x{addr:08X} = 0x{val:04X}")));
+            }
+        }
+        LoopData::None => {
+            s(Event::Log(format!(
+                "    pass {} - cursor 0x{:08X}, COUNT {}{}", meta.pass, meta.cursor, meta.count, if meta.done { ", DONE" } else { "" }
+            )));
+        }
+    };
+    mfg_loop_exec_on_live_session(br, routine, args, data.skip_faults(), kline_stage, &mut consumer, sink)?;
+    Ok(out)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn mfg_loop_run(
     br: &mut Bridge,
@@ -5427,7 +5313,7 @@ pub(crate) fn mfg_read_reply(br: &mut Bridge, addr: u32, len: u8) -> Option<(u8,
 
 /// Fast boundary probe variant of [`mfg_read_reply`] with tighter silence timeout (`200 ms` cap)
 /// for probing potentially unmapped flash/SRAM edges (`detect_flash_top`, `detect_sram_layout`).
-fn mfg_read_reply_probe(br: &mut Bridge, addr: u32, len: u8) -> Option<(u8, Vec<u8>)> {
+pub(crate) fn mfg_read_reply_probe(br: &mut Bridge, addr: u32, len: u8) -> Option<(u8, Vec<u8>)> {
     mfg_read_reply_raw_with_timeout(br, addr, len, Duration::from_millis(35), Duration::from_millis(200)).0
 }
 
@@ -5647,10 +5533,11 @@ fn mfg_enter_cable(br: &mut Bridge, _first_delay: u64, sel: u8, auto_ign: bool, 
 /// round-trip in the paced loop, so the selection lands in the module's read slot on any host (this is what
 /// makes Windows entry reliable). Otherwise - old firmware, or a K+DCAN cable (no microcontroller to run it) -
 /// it streams the bytes from the host (`cable_stream_knock`), the best we can do without a dongle.
-fn mfg_knock_window(br: &mut Bridge, sel: u8, gap: Duration) -> Vec<u8> {
+pub(crate) fn mfg_knock_window(br: &mut Bridge, sel: u8, gap: Duration) -> Vec<u8> {
     let dongle_knock = !br.kind().is_cable() && br.fw().map_or(false, |v| v >= 0x0015);
     if dongle_knock {
         let gap_ms = gap.as_millis().clamp(1, 255) as u8;
+        br.drain_ready(); // drop any pre-knock glitch byte so kline_capture_raw waits for kline_knock's real flush
         if br.kline_knock(sel, gap_ms, 3).is_err() {
             return Vec::new();
         }
@@ -5950,6 +5837,12 @@ pub(crate) fn mfg_session_teardown(br: &mut Bridge, sink: Sink) {
     }
 }
 
+/// Lightweight read-only keepalive for an open OEM manufacturing session (4-byte `0xA4 'U'` read
+/// of `0x00000000`). Resets the MK60's ~14 s OEM mfg inactivity timer without changing privilege level.
+pub fn mfg_session_ping(br: &mut Bridge) -> bool {
+    matches!(mfg_read_reply_probe(br, 0x0000_0000, 4), Some((0x72, b)) if b.len() == 4)
+}
+
 /// End a kept-alive session: close the K-line and de-energise KL15/the relay. Use after a run of keep-alive
 /// ops to power the module down. Safe to call with nothing open.
 pub fn mfg_end_session(br: &mut Bridge, sink: Sink) -> Result<()> {
@@ -6039,7 +5932,8 @@ pub(crate) fn mfg_enter(
     sink(Event::Log(format!("mfg entry: relay (bench) path - cycling KL15 via the wired relay, up to {attempts} attempt(s). (Check \"Cycle Ignition Manually\" for the on-car A5-edge knock instead.)")));
     for &(try_sel, post_baud) in &candidates {
         let mut entered: Option<Vec<u8>> = None;
-        for _ in 1..=attempts {
+        let mut tried_rbl = false;
+        for attempt in 1..=attempts {
             if cancel_requested() {
                 br.relay_set(false).ok();
                 return Ok(None);
@@ -6048,9 +5942,20 @@ pub(crate) fn mfg_enter(
                 entered = Some(rx);
                 break;
             }
+            // After the 1st missed OEM knock, check once for an installed Layer 2 Recovery Bootloader
+            // (whose 180 ms cold-boot window shifts OEM's 130 ms window) so hooked modules bridge in
+            // 2 clicks instead of waiting through all failed OEM retries.
+            if attempt == 1 && !tried_rbl {
+                tried_rbl = true;
+                if let Some(rx_rbl) = crate::rbl::try_enter_mfg_via_rbl(
+                    br, off_ms, threshold_mv, try_sel, baud, fmt, false, sink,
+                )? {
+                    entered = Some(rx_rbl);
+                    break;
+                }
+            }
         }
         let Some(rx) = entered else {
-            // Knock itself failed across all attempts (not a post-switch baud error) - stop here.
             break;
         };
         if mfg_switch_and_verify_baud(br, try_sel, baud, post_baud, fmt, sink) {

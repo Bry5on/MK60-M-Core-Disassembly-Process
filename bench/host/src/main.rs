@@ -44,10 +44,6 @@ struct Cli {
     /// Hex-dump every frame in/out to stderr (debug the wire)
     #[arg(long)]
     raw: bool,
-    /// Route KWP services over CAN ISO-TP (0x6F1/0x629, the E5/E9x DSC) instead of K-line (the E46).
-    /// Honored by the transport-aware services: kwp, common-read/scan/sweep, ident-scan, read-faults.
-    #[arg(long, global = true)]
-    can: bool,
     /// Gauge.S ON-CAR mfg entry: don't drive the relay; watch A5 for the operator's ignition edge and knock.
     /// For dumping a module in the car where the key switches KL15. Ignored on a K+DCAN cable.
     #[arg(long, global = true)]
@@ -101,8 +97,8 @@ enum Cmd {
         #[arg(long)]
         wake: bool,
     },
-    /// Send a raw KWP2000/UDS request; the tool frames + checksums it for you (e.g. `kwp "1A 94"`,
-    /// `kwp "27 FC 12 34"`). --can routes over CAN ISO-TP (E5/E9x) instead of K-line (E46).
+    /// Send a raw KWP2000/UDS request over K-line; the tool frames + checksums it for you (e.g. `kwp "1A 94"`,
+    /// `kwp "27 FC 12 34"`).
     Kwp {
         /// Service bytes in hex: `10 87`, `21 06`, `1A 94`, `27 FC <key>` (spaces/0x optional).
         bytes: String,
@@ -391,6 +387,71 @@ enum Cmd {
         /// Force K-line-only transport (skip CAN_PROBE upgrade).
         #[arg(long)]
         kline_only: bool,
+        #[arg(long, default_value_t = 500)]
+        off_ms: u64,
+        #[arg(long, default_value_t = 10000)]
+        threshold_mv: u16,
+        #[arg(long, default_value_t = 40)]
+        first_delay: u64,
+        #[arg(long, default_value_t = 4)]
+        attempts: u64,
+    },
+    /// Layer 2-first Dump Binary (exact same code path as the GUI "Dump Binary" button):
+    /// probes for an installed Recovery Bootloader first, falling back to OEM mfg mode on stock modules.
+    /// Defaults to K-line (auto-negotiating fastest stable K-line baud); pass --can for 500 kbps CAN on Gauge.S.
+    #[command(name = "dump-binary")]
+    DumpBinary {
+        /// Use fast 500 kbps CAN (Gauge.S only); defaults to off (stepped-up K-line).
+        #[arg(long)]
+        can: bool,
+        /// Stop at the top of real non-0xFF data instead of dumping the full flash window.
+        #[arg(long)]
+        truncated: bool,
+        /// Output .bin file path.
+        #[arg(long, default_value = "dump.bin")]
+        out: String,
+        #[arg(long, default_value_t = 500)]
+        off_ms: u64,
+        #[arg(long, default_value_t = 10000)]
+        threshold_mv: u16,
+        #[arg(long, default_value_t = 40)]
+        first_delay: u64,
+        #[arg(long, default_value_t = 4)]
+        attempts: u64,
+    },
+    /// Unified Install/Update Bootloader (exact same code path as the GUI "Install/Update Bootloader" button):
+    /// updates an existing outdated Recovery Bootloader in-place via CHAIN_SRAM, or automatically backs up
+    /// full stock flash + shadow rows to disk and installs Layer 2 (with optional Block 0 boot hook prompt).
+    #[command(name = "sbl-install-auto")]
+    SblInstallAuto {
+        /// Directory where automatic unit backups (stock flash + shadow_bank{0,1}.bin) are written.
+        #[arg(long)]
+        backup_dir: Option<String>,
+        /// Use fast 500 kbps CAN (Gauge.S only); defaults to off (stepped-up K-line).
+        #[arg(long)]
+        can: bool,
+        /// Install the Block 0 boot hook without prompting (recommended for full power-loss recovery).
+        #[arg(long, conflicts_with = "no_hook")]
+        hook: bool,
+        /// Install Layer 2 only without modifying Block 0 (leaves Block 0 100% stock; skips prompt).
+        #[arg(long, conflicts_with = "hook")]
+        no_hook: bool,
+        #[arg(long, default_value_t = 500)]
+        off_ms: u64,
+        #[arg(long, default_value_t = 10000)]
+        threshold_mv: u16,
+        #[arg(long, default_value_t = 40)]
+        first_delay: u64,
+        #[arg(long, default_value_t = 4)]
+        attempts: u64,
+    },
+    /// Boot into an installed Layer 2 Recovery Bootloader (tries 9600-baud boot-hook knock first,
+    /// falling back to OEM mfg + tiny RAM jump stub on unhooked modules), verify status, and exit cleanly.
+    #[command(name = "sbl-boot")]
+    SblBoot {
+        /// Use fast 500 kbps CAN (Gauge.S only); defaults to off (stepped-up K-line).
+        #[arg(long)]
+        can: bool,
         #[arg(long, default_value_t = 500)]
         off_ms: u64,
         #[arg(long, default_value_t = 10000)]
@@ -719,7 +780,6 @@ fn main() -> Result<()> {
         }
     };
 
-    let can = cli.can; // global KWP transport: false = K-line (E46), true = CAN ISO-TP (E5/E9x)
     match cli.cmd {
         Cmd::Ping => match br.ping()? {
             Some(info) => {
@@ -753,7 +813,7 @@ fn main() -> Result<()> {
         }
         Cmd::Kwp { bytes } => {
             let raw = ops::parse_hex_bytes(&bytes).map_err(anyhow::Error::msg)?;
-            ops::kwp_cmd(&mut br, &raw, can, &mut log)?;
+            ops::kwp_cmd(&mut br, &raw, &mut log)?;
         }
         Cmd::RestoreNvm { file, base } => ops::restore_nvm(&mut br, &file, base, &mut log)?,
         Cmd::RelayOn => ops::relay_set(&mut br, true, &mut log)?,
@@ -856,6 +916,78 @@ fn main() -> Result<()> {
                 &mut br, off_ms, threshold_mv, first_delay, attempts, b'0', 4800, 1, ext_edge,
                 kline_only, &mut log,
             )?;
+        }
+        Cmd::DumpBinary { can, truncated, out, off_ms, threshold_mv, first_delay, attempts } => {
+            let cancel = std::sync::atomic::AtomicBool::new(false);
+            let bytes = rbl::dump_binary_op(
+                &mut br, can, truncated, off_ms, threshold_mv, first_delay, attempts, ext_edge, &cancel, &mut log,
+            )?;
+            if bytes.is_empty() {
+                log(Event::Log("dump-binary produced no data - nothing to save.".into()));
+            } else {
+                std::fs::write(&out, &bytes)?;
+                log(Event::Log(format!("wrote {} bytes to {out}", bytes.len())));
+            }
+        }
+        Cmd::SblInstallAuto { backup_dir, can, hook, no_hook, off_ms, threshold_mv, first_delay, attempts } => {
+            let cancel = std::sync::atomic::AtomicBool::new(false);
+            let dir = backup_dir
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(rbl::mk60_backup_dir);
+            let hook_override = if hook {
+                Some(true)
+            } else if no_hook {
+                Some(false)
+            } else {
+                None
+            };
+            rbl::sbl_install_or_update_op(
+                &mut br,
+                &dir,
+                hook_override,
+                off_ms,
+                threshold_mv,
+                first_delay,
+                attempts,
+                ext_edge,
+                !can,
+                &cancel,
+                |sess| {
+                    if !std::io::stdin().is_terminal() {
+                        return true;
+                    }
+                    eprintln!();
+                    eprintln!("Recovery Bootloader is installed and verified in the second-to-last flash block.");
+                    eprintln!("Adding the Block 0 boot hook makes the module check for the bootloader on every");
+                    eprintln!("ignition-on (~180 ms) and provides automatic mid-flash power-loss recovery.");
+                    eprintln!("Leaving Block 0 unhooked keeps Block 0 100% stock, but requires OEM mfg + RAM stub");
+                    eprintln!("to enter the bootloader and cannot auto-recover if power drops mid-flash.");
+                    eprint!("Install Block 0 boot hook as well? [Y/n]: ");
+                    let _ = std::io::stderr().flush();
+                    let mut line = String::new();
+                    if std::io::stdin().read_line(&mut line).is_err() {
+                        return true;
+                    }
+                    let _ = sess.ping(); // keep 60 s idle timer fresh
+                    let a = line.trim().to_ascii_lowercase();
+                    !(a == "n" || a == "no")
+                },
+                &mut log,
+            )?;
+        }
+        Cmd::SblBoot { can, off_ms, threshold_mv, first_delay, attempts } => {
+            if let Some(mut sess) = rbl::connect_rbl_or_ram_jump(
+                &mut br, ext_edge, off_ms, threshold_mv, first_delay, attempts, !can, &mut log,
+            )? {
+                let st = rbl::check_rbl_status(&mut sess)?;
+                let meta_raw = sess.read_mem(rbl::RBL_META_ADDR, rbl::RBL_META_SIZE as u16)?;
+                let hooked = rbl::SblMeta::parse(&meta_raw).is_ok();
+                sess.log(format!(
+                    "sbl-boot PASS: Layer 2 active (flash={} KB, transport={:?}, CRC=0x{:08X}, up_to_date={}, boot_hook={}).",
+                    sess.flash_size / 1024, sess.transport, st.live_crc, st.up_to_date, hooked
+                ));
+                sess.close();
+            }
         }
         Cmd::SblInstall { backup_bin, backup_dir, no_hook, kline_only, off_ms, threshold_mv, first_delay, attempts } => {
             rbl::sbl_install_op(

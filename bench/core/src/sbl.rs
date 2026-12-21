@@ -2909,6 +2909,19 @@ impl<'a> SblSession<'a> {
         std::thread::sleep(Duration::from_millis(200));
 
         let flash_size = ops::detect_flash_top(br, "sbl auto-size", sink);
+        Self::connect_transient_on_live_mfg(br, flash_size, kline_only, sink)
+    }
+
+    /// Enter transient SRAM SBL on an ALREADY-OPEN OEM mfg session (after `mfg_enter` + `detect_flash_top`).
+    pub(crate) fn connect_transient_on_live_mfg(
+        br: &'a mut Bridge,
+        flash_size: u32,
+        kline_only: bool,
+        sink: Sink<'a>,
+    ) -> Result<Self> {
+        let stage1 = masm::assemble(STAGE1_ASM).map_err(|e| anyhow!("STAGE1_ASM error: {e}"))?;
+        ensure!(stage1.len() <= 672, "STAGE1_ASM {} B exceeds 672 B limit", stage1.len());
+
         let raise3 = ops::mfg_build_frame(&[0xA3u8, b'3', 0x00, 0x00, b'1', b'6']);
         let rr = ops::mfg_tx_one(br, &raise3, sink);
         match ops::mfg_parse_reply(&rr, &raise3) {
@@ -3347,6 +3360,17 @@ impl<'a> SblSession<'a> {
         std::thread::sleep(Duration::from_millis(120));
         self.br.can_close().ok();
         ops::mfg_session_teardown(self.br, self.sink);
+    }
+
+    /// Clean session exit into the normal application WITHOUT dropping KL15/relay: sends
+    /// `REBOOT(mode=0)`, waits 120 ms for startup, closes CAN + K-line, and leaves ignition ON
+    /// so the user can immediately interact with the running module (KWP, CAN, NVM, etc.).
+    pub fn close_keep_ign(mut self) {
+        self.disarmed = true;
+        let _ = self.reboot(0);
+        std::thread::sleep(Duration::from_millis(120));
+        self.br.can_close().ok();
+        self.br.kline_close().ok();
     }
 
     /// Hard close without `REBOOT(mode=0)` (used only for simulated power-loss drills).
