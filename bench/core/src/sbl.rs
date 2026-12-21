@@ -53,6 +53,7 @@ pub const CMD_REBOOT: u8 = 0x0A;
 pub const CMD_PROG_MULTI: u8 = 0x0B;
 pub const CMD_READ_SHADOW: u8 = 0x0C;
 pub const CMD_PROG_SHADOW: u8 = 0x0D;
+pub const CMD_CHAIN_SRAM: u8 = 0x0E;
 
 /// Status codes returned by Stage 1 / Stage 2.
 pub const ST_OK: u8 = 0x00;
@@ -238,28 +239,27 @@ bf     s1_reloc
 ld.b   r12, (r11, 0)        # lfsr_tok
 ld.b   r13, (r11, 2)        # lfsr_state
 
-# ---- Self-relocate s1_body..end (<= 508 B) straight to 0x00400040 (halfword copy: 2-byte aligned ALWAYS!) ----
+# ---- Self-relocate s1_body..end (<= 512 B) straight to 0x00400040 (halfword copy: 2-byte aligned ALWAYS!) ----
 s1_reloc:
 bsr    s1_pc
 s1_pc:
 mov    r2, r15              # +0  runtime s1_pc
-addi   r2, 30               # +2  src = s1_body (+30)
+addi   r2, 28               # +2  src = s1_body (+28)
 bgeni  r3, 22               # +4  0x00400000
 bseti  r3, 6                # +6  dst = 0x00400040
 mov    r4, r3               # +8  save 0x00400040
-movi   r7, 127              # +10 127
-lsli   r7, 1                # +12 254 halfwords = 508 B (strictly inside uploaded Stage 1!)
+bgeni  r7, 8                # +10 256 halfwords = 512 B (fits 0x00400040..0x0040023F!)
 s1_cp:
-ld.h   r1, (r2, 0)          # +14
-st.h   r1, (r3, 0)          # +16
-addi   r2, 2                # +18
-addi   r3, 2                # +20
-subi   r7, 1                # +22
-cmpnei r7, 0                # +24
-bt     s1_cp                # +26
-jmp    r4                   # +28 -> 0x00400040 (s1_body!)
+ld.h   r1, (r2, 0)          # +12
+st.h   r1, (r3, 0)          # +14
+addi   r2, 2                # +16
+addi   r3, 2                # +18
+subi   r7, 1                # +20
+cmpnei r7, 0                # +22
+bt     s1_cp                # +24
+jmp    r4                   # +26 -> 0x00400040 (s1_body!)
 
-s1_body:                    # +30 (now executing at 0x00400040!)
+s1_body:                    # +28 (now executing at 0x00400040!)
 bgeni  r0, 22
 bseti  r0, 12               # SP = 0x00401000
 
@@ -401,11 +401,16 @@ ld.w   r15, (r0, 0)
 addi   r0, 4
 jmp    r15
 
-# s1_rep: sends [0xA5, r1].
+# s1_rep: sends [0xA5, r1] after ~0.7 ms K-line half-duplex turnaround delay.
 s1_rep:
 subi   r0, 8
 st.w   r15, (r0, 0)
 st.w   r1, (r0, 4)
+bgeni  r14, 12              # ~0.7 ms turnaround (prevents stop-bit collision at 9600 baud!)
+s1_ta:
+subi   r14, 1
+cmpnei r14, 0
+bt     s1_ta
 movi   r1, 0x52
 lsli   r1, 1
 addi   r1, 1                # 0xA5
@@ -562,6 +567,7 @@ s1_kd_ret:
 .hword 0x006A
 addi   r0, 24
 jmp    r15
+mov    r1, r1               # pad to 512 B exact so 256-halfword self-reloc never reads past uploaded image
 "#;
 
 // ============================================================================
@@ -586,6 +592,18 @@ lsli   r1, 8
 subu   r7, r1               # r7 = 0x00FFFA00 (SCI1)
 movi   r1, 0
 st.b   r1, (r6, 3)          # clear flags (b0=stl_ff, b1..4=shadow_read, b5=raw_par, b6=sie_mode)
+
+# Ensure 28.000 MHz before any CMFR HV ops (if chained from a 14 MHz SYNCR.RFD0=1 session, switch RFD0=0)
+bmaski r2, 16
+lsli   r2, 8
+bclri  r2, 20               # 0x00EFFF00
+ld.h   r3, (r2, 0x18)       # SYNCR
+btsti  r3, 8                # RFD0 == 1?
+bf     s2_clk_ok
+bclri  r3, 8                # RFD0 = 0 -> 28.000 MHz (PLL already locked at MFD=2!)
+bseti  r3, 6                # DISCLK = 1
+st.h   r3, (r2, 0x18)
+s2_clk_ok:
 
 # Zero 0x00400040..0x0040023F (512 B staging buffer — wipes Stage 1 cleanly!)
 bgeni  r2, 22
@@ -1130,6 +1148,20 @@ ld.h   r1, (r7, 12)
 ld.h   r1, (r7, 14)
 cmpnei r10, 0
 bt     rb_sbl
+# Pristine handoff to vec[0]: restore GPT, VBR=0, and SYNCR RFD=1 (matches Layer 2 rbl_chain_boot!)
+bmaski r3, 9
+lsli   r3, 15
+addi   r3, 32
+movi   r1, 0
+st.h   r1, (r3, 18)         # 0x00FF8032 = 0 (GPT TEN = 0)
+st.b   r1, (r3, 15)         # 0x00FF802F = 0
+mtcr   r1, vbr              # VBR = 0
+bmaski r2, 16
+lsli   r2, 8
+bclri  r2, 20               # 0x00EFFF00
+ld.h   r1, (r2, 0x18)
+bseti  r1, 8                # SYNCR RFD = 1
+st.h   r1, (r2, 0x18)
 movi   r1, 0
 ld.w   r2, (r1, 0)
 jmp    r2
@@ -1583,6 +1615,11 @@ st.w   r11, (r0, 8)
 ld.b   r1, (r6, 2)
 cmpnei r1, 0
 bt     sr_can
+bgeni  r14, 12              # ~0.7 ms K-line half-duplex turnaround before 0xA5
+sr_ta:
+subi   r14, 1
+cmpnei r14, 0
+bt     sr_ta
 bmaski r10, 16
 movi   r1, 0x52
 lsli   r1, 1
@@ -2428,6 +2465,21 @@ pub struct SblSession<'a> {
     pub flash_size: u32,
     pub sram_size: u32,
     pub sink: Sink<'a>,
+    /// When false, `Drop` sends `REBOOT(mode=0)` + waits 120 ms + drops KL15 so abnormal `?`
+    /// returns never leave the MK60 Safety ASIC latched on KL30 self-hold.
+    pub disarmed: bool,
+}
+
+impl Drop for SblSession<'_> {
+    fn drop(&mut self) {
+        if !self.disarmed {
+            self.disarmed = true;
+            let _ = self.reboot(0);
+            std::thread::sleep(Duration::from_millis(120));
+            self.br.can_close().ok();
+            ops::mfg_session_teardown(self.br, self.sink);
+        }
+    }
 }
 
 /// Build a Stage 2 K-line frame: `[0x5A, cmd, len_lo, len_hi, payload..., crc16_hi, crc16_lo]`.
@@ -2656,6 +2708,178 @@ fn discover_lfsr_tok_addr(
     bail!("Safety ASIC LFSR signature 1271 1661 1276 1275 not found in 0x00004000..0x00030000")
 }
 
+/// Extract the 512-byte padded `s1_body` (PIC Stage 1 K-line Stage 2 loader running at `0x00400040`)
+/// directly from `STAGE1_ASM`. Used by Layer 2 `0x0E CHAIN_SRAM` to hand off directly into Layer 1
+/// in SRAM without cycling ignition or re-entering OEM mfg mode.
+pub fn stage1_body_bytes() -> Result<[u8; SBL_BUF_SIZE]> {
+    let idx = STAGE1_ASM
+        .find("s1_body:")
+        .ok_or_else(|| anyhow!("STAGE1_ASM missing s1_body label"))?;
+    let body = masm::assemble(&STAGE1_ASM[idx..])
+        .map_err(|e| anyhow!("STAGE1_ASM s1_body assemble error: {e}"))?;
+    ensure!(
+        body.len() <= SBL_BUF_SIZE,
+        "STAGE1_ASM s1_body ({} B) exceeds {} B staging buffer",
+        body.len(),
+        SBL_BUF_SIZE
+    );
+    ensure!(
+        body.len() >= 2 && body[0] == 0x33 && body[1] == 0x60,
+        "STAGE1_ASM s1_body must start with `bgeni r0, 22` (0x3360)"
+    );
+    let mut padded = [0u8; SBL_BUF_SIZE];
+    padded[..body.len()].copy_from_slice(&body);
+    Ok(padded)
+}
+
+/// Wait for Stage 1's `[0xA5, 'S', '1']` ready banner over K-line, stream `STAGE2_ASM` in 256 B
+/// `sum16`-verified chunks into `0x00400240`, verify `PING`, and optionally upgrade to 500 kbps CAN.
+pub(crate) fn upload_stage2_into_bridge(
+    br: &mut Bridge,
+    skip_echo: usize,
+    kline_only: bool,
+    sink: Sink<'_>,
+) -> Result<(SblTransport, PingInfo)> {
+    upload_stage2_into_bridge_baud(br, skip_echo, kline_only, None, sink)
+}
+
+pub(crate) fn upload_stage2_into_bridge_baud(
+    br: &mut Bridge,
+    skip_echo: usize,
+    kline_only: bool,
+    post_exec_baud: Option<u32>,
+    sink: Sink<'_>,
+) -> Result<(SblTransport, PingInfo)> {
+    let stage2 = masm::assemble(STAGE2_ASM).map_err(|e| anyhow!("STAGE2_ASM error: {e}"))?;
+    ensure!(
+        stage2.len() <= SBL_STAGE2_MAX,
+        "STAGE2_ASM {} B exceeds {} B limit",
+        stage2.len(),
+        SBL_STAGE2_MAX
+    );
+
+    let banner = s1_wait_bytes(br, skip_echo, 3, Duration::from_millis(1500))?;
+    ensure!(
+        banner == [0xA5, b'S', b'1'],
+        "SBL Stage 1 unexpected banner: [{}]",
+        ops::hexs(&banner)
+    );
+    sink(Event::Log(format!(
+        "SBL: Stage 1 active ('S1' ready) - uploading Stage 2 ({} B)...",
+        stage2.len()
+    )));
+
+    let t0 = Instant::now();
+    let mut off = 0usize;
+    while off < stage2.len() {
+        let take = (stage2.len() - off).min(256);
+        let slice = &stage2[off..off + take];
+        let sum = s1_sum16(slice);
+        let mut wire = Vec::with_capacity(5 + take);
+        wire.push(0x5A);
+        wire.push((take & 0xFF) as u8);
+        wire.push((take >> 8) as u8);
+        wire.extend_from_slice(slice);
+        wire.push((sum >> 8) as u8);
+        wire.push((sum & 0xFF) as u8);
+
+        let mut ok = false;
+        let mut last_err = String::new();
+        for _ in 0..3 {
+            br.drain_ready();
+            br.kline_tx(&wire)?;
+            match s1_wait_bytes(br, wire.len(), 2, Duration::from_millis(1200)) {
+                Ok(rep) if rep == [0xA5, ST_OK] => {
+                    ok = true;
+                    break;
+                }
+                Ok(rep) => last_err = format!("bad reply [{}]", ops::hexs(&rep)),
+                Err(e) => last_err = e.to_string(),
+            }
+        }
+        ensure!(ok, "SBL Stage 1 write chunk @0x{off:04X} failed after 3 tries ({last_err})");
+        off += take;
+    }
+
+    let s2_sum = s1_sum16(&stage2);
+    let exec_wire = [0x5Au8, 0x00, 0x00, (s2_sum >> 8) as u8, (s2_sum & 0xFF) as u8];
+    br.drain_ready();
+    br.kline_tx(&exec_wire)?;
+    let rep = s1_wait_bytes(br, exec_wire.len(), 2, Duration::from_millis(1500))?;
+    ensure!(
+        rep == [0xA5, ST_OK],
+        "SBL Stage 1 EXEC failed: [{}] (exp_sum16=0x{s2_sum:04X})",
+        ops::hexs(&rep)
+    );
+    sink(Event::Log(format!(
+        "SBL: Stage 2 verified (sum16=0x{s2_sum:04X}) and running in {} ms.",
+        t0.elapsed().as_millis()
+    )));
+
+    std::thread::sleep(Duration::from_millis(20));
+    if let Some(new_baud) = post_exec_baud {
+        br.kline_open(new_baud)?;
+        std::thread::sleep(Duration::from_millis(15));
+    }
+
+    let mut tmp = SblSession {
+        br,
+        transport: SblTransport::Kline,
+        flash_size: 0,
+        sram_size: 0,
+        sink,
+        disarmed: true,
+    };
+    let p = tmp.ping()?;
+    tmp.log(format!(
+        "SBL PING (K-line): ver=0x{:04X}, CIR=0x{:04X}, flash={} KB, SRAM={} KB, EPEE={}, kicks={}, fault_pc=0x{:08X}",
+        p.version, p.cir, p.flash_kb, p.sram_kb, p.epee as u8, p.asic_kicks, p.fault_pc
+    ));
+
+    if post_exec_baud.is_some() {
+        let candidates: &[(u16, u32)] = if tmp.br.kind() == LinkKind::GaugeS {
+            &[(8, 109_375), (15, 58_333), (23, 38_043), (46, 19_022)]
+        } else {
+            &[(15, 57_600), (23, 38_400), (46, 19_200)]
+        };
+        for &(div, baud) in candidates {
+            if tmp.set_baud(div, baud).unwrap_or(false) {
+                tmp.log(format!("SBL: stepped K-line baud up to {baud} (SC1BR={div})."));
+                break;
+            }
+        }
+    }
+
+    if !kline_only && tmp.br.kind() == LinkKind::GaugeS {
+        if tmp.can_probe(200)? {
+            tmp.log("SBL: upgraded active transport to 500 kbps CAN (0x6C0/0x6C1 + 0x680..0x69F).".into());
+        } else {
+            tmp.log("SBL: CAN_PROBE saw no ACK - staying on K-line transport.".into());
+        }
+    }
+    let transport = tmp.transport;
+    Ok((transport, p))
+}
+
+pub(crate) fn upload_stage2_from_s1<'a>(
+    br: &'a mut Bridge,
+    flash_size: u32,
+    sram_size: u32,
+    skip_echo: usize,
+    kline_only: bool,
+    sink: Sink<'a>,
+) -> Result<SblSession<'a>> {
+    let (transport, _p) = upload_stage2_into_bridge(br, skip_echo, kline_only, sink)?;
+    Ok(SblSession {
+        br,
+        transport,
+        flash_size,
+        sram_size,
+        sink,
+        disarmed: false,
+    })
+}
+
 impl<'a> SblSession<'a> {
     /// Enter transient SRAM SBL from OEM mfg mode (Stage 1 -> Stage 2 -> optional CAN_PROBE).
     #[allow(clippy::too_many_arguments)]
@@ -2673,14 +2897,7 @@ impl<'a> SblSession<'a> {
         sink: Sink<'a>,
     ) -> Result<Self> {
         let stage1 = masm::assemble(STAGE1_ASM).map_err(|e| anyhow!("STAGE1_ASM error: {e}"))?;
-        let stage2 = masm::assemble(STAGE2_ASM).map_err(|e| anyhow!("STAGE2_ASM error: {e}"))?;
         ensure!(stage1.len() <= 672, "STAGE1_ASM {} B exceeds 672 B limit", stage1.len());
-        ensure!(
-            stage2.len() <= SBL_STAGE2_MAX,
-            "STAGE2_ASM {} B exceeds {} B limit",
-            stage2.len(),
-            SBL_STAGE2_MAX
-        );
 
         br.can_close().ok();
         if ops::mfg_enter(br, off_ms, threshold_mv, first_delay, attempts, sel, baud, fmt, auto_ign, sink)?
@@ -2731,87 +2948,7 @@ impl<'a> SblSession<'a> {
         // Trigger O-exec -> Stage 1 sends [0xA5, 'S', '1']
         br.drain_ready();
         br.kline_tx(&staged.o_exec)?;
-        let banner = s1_wait_bytes(br, staged.o_exec.len(), 3, Duration::from_millis(1500))?;
-        ensure!(
-            banner == [0xA5, b'S', b'1'],
-            "SBL Stage 1 unexpected banner: [{}]",
-            ops::hexs(&banner)
-        );
-        sink(Event::Log(format!(
-            "SBL: Stage 1 active ('S1' ready) - uploading Stage 2 ({} B)...",
-            stage2.len()
-        )));
-
-        // Stream Stage 2 in 256 B sequential sum16-verified chunks directly into 0x00400300
-        let t0 = Instant::now();
-        let mut off = 0usize;
-        while off < stage2.len() {
-            let take = (stage2.len() - off).min(256);
-            let slice = &stage2[off..off + take];
-            let sum = s1_sum16(slice);
-            let mut wire = Vec::with_capacity(5 + take);
-            wire.push(0x5A);
-            wire.push((take & 0xFF) as u8);
-            wire.push((take >> 8) as u8);
-            wire.extend_from_slice(slice);
-            wire.push((sum >> 8) as u8);
-            wire.push((sum & 0xFF) as u8);
-
-            let mut ok = false;
-            for _ in 0..3 {
-                br.drain_ready();
-                br.kline_tx(&wire)?;
-                if let Ok(rep) = s1_wait_bytes(br, wire.len(), 2, Duration::from_millis(1000)) {
-                    if rep == [0xA5, ST_OK] {
-                        ok = true;
-                        break;
-                    }
-                }
-            }
-            ensure!(ok, "SBL Stage 1 write chunk @0x{off:04X} failed after 3 tries");
-            off += take;
-        }
-
-        // Send finalizer: [0x5A, 0x00, 0x00, exp_img_sum16_hi, exp_img_sum16_lo]
-        let s2_sum = s1_sum16(&stage2);
-        let exec_wire = [0x5Au8, 0x00, 0x00, (s2_sum >> 8) as u8, (s2_sum & 0xFF) as u8];
-        br.drain_ready();
-        br.kline_tx(&exec_wire)?;
-        let rep = s1_wait_bytes(br, exec_wire.len(), 2, Duration::from_millis(1500))?;
-        ensure!(
-            rep == [0xA5, ST_OK],
-            "SBL Stage 1 EXEC failed: [{}] (exp_sum16=0x{s2_sum:04X})",
-            ops::hexs(&rep)
-        );
-        sink(Event::Log(format!(
-            "SBL: Stage 2 verified (sum16=0x{s2_sum:04X}) and running in {} ms.",
-            t0.elapsed().as_millis()
-        )));
-
-        std::thread::sleep(Duration::from_millis(20));
-
-        let mut sess = Self {
-            br,
-            transport: SblTransport::Kline,
-            flash_size,
-            sram_size,
-            sink,
-        };
-
-        let p = sess.ping()?;
-        sess.log(format!(
-            "SBL PING (K-line): ver=0x{:04X}, CIR=0x{:04X}, flash={} KB, SRAM={} KB, EPEE={}, kicks={}, fault_pc=0x{:08X}",
-            p.version, p.cir, p.flash_kb, p.sram_kb, p.epee as u8, p.asic_kicks, p.fault_pc
-        ));
-
-        if !kline_only && sess.br.kind() == LinkKind::GaugeS {
-            if sess.can_probe(200)? {
-                sess.log("SBL: upgraded active transport to 500 kbps CAN (0x6C0/0x6C1 + 0x680..0x69F).".into());
-            } else {
-                sess.log("SBL: CAN_PROBE saw no ACK - staying on K-line transport.".into());
-            }
-        }
-        Ok(sess)
+        upload_stage2_from_s1(br, flash_size, sram_size, staged.o_exec.len(), kline_only, sink)
     }
 
     pub fn log(&mut self, msg: String) {
@@ -3133,7 +3270,88 @@ impl<'a> SblSession<'a> {
         Ok(())
     }
 
-    pub fn close(self) {
+    /// K-line only: request `SET_BAUD(div)`, switch host UART to `baud`, send `0x55` probe,
+    /// wait for `0xAA` confirm (MCU reverts to previous baud automatically after 200 ms if missed).
+    pub fn set_baud(&mut self, div: u16, baud: u32) -> Result<bool> {
+        ensure!(self.transport == SblTransport::Kline, "set_baud requires K-line transport");
+        let pay = [(div >> 8) as u8, (div & 0xFF) as u8];
+        let (st, _) = self.transact(CMD_SET_BAUD, &pay, Duration::from_millis(1000))?;
+        if st != ST_OK {
+            return Ok(false);
+        }
+        std::thread::sleep(Duration::from_millis(15));
+        self.br.kline_open(baud)?;
+        std::thread::sleep(Duration::from_millis(15));
+        self.br.drain_ready();
+        self.br.kline_tx(&[0x55])?;
+        let deadline = Instant::now() + Duration::from_millis(150);
+        let mut rx: Vec<u8> = Vec::new();
+        while Instant::now() < deadline {
+            if let Some(f) = self.br.poll()? {
+                if f.cmd == proto::EVT_KLINE_RX {
+                    rx.extend_from_slice(&f.payload);
+                    if rx.len() > 1 && rx[1..].contains(&0xAA) {
+                        return Ok(true);
+                    }
+                }
+            }
+        }
+        // Wait for MCU 200 ms revert timeout and restore 9600
+        std::thread::sleep(Duration::from_millis(120));
+        self.br.kline_open(9600)?;
+        Ok(false)
+    }
+
+    /// Layer 2 -> Layer 1 in-session SRAM handoff (`0x0E CHAIN_SRAM`).
+    /// Loads `s1_body` into `0x00400040`, verifies CRC32 + `UNLOCK_SELF_TOKEN`, jumps into SRAM
+    /// with live Safety ASIC keep-alive, streams `STAGE2_ASM` into `0x00400240`, and transitions
+    /// `self` in-place to the live Layer 1 SRAM session (zero ignition cycle, zero OEM mfg knock!).
+    pub fn chain_to_layer1(&mut self, kline_only: bool) -> Result<()> {
+        self.chain_to_layer1_with_baud(kline_only, None)
+    }
+
+    pub fn chain_to_layer1_with_baud(
+        &mut self,
+        kline_only: bool,
+        post_exec_baud: Option<u32>,
+    ) -> Result<()> {
+        let body = stage1_body_bytes()?;
+        let crc = self.load_buf(0, &body)?;
+        let mut pay = [0u8; 8];
+        pay[0..4].copy_from_slice(&crc.to_be_bytes());
+        pay[4..8].copy_from_slice(&UNLOCK_SELF_TOKEN.to_be_bytes());
+        let (st, _) = self.transact(CMD_CHAIN_SRAM, &pay, Duration::from_millis(1000))?;
+        ensure!(st == ST_OK, "CHAIN_SRAM failed: {}", status_str(st));
+
+        // s1_body speaks K-line at whatever SCI1 baud is already active (9600 after CAN upgrade,
+        // or stepped-up K-line baud). Close CAN so K-line carries the 'S1' banner & Stage 2 upload.
+        self.br.can_close().ok();
+        self.transport = SblTransport::Kline;
+        self.log("RBL: CHAIN_SRAM accepted - receiving Stage 1 'S1' banner in SRAM...".into());
+        let (transport, _) =
+            upload_stage2_into_bridge_baud(self.br, 0, kline_only, post_exec_baud, self.sink)?;
+        self.transport = transport;
+        Ok(())
+    }
+
+    /// Disarm automatic `Drop` teardown before releasing `br` for a `REBOOT(mode=1)` handoff.
+    pub fn disarm(&mut self) {
+        self.disarmed = true;
+    }
+
+    /// Clean session close: sends `REBOOT(mode=0)` so stock/app firmware resumes and cleanly
+    /// executes KL15 power-down (releasing the Safety ASIC KL30 self-hold), then drops KL15 relay.
+    pub fn close(mut self) {
+        self.disarmed = true;
+        let _ = self.reboot(0);
+        std::thread::sleep(Duration::from_millis(120));
+        self.br.can_close().ok();
+        ops::mfg_session_teardown(self.br, self.sink);
+    }
+
+    /// Hard close without `REBOOT(mode=0)` (used only for simulated power-loss drills).
+    pub fn close_hard(mut self) {
+        self.disarmed = true;
         self.br.can_close().ok();
         ops::mfg_session_teardown(self.br, self.sink);
     }
@@ -3170,10 +3388,14 @@ pub fn sbl_ping_op(
     ensure!(dk >= 20, "Safety ASIC kick counter did not advance as expected (+{dk})");
     ensure!(p2.fault_pc == 0, "Unexpected fault_pc = 0x{:08X}", p2.fault_pc);
 
-    let (b0_crc, b0_perr) = sess.crc_block(0)?;
-    sess.log(format!("  CRC_BLOCK(0): crc32=0x{b0_crc:08X}, parity_err={b0_perr}"));
-
     let num_blocks = (sess.flash_size >> 15) as u8;
+    for blk in 0..num_blocks {
+        let (crc, perr) = sess.crc_block(blk)?;
+        sess.log(format!("  CRC_BLOCK({blk}): crc32=0x{crc:08X}, parity_err={perr}"));
+    }
+    let sh0 = sess.read_shadow(0)?;
+    sess.log(format!("  READ_SHADOW(0): sha256={}", crate::rbl::sha256_hex(&sh0)));
+
     let stl_blk = num_blocks - 2;
     let ff = sess.check_ff(stl_blk)?;
     sess.log(format!(
@@ -3329,26 +3551,26 @@ mod tests {
             "STAGE1_ASM is {} B, exceeds 672 B 4 KB CAN-loader ceiling",
             bin.len()
         );
-        let reloc_marker = b"\x12\xF2\x21\xD2"; // mov r2, r15; addi r2, 30
+        let reloc_marker = b"\x12\xF2\x21\xB2"; // mov r2, r15; addi r2, 28
         let pc_off = bin
             .windows(4)
             .position(|w| w == reloc_marker)
             .expect("s1_pc self-relocation header not found");
-        let body_len = bin.len() - (pc_off + 30);
-        eprintln!("STAGE1_ASM relocated body: {} B (<= 508 B)", body_len);
+        let body_len = bin.len() - (pc_off + 28);
+        eprintln!("STAGE1_ASM relocated body: {} B (<= 512 B)", body_len);
         assert!(
-            body_len <= 508,
-            "STAGE1_ASM relocated body is {body_len} B, exceeds 508 B copy count"
+            body_len <= 512,
+            "STAGE1_ASM relocated body is {body_len} B, exceeds 512 B copy count"
         );
         let uploaded_len = (bin.len() + 7) & !7;
         assert!(
-            pc_off + 30 + 254 * 2 <= uploaded_len,
+            pc_off + 28 + 256 * 2 <= uploaded_len,
             "STAGE1_ASM self-reloc copy would read past uploaded image ({} > {})",
-            pc_off + 30 + 254 * 2,
+            pc_off + 28 + 256 * 2,
             uploaded_len
         );
-        assert_eq!(bin[pc_off + 28], 0x00, "expected jmp r4 hi byte");
-        assert_eq!(bin[pc_off + 29], 0xC4, "expected jmp r4 lo byte");
+        assert_eq!(bin[pc_off + 26], 0x00, "expected jmp r4 hi byte");
+        assert_eq!(bin[pc_off + 27], 0xC4, "expected jmp r4 lo byte");
     }
 
     #[test]

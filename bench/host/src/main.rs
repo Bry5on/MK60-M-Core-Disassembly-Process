@@ -6,6 +6,7 @@ use anyhow::Result;
 use clap::{Parser, Subcommand, ValueEnum};
 use e46_mk60_tool_core::bridge::{Bridge, LinkKind};
 use e46_mk60_tool_core::ops::{self, Event};
+use e46_mk60_tool_core::rbl;
 use e46_mk60_tool_core::sbl;
 use e46_mk60_tool_flash as flash;
 use std::io::{IsTerminal, Write};
@@ -399,6 +400,130 @@ enum Cmd {
         #[arg(long, default_value_t = 4)]
         attempts: u64,
     },
+    /// Phase 3: Install Layer 2 Persistent Recovery Bootloader into the empty second-to-last block,
+    /// run the mandatory 4-part Pre-Hook Live Self-Test directly from flash, then hook Block 0
+    /// (with enforced shadow-row backup/restore) unless --no-hook is passed.
+    #[command(name = "sbl-install")]
+    SblInstall {
+        /// Path to verified full-flash stock backup (.bin, 256 KB or 512 KB). Mandatory before any write.
+        #[arg(long)]
+        backup_bin: String,
+        /// Directory where shadow_bank{0,1}.bin backups are written.
+        #[arg(long, default_value = "work/backups")]
+        backup_dir: String,
+        /// Stop after flashing Layer 2 and running the 4-part Pre-Hook Self-Test (leaves Block 0 100% stock!).
+        #[arg(long)]
+        no_hook: bool,
+        /// Force K-line-only transport (skip CAN_PROBE upgrade).
+        #[arg(long)]
+        kline_only: bool,
+        #[arg(long, default_value_t = 500)]
+        off_ms: u64,
+        #[arg(long, default_value_t = 10000)]
+        threshold_mv: u16,
+        #[arg(long, default_value_t = 40)]
+        first_delay: u64,
+        #[arg(long, default_value_t = 4)]
+        attempts: u64,
+    },
+    /// Phase 3: Cold-boot connect to an installed Layer 2 Recovery Bootloader via 9600-baud two-way
+    /// K-line knock, verify PING x 2, CRC_BLOCK(0), Block 0 SblMeta, READ_SHADOW(0), and LOAD_BUF.
+    #[command(name = "sbl-knock")]
+    SblKnock {
+        /// Do not cycle the KL15 relay (connect to an already-waiting Recovery Bootloader).
+        #[arg(long)]
+        no_cycle: bool,
+        /// Force K-line-only transport (skip CAN_PROBE upgrade).
+        #[arg(long)]
+        kline_only: bool,
+        #[arg(long, default_value_t = 500)]
+        off_ms: u64,
+    },
+    /// Phase 3: Update an installed Layer 2 Recovery Bootloader in-place via 0x0E CHAIN_SRAM
+    /// (zero OEM mfg knock, Block 0 untouched, works even if app Blocks 1..3 are erased).
+    #[command(name = "sbl-update")]
+    SblUpdate {
+        /// Do not cycle the KL15 relay before knocking.
+        #[arg(long)]
+        no_cycle: bool,
+        /// Force K-line-only transport (skip CAN_PROBE upgrade).
+        #[arg(long)]
+        kline_only: bool,
+        /// Re-flash even if the installed Recovery Bootloader already matches the latest CRC.
+        #[arg(long)]
+        force: bool,
+        /// Initial K-line knock baud (default 9600; pass 4800 to recover a 14 MHz RFD=1 image).
+        #[arg(long, default_value_t = 9600)]
+        knock_baud: u32,
+        #[arg(long, default_value_t = 500)]
+        off_ms: u64,
+    },
+    /// Phase 3: Block-diff flash an application .bin via the installed Layer 2 Recovery Bootloader
+    /// (preserves Block 0 hook, uses PROG_MULTI with automatic PROG_BUF fallback, enforces shadow save/restore).
+    #[command(name = "sbl-flash")]
+    SblFlash {
+        /// Path to target application binary (.bin, 256 KB or 512 KB).
+        #[arg(long)]
+        file: String,
+        /// Directory for shadow_bank{0,1}.bin backups and power-loss shadow recovery.
+        #[arg(long, default_value = "work/backups")]
+        backup_dir: String,
+        /// Do not cycle the KL15 relay before knocking.
+        #[arg(long)]
+        no_cycle: bool,
+        /// Disable parallel PROG_MULTI and program every changed block sequentially via PROG_BUF.
+        #[arg(long)]
+        no_parallel: bool,
+        /// Force K-line-only transport (skip CAN_PROBE upgrade).
+        #[arg(long)]
+        kline_only: bool,
+        /// Automatically update an outdated Recovery Bootloader in-place via CHAIN_SRAM before flashing.
+        #[arg(long)]
+        auto_update: bool,
+        /// Power-loss recovery drill: intentionally drop KL15 relay immediately after erasing this block index.
+        #[arg(long)]
+        abort_after_erase_block: Option<u8>,
+        #[arg(long, default_value_t = 500)]
+        off_ms: u64,
+    },
+    /// Phase 3 Run 3.1B: Full end-to-end stress test of Layer 2 running from flash on two empty
+    /// application blocks (default Blocks 4 & 5 on 862.3) — exercises K-line SET_BAUD, CAN_PROBE,
+    /// full 32 KB PROG_BUF, ERASE_BLOCK, 64 KB parallel PROG_MULTI, and live 0x0E CHAIN_SRAM while
+    /// keeping Block 0 100% untouched stock!
+    #[command(name = "sbl-rbl-selftest")]
+    SblRblSelftest {
+        #[arg(long, default_value_t = 4)]
+        blk_a: u8,
+        #[arg(long, default_value_t = 5)]
+        blk_b: u8,
+        #[arg(long, default_value_t = 500)]
+        off_ms: u64,
+        #[arg(long, default_value_t = 10000)]
+        threshold_mv: u16,
+        #[arg(long, default_value_t = 40)]
+        first_delay: u64,
+        #[arg(long, default_value_t = 4)]
+        attempts: u64,
+    },
+    /// Phase 3: Uninstall the Layer 2 Recovery Bootloader back to 100% factory stock (restores stock
+    /// Block 0 with enforced shadow preservation, then wipes the second-to-last block back to 0xFF).
+    #[command(name = "sbl-uninstall")]
+    SblUninstall {
+        /// Directory for shadow_bank{0,1}.bin backups.
+        #[arg(long, default_value = "work/backups")]
+        backup_dir: String,
+        /// Force K-line-only transport (skip CAN_PROBE upgrade).
+        #[arg(long)]
+        kline_only: bool,
+        #[arg(long, default_value_t = 500)]
+        off_ms: u64,
+        #[arg(long, default_value_t = 10000)]
+        threshold_mv: u16,
+        #[arg(long, default_value_t = 40)]
+        first_delay: u64,
+        #[arg(long, default_value_t = 4)]
+        attempts: u64,
+    },
     /// Assemble M-CORE assembly to hex bytes (offline; no device). The local assembler behind
     /// `mfg-exec-routine --asm`; also the primitive the masm-bless Ghidra harness uses.
     #[command(name = "masm")]
@@ -730,6 +855,65 @@ fn main() -> Result<()> {
             sbl::sbl_block_test_op(
                 &mut br, off_ms, threshold_mv, first_delay, attempts, b'0', 4800, 1, ext_edge,
                 kline_only, &mut log,
+            )?;
+        }
+        Cmd::SblInstall { backup_bin, backup_dir, no_hook, kline_only, off_ms, threshold_mv, first_delay, attempts } => {
+            rbl::sbl_install_op(
+                &mut br,
+                std::path::Path::new(&backup_bin),
+                std::path::Path::new(&backup_dir),
+                !no_hook,
+                off_ms,
+                threshold_mv,
+                first_delay,
+                attempts,
+                b'0',
+                4800,
+                1,
+                ext_edge,
+                kline_only,
+                &mut log,
+            )?;
+        }
+        Cmd::SblKnock { no_cycle, kline_only, off_ms } => {
+            rbl::sbl_knock_op(&mut br, !no_cycle && !ext_edge, off_ms, kline_only, &mut log)?;
+        }
+        Cmd::SblUpdate { no_cycle, kline_only, force, knock_baud, off_ms } => {
+            rbl::sbl_update_op(&mut br, !no_cycle && !ext_edge, off_ms, kline_only, force, knock_baud, &mut log)?;
+        }
+        Cmd::SblFlash { file, backup_dir, no_cycle, no_parallel, kline_only, auto_update, abort_after_erase_block, off_ms } => {
+            rbl::sbl_flash_op(
+                &mut br,
+                std::path::Path::new(&file),
+                std::path::Path::new(&backup_dir),
+                !no_cycle && !ext_edge,
+                off_ms,
+                !no_parallel,
+                kline_only,
+                auto_update,
+                abort_after_erase_block,
+                &mut log,
+            )?;
+        }
+        Cmd::SblRblSelftest { blk_a, blk_b, off_ms, threshold_mv, first_delay, attempts } => {
+            rbl::sbl_rbl_selftest_op(
+                &mut br, blk_a, blk_b, off_ms, threshold_mv, first_delay, attempts, b'0', 4800, 1, ext_edge, &mut log,
+            )?;
+        }
+        Cmd::SblUninstall { backup_dir, kline_only, off_ms, threshold_mv, first_delay, attempts } => {
+            rbl::sbl_uninstall_op(
+                &mut br,
+                std::path::Path::new(&backup_dir),
+                off_ms,
+                threshold_mv,
+                first_delay,
+                attempts,
+                b'0',
+                4800,
+                1,
+                ext_edge,
+                kline_only,
+                &mut log,
             )?;
         }
         Cmd::DumpNvm => ops::dump_nvm(&mut br, &mut log)?,
