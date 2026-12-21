@@ -168,9 +168,10 @@ pub fn key_level(seed: u16, send_subfn: u8) -> u16 {
 pub fn band_test(enable: bool) -> Vec<u8> { req(&[0x31, 0x23, enable as u8]) }
 /// ClearDiagnosticInformation (service 0x14), all groups (`14 FF 00`). Positive reply = 0x54.
 pub fn clear_dtc() -> Vec<u8> { req(&[0x14, 0xFF, 0x00]) }
-/// ReadDiagnosticTroubleCodesByStatus (service 0x18): `18 00 FF 00` = all DTCs, any status.
-/// Positive reply = 0x58 <count> <DTC records...>.
-pub fn read_dtc() -> Vec<u8> { req(&[0x18, 0x00, 0xFF, 0x00]) }
+/// ReadDiagnosticTroubleCodesByStatus (service 0x18): `18 02 FF FF` = all DTCs, status mask `0x02`
+/// (both 862.3 `0x01948C` and 817.3 `0x0324A2` strictly require `18 02 FF FF`; `18 00 FF 00` returns
+/// `7F 18 12 subFunctionNotSupported`). Positive reply = `0x58 <count> <DTC records...>`.
+pub fn read_dtc() -> Vec<u8> { req(&[0x18, 0x02, 0xFF, 0xFF]) }
 /// ReadDataByLocalIdentifier (service 0x21): read the data record stored under `lid`.
 /// Read-only - no SecurityAccess needed. On the MK60, LID 0x06 = brake pressure.
 pub fn read_by_lid(lid: u8) -> Vec<u8> { req(&[0x21, lid]) }
@@ -313,6 +314,11 @@ mod tests {
     fn checksum_xor() {
         // XOR, from the Gauge.S MK60 config / bench reply: B8 29 F1 02 21 06 -> 0x45
         assert_eq!(*bmw_fast(0x29, 0xF1, &[0x21, 0x06]).last().unwrap(), 0x45);
+    }
+    #[test]
+    fn read_dtc_payload() {
+        // MK60 0x18 handler (862.3 & 817.3) strictly requires `18 02 FF FF`.
+        assert_eq!(read_dtc(), req(&[0x18, 0x02, 0xFF, 0xFF]));
     }
     #[test]
     fn auth_vector() {
