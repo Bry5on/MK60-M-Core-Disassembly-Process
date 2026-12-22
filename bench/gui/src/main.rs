@@ -64,6 +64,7 @@ enum Action {
     MfgDump,
     SblInstall,
     SblInstallHook,
+    SblSelfTest,
     SblBoot,
     SblBootMfg,
     SblFlash,
@@ -117,6 +118,7 @@ enum RblCmd {
     InstallHook {
         backup_dir: PathBuf,
     },
+    SelfTest,
     BootMfg,
     MfgExec {
         code: Vec<u8>,
@@ -275,6 +277,7 @@ struct App {
     nvm_restore_base: String, // base address for "Restore NVM from file"
     fast_dump_can: bool,      // DUMP: use fast 500 kbps CAN (Gauge.S only); defaults off (stepped-up K-line)
     fast_flash_can: bool,     // FLASH: use fast 500 kbps CAN (Gauge.S only); defaults off (stepped-up K-line)
+    fast_selftest_can: bool,  // BOOTLOADER self-test: use fast 500 kbps CAN (Gauge.S only); defaults off (K-line)
     pending_rbl_prompt: Option<(u32, u32, Sender<rbl::RblUpdateDecision>)>,
     pending_hook_prompt: Option<Sender<bool>>,
     pending_block0_prompt: Option<(rbl::Block0ChangeInfo, Sender<bool>)>,
@@ -401,6 +404,7 @@ impl Default for App {
             nvm_restore_base: "0x000".into(),
             fast_dump_can: false,
             fast_flash_can: false,
+            fast_selftest_can: false,
             pending_rbl_prompt: None,
             pending_hook_prompt: None,
             pending_block0_prompt: None,
@@ -735,6 +739,10 @@ impl App {
                                     );
                                     let _ = tx.send(Msg::RblSessionReady { label: new_lbl });
                                 }
+                                let _ = tx.send(Msg::RblOpDone(op_res.map_err(|e| e.to_string())));
+                            }
+                            Ok(RblCmd::SelfTest) => {
+                                let op_res = rbl::sbl_self_test_on_session(&mut sess);
                                 let _ = tx.send(Msg::RblOpDone(op_res.map_err(|e| e.to_string())));
                             }
                             Ok(RblCmd::Delete { backup_dir, kline_only: ko }) => {
@@ -1282,6 +1290,7 @@ impl App {
             Some(Action::MfgDump) => Some("FLASH DUMP"),
             Some(Action::SblInstall) => Some("INSTALL / UPDATE BOOTLOADER"),
             Some(Action::SblInstallHook) => Some("INSTALL BOOT HOOK"),
+            Some(Action::SblSelfTest) => Some("BOOTLOADER SELF-TEST"),
             Some(Action::SblFlash) => Some("FLASH BINARY"),
             Some(Action::SblDelete) => Some("DELETE BOOTLOADER"),
             _ => None,
@@ -2216,6 +2225,39 @@ impl eframe::App for App {
             // 1. BOOTLOADER
             ui.add_space(12.0);
             ui.label(egui::RichText::new("BOOTLOADER").weak().small());
+            let use_can_selftest = !cable && self.fast_selftest_can;
+            if ui
+                .add_enabled(rbl_action_ok, egui::Button::new("Run Self Test").min_size(big))
+                .on_hover_text(
+                    "Read-only 4-part Bootloader Self-Test (zero flash writes, verbose retry logging): PING x 2 Safety ASIC liveness, RBL3 header & all-block CRC_BLOCK, shadow-row 2x consistency, and 64 x 512 B (32 KB) interleaved LOAD_BUF + READ_MEM/CRC_BLOCK stress test. Uses active Bootloader Session if open; otherwise connects to the installed flash bootloader.",
+                )
+                .clicked()
+            {
+                if rbl_on {
+                    self.log("Run Self Test: running 4-part read-only self-test on active Bootloader Session...".to_string());
+                    self.send_rbl_cmd(Action::SblSelfTest, RblCmd::SelfTest);
+                } else {
+                    let tr_lbl = if use_can_selftest { "Fast CAN (500 kbps)" } else { "K-line (auto-baud)" };
+                    self.log(format!(
+                        "Run Self Test ({tr_lbl}): connecting to flash Recovery Bootloader (read-only, zero flash writes)..."
+                    ));
+                    self.start(Action::SblSelfTest, move |br, tx| {
+                        let mut sink = |e: Event| { let _ = tx.send(Msg::Event(e)); };
+                        rbl::sbl_self_test_auto_op(
+                            br,
+                            500,
+                            10000,
+                            auto_ign,
+                            !use_can_selftest,
+                            &mut sink,
+                        )
+                    });
+                }
+            }
+            if !cable {
+                ui.add_enabled(idle_k, egui::Checkbox::new(&mut self.fast_selftest_can, "Self-test over CAN"))
+                    .on_hover_text("Run standalone Self Test over 500 kbps CAN (Gauge.S only). When a Bootloader Session is already open, Run Self Test uses that session's active transport.");
+            }
             if ui
                 .add_enabled(rbl_action_ok, egui::Button::new("Install Boot Hook").min_size(big))
                 .on_hover_text(

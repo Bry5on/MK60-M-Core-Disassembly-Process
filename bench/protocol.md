@@ -29,11 +29,11 @@ All multi-byte integers little-endian unless noted. CAN ids are 11-bit, sent as 
 | CMD  | Name          | Payload                              | Notes |
 |------|---------------|--------------------------------------|-------|
 | 0x01 | PING          | —                                    | → INFO |
-| 0x10 | CAN_OPEN      | bitrate u8 (0=500k), mode u8 (0=normal,1=listen-only) | start TWAI |
+| 0x10 | CAN_OPEN      | bitrate u8 (0=500k), mode u8 (0=normal,1=listen-only) | start TWAI (resets CAN_FILTER to accept-all) |
 | 0x11 | CAN_CLOSE     | —                                    | |
-| 0x12 | CAN_FILTER    | id u16, mask u16                     | mask 0 = accept-all (probe/sniff) |
-| 0x13 | CAN_TX        | id u16, dlc u8, data[dlc]            | one raw frame, exactly as given |
-| 0x14 | CAN_RESET     | —                                    | on-demand TWAI driver stop/re-init |
+| 0x12 | CAN_FILTER    | id u16, mask u16                     | match `(rx.id & mask) == (id & mask)` on-device before USB-CDC (FW >= 0x0019; mask 0 = accept-all, preserved across `CAN_RESET`) |
+| 0x13 | CAN_TX        | id u16, dlc u8, data[dlc]            | one raw frame, normal CAN TX with auto arbitration retry + 50 ms no-ACK TEC>=96 stall guard (FW >= 0x0018) |
+| 0x14 | CAN_RESET     | —                                    | on-demand TWAI driver stop/re-init (preserves active `CAN_FILTER`) |
 | 0x20 | KLINE_OPEN    | baud u32, fmt u8 (optional)          | opens the K-line UART; fmt 0=8E1 (default, omitted byte), 1=8N1, 2=8O1 |
 | 0x21 | KLINE_CLOSE   | —                                    | |
 | 0x22 | KLINE_TX      | bytes[]                              | raw bytes on K-line; PC builds KWP / mfg / RBL frames |
@@ -50,7 +50,7 @@ All multi-byte integers little-endian unless noted. CAN ids are 11-bit, sent as 
 ## Dongle → host events
 | CMD  | Name       | Payload                                   | Notes |
 |------|------------|-------------------------------------------|-------|
-| 0x81 | INFO       | fw_ver u16, board u8 (4/5), caps u8       | reply to PING / sent on boot |
+| 0x81 | INFO       | fw_ver u16, board u8 (4/5), caps u8, reset_reason u8 | reply to PING / sent on boot (`reset_reason` since FW 0x0007) |
 | 0x90 | CAN_RX     | id u16, dlc u8, data[dlc], ts_us u32      | one received frame |
 | 0x91 | CAN_STATE  | state u8 (0=running/recovered, 1=bus-off/recovering) | TWAI bus-off auto-recovery transition. FW >= 0x000D |
 | 0xA0 | KLINE_RX   | bytes[]                                   | raw bytes seen (incl. self-echo unless suppressed) |
@@ -102,5 +102,5 @@ through in `KLINE_RX`; the PC discards its own echoed bytes (and uses them for c
 ## Typical PC-side sequence (Recovery Bootloader)
 1. Open serial (auto-detect Gauge.S by VID:PID) -> `PING` -> `INFO`
 2. `KLINE_OPEN 9600,8N1` -> cycle KL15 via `RELAY_SET` (or poll `ADC_READ` on-car) -> stream 3-step K-line knock (`KNOCK_REQ` / `KNOCK_CHALLENGE` / `KNOCK_CONFIRM`) -> `RDY`
-3. Step up K-line baud (`SET_BAUD` + `KLINE_OPEN`) and optionally open 500 kbps CAN (`CAN_OPEN 0,0` + `CAN_PROBE` on `0x6C0`/`0x6C1`)
+3. Step up K-line baud (`SET_BAUD` + `KLINE_OPEN`) and optionally open 500 kbps CAN (`CAN_OPEN 0,0` + `CAN_FILTER 0x06C1,0x07FF` + `CAN_PROBE` on `0x6C0`/`0x6C1`). On ESP32-S3 (V5, TinyUSB), `CAN_FILTER` drops unrelated live-car PT-CAN traffic before USB-CDC, and FW `>= 0x001A` also holds off USB-CDC IN writes for `4 ms` after any host USB OUT byte so full-duplex bursts never race on the TinyUSB endpoint.
 4. Run `CRC_BLOCK`, `READ_SHADOW`, `ERASE_BLOCK`, `LOAD_BUF` (`0x680..0x69F`), `PROG_BUF`/`PROG_MULTI`, `REBOOT` (see `docs/mk60-bootloader-design.md`)

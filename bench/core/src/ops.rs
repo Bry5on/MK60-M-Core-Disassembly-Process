@@ -888,12 +888,19 @@ pub fn read_custom_mode(br: &mut Bridge, sink: Sink) -> Result<CustomNvmRecord> 
     br.kline_close().ok();
     let raw: [u8; 4] = bytes.try_into().map_err(|_| anyhow!("short 0x23 reply at 0x174"))?;
     let rec = decode_custom_nvm(raw);
+    let format_saved = |mode: Option<CustomMode>, sm: u8| -> String {
+        if matches!(mode, Some(CustomMode::MTrackMemory | CustomMode::DscAndMTrackMemory)) {
+            format!(", remembered DSC state: {}", saved_mode_label(sm))
+        } else {
+            String::new()
+        }
+    };
     match probe {
         Some(p) => sink(Event::Log(format!(
-            "Custom 817.3 FW detected via KWP 21 46 (\"E46\" v{}, live RAM: {}, saved: {}).",
+            "Custom 817.3 FW detected via KWP 21 46 (\"E46\" v{}, live RAM: {}{}).",
             p.version,
             p.live_mode.map(|m| m.label()).unwrap_or("unknown"),
-            saved_mode_label(p.live_saved_mode),
+            format_saved(p.live_mode, p.live_saved_mode),
         ))),
         None => sink(Event::Log(
             "Custom 817.3 FW NOT detected (KWP 21 46 unsupported — stock firmware). Write Mode is blocked until custom FW is flashed.".into(),
@@ -901,7 +908,7 @@ pub fn read_custom_mode(br: &mut Bridge, sink: Sink) -> Result<CustomNvmRecord> 
     }
     if rec.valid {
         sink(Event::Log(format!(
-            "EEPROM 0x{:03X}..0x{:03X}: [{:02X} {:02X} {:02X} {:02X}] -> {} (saved: {}).",
+            "EEPROM 0x{:03X}..0x{:03X}: [{:02X} {:02X} {:02X} {:02X}] -> {}{}.",
             CUSTOM_NVM_ADDR,
             CUSTOM_NVM_ADDR + 3,
             raw[0],
@@ -909,7 +916,7 @@ pub fn read_custom_mode(br: &mut Bridge, sink: Sink) -> Result<CustomNvmRecord> 
             raw[2],
             raw[3],
             rec.mode.label(),
-            saved_mode_label(rec.saved_mode),
+            format_saved(Some(rec.mode), rec.saved_mode),
         )));
     } else {
         sink(Event::Log(format!(
@@ -989,14 +996,18 @@ pub fn write_custom_mode(br: &mut Bridge, mode: CustomMode, sink: Sink) -> Resul
         got_raw
     );
     let rec = decode_custom_nvm(got_raw);
+    let saved_suffix = if matches!(rec.mode, CustomMode::MTrackMemory | CustomMode::DscAndMTrackMemory) {
+        format!(", remembered DSC state: {}", saved_mode_label(rec.saved_mode))
+    } else {
+        String::new()
+    };
     sink(Event::Log(format!(
-        "817.3 Custom Mode saved ({written} byte(s) written, verified [{:02X} {:02X} {:02X} {:02X}] -> {}, saved: {}). Cycle ignition (KL15) for the new mode to take effect.",
+        "817.3 Custom Mode saved ({written} byte(s) written, verified [{:02X} {:02X} {:02X} {:02X}] -> {}{saved_suffix}). Cycle ignition (KL15) for the new mode to take effect.",
         got_raw[0],
         got_raw[1],
         got_raw[2],
         got_raw[3],
         rec.mode.label(),
-        saved_mode_label(rec.saved_mode),
     )));
     Ok(rec)
 }
@@ -4251,6 +4262,52 @@ pub fn mfg_can_dump(
     auto_ign: bool,
     addr: u32,
     len: u32,
+    pace: u32,
+    burst_frames: u32,
+    stream: bool,
+    cancel: &std::sync::atomic::AtomicBool,
+    sink: Sink,
+) -> Result<Vec<u8>> {
+    ensure!(
+        !br.kind().is_cable(),
+        "mfg-can-dump requires the Gauge.S interface (not available over a K+DCAN cable); use mfg-dump instead."
+    );
+    ensure!(addr % 2 == 0, "mfg-can-dump: --addr (0x{addr:08X}) must be halfword-aligned.");
+
+    // Keep CAN closed during timing-sensitive K-line mfg entry + optional auto-size probe + staging.
+    br.can_close().ok();
+    if mfg_enter(br, off_ms, threshold_mv, first_delay, attempts, sel, baud, fmt, auto_ign, sink)?.is_none() {
+        if !auto_ign && !br.kind().is_cable() {
+            br.relay_set(false).ok();
+        }
+        sink(Event::Log("mfg can-dump: could not enter the mfg session.".into()));
+        return Ok(Vec::new());
+    }
+    std::thread::sleep(Duration::from_millis(200));
+    sink(Event::Ign(true));
+    mfg_can_dump_on_live_session(
+        br, off_ms, threshold_mv, first_delay, attempts, sel, baud, fmt, auto_ign,
+        addr, len, pace, burst_frames, stream, cancel, sink,
+    )
+}
+
+/// Fast 500 kbps CAN flash dump executed on an ALREADY-LIVE OEM manufacturing session (zero extra
+/// ignition cycles). Auto-sizes when `len == 0`, sends a non-blocking K-line keepalive every 5 s
+/// during continuous VBR streaming so the MK60's ~14-16 s OEM mfg idle watchdog never fires on a
+/// busy live car PT-CAN bus, and tears down the session cleanly on completion.
+#[allow(clippy::too_many_arguments)]
+pub fn mfg_can_dump_on_live_session(
+    br: &mut Bridge,
+    off_ms: u64,
+    threshold_mv: u16,
+    first_delay: u64,
+    attempts: u64,
+    sel: u8,
+    baud: u32,
+    fmt: u8,
+    auto_ign: bool,
+    addr: u32,
+    len: u32,
     mut pace: u32,
     burst_frames: u32,
     mut stream: bool,
@@ -4262,9 +4319,6 @@ pub fn mfg_can_dump(
         "mfg-can-dump requires the Gauge.S interface (not available over a K+DCAN cable); use mfg-dump instead."
     );
     ensure!(addr % 2 == 0, "mfg-can-dump: --addr (0x{addr:08X}) must be halfword-aligned.");
-    // Unified safe burst cap & tick-slot cutoff (tick_flag < 5, with in-wait MB15 abort at
-    // tick_flag == 5) for both bench and on-car: leaves a full 0.875 ms slot before slot 6
-    // (0x1C0AC) regardless of PT-CAN load, and bench + on-car execute the exact same stub.
     let mut burst_frames = burst_frames.clamp(1, 24);
     let is_cancelled = || cancel.load(std::sync::atomic::Ordering::Relaxed) || cancel_requested();
 
@@ -4272,16 +4326,6 @@ pub fn mfg_can_dump(
         .map_err(|e| anyhow!("internal PARITY_READ_ASM assembly error: {e}"))?;
     let ff_scan_routine = crate::masm::assemble(FF_SCAN_ASM)
         .map_err(|e| anyhow!("internal FF_SCAN_ASM assembly error: {e}"))?;
-
-    // Keep CAN closed during timing-sensitive K-line mfg entry + optional auto-size probe + staging.
-    br.can_close().ok();
-    if mfg_enter(br, off_ms, threshold_mv, first_delay, attempts, sel, baud, fmt, auto_ign, sink)?.is_none() {
-        br.relay_set(false).ok();
-        sink(Event::Log("mfg can-dump: could not enter the mfg session.".into()));
-        return Ok(Vec::new());
-    }
-    std::thread::sleep(Duration::from_millis(200));
-    sink(Event::Ign(true));
 
     // Resolve dump length on the already-live session (single ignition cycle).
     let len = if len == 0 {
@@ -4447,6 +4491,7 @@ pub fn mfg_can_dump(
         mfg_session_teardown(br, sink);
         return Err(e);
     }
+    let _ = br.can_filter(0x0680, 0x07E0);
     // Use a 2 ms serial read timeout during the burst loop to eliminate 20 ms idle stalls per burst.
     br.set_timeout(Duration::from_millis(2));
     std::thread::sleep(Duration::from_millis(20));
@@ -4469,6 +4514,12 @@ pub fn mfg_can_dump(
         let mut seg_retries: u32 = 0;
         let mut bus_ee_retries: u32 = 0;
         let mut last_bus_ee_addr: u32 = u32::MAX;
+        // 1-byte `0xA4 'U'` read keepalive sent non-blockingly over K-line every 5 s during long
+        // live-car CAN streams so the MK60's ~14-16 s OEM mfg K-line idle timeout never expires.
+        let kline_keepalive = mfg_build_frame(&[
+            0xA4, b'U', b'0', b'0', b'0', b'0', b'0', b'0', b'0', b'0', b'0', b'0', b'0', b'0',
+            b'0', b'0', b'0', b'1',
+        ]);
         let stop_mk60_stream = |br: &mut Bridge| {
             br.can_close().ok();
             br.set_timeout(Duration::from_millis(20));
@@ -4487,6 +4538,7 @@ pub fn mfg_can_dump(
                 break;
             }
             let mut last_can = Instant::now();
+            let mut last_kline_ka = Instant::now();
             let mut dropped_at: Option<(u32, u32)> = None;
             let mut seg_frames: u64 = 0;
 
@@ -4495,6 +4547,10 @@ pub fn mfg_can_dump(
                     stop_mk60_stream(br);
                     aborted = Some("cancelled".into());
                     break;
+                }
+                if last_kline_ka.elapsed() >= Duration::from_secs(5) {
+                    let _ = br.kline_tx(&kline_keepalive);
+                    last_kline_ka = Instant::now();
                 }
                 if let Some(f) = br.poll()? {
                     if f.cmd == proto::EVT_CAN_RX && f.payload.len() >= 11 {
@@ -4565,6 +4621,7 @@ pub fn mfg_can_dump(
                     let _ = write_word_verified(br, mbox + (i as u32) * 4, val);
                 }
                 br.can_open(false)?;
+                let _ = br.can_filter(0x0680, 0x07E0);
                 br.set_timeout(Duration::from_millis(2));
                 std::thread::sleep(Duration::from_millis(20));
                 continue;
@@ -4756,6 +4813,7 @@ pub fn mfg_can_dump(
                 let _ = write_word_verified(br, mbox + (i as u32) * 4, val);
             }
             br.can_open(false)?;
+            let _ = br.can_filter(0x0680, 0x07E0);
             br.set_timeout(Duration::from_millis(2));
             std::thread::sleep(Duration::from_millis(20));
         }
@@ -6434,6 +6492,184 @@ pub fn send_keepalive_burst(br: &mut Bridge, sink: Sink) -> Result<()> {
         std::thread::sleep(Duration::from_millis(mk60can::KEEPALIVE_GAP_MS));
     }
     sink(Event::Log("Sent the MK60 keepalive burst.".into()));
+    Ok(())
+}
+
+/// Bench/car read-only full-duplex CAN + USB-CDC stress test (`can-stress`):
+/// uses a live MK60 running its normal app (~430 fps on `0x153`/`0x1F0`/`0x1F3`) as the background
+/// CAN traffic generator + ACK responder while blasting `bursts` x 64-frame `LOAD_BUF`-shaped TX
+/// bursts on `0x6C0`/`0x680..0x69F`. Reproduces the ESP32-S3 TinyUSB full-duplex IN-endpoint wedge
+/// on a single bench MK60 with zero extra hardware and zero flash writes, for A/B verification of
+/// `FW 0x0018` vs `FW 0x0019` (`--filter` vs unfiltered).
+pub fn can_stress(
+    br: &mut Bridge,
+    bursts: u32,
+    use_filter: bool,
+    wake: bool,
+    sink: Sink,
+) -> Result<()> {
+    let info = br.ping()?.ok_or_else(|| anyhow!("can-stress: Gauge.S did not answer initial PING"))?;
+    sink(Event::Log(format!(
+        "can-stress: Gauge.S fw=0x{:04X}, board={}, reset={}, bursts={bursts}, filter={}",
+        info.fw,
+        info.board,
+        crate::bridge::reset_reason_str(info.reset_reason),
+        if use_filter { "0x06C1/0x07FF (bootloader)" } else { "OFF (accept-all)" }
+    )));
+
+    // Energize bench relay if ignition is currently off (on a car or already-on bench, skip).
+    if let Ok(mv) = br.adc_read() {
+        if mv < 8000 {
+            sink(Event::Log(format!("can-stress: A5={:.1} V (<8 V) — turning bench relay ON...", mv as f32 / 1000.0)));
+            let _ = relay_on_checked(br, sink)?;
+            std::thread::sleep(Duration::from_millis(600));
+        }
+    }
+
+    br.can_open(false)?;
+    std::thread::sleep(Duration::from_millis(20));
+    if wake {
+        for _ in 0..3 {
+            send_keepalive_burst(br, sink)?;
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    }
+
+    // Measure baseline live CAN RX rate for 400 ms before starting TX bursts
+    br.drain_ready();
+    let mut base_rx = 0u32;
+    let mut base_ids = std::collections::BTreeSet::<u16>::new();
+    let t_base = Instant::now();
+    while t_base.elapsed() < Duration::from_millis(400) {
+        if let Some(f) = br.poll()? {
+            if f.cmd == proto::EVT_CAN_RX && f.payload.len() >= 3 {
+                let id = u16::from_le_bytes([f.payload[0], f.payload[1]]);
+                base_ids.insert(id);
+                base_rx += 1;
+            }
+        }
+    }
+    let base_fps = (base_rx as f64) / t_base.elapsed().as_secs_f64().max(0.001);
+    let ids_str = base_ids.iter().map(|id| format!("0x{id:03X}")).collect::<Vec<_>>().join(", ");
+    sink(Event::Log(format!(
+        "can-stress: baseline RX = {base_rx} frames in 400 ms ({base_fps:.0} fps), IDs=[{ids_str}]"
+    )));
+    ensure!(
+        base_rx >= 20,
+        "can-stress: expected live MK60 telemetry (>=20 frames / 400 ms), saw {base_rx}. Make sure MK60 is powered in normal app mode!"
+    );
+
+    if use_filter {
+        br.can_filter(0x06C1, 0x07FF)?;
+        std::thread::sleep(Duration::from_millis(10));
+        br.drain_ready();
+        sink(Event::Log("can-stress: enabled CMD_CAN_FILTER(0x06C1 / 0x07FF).".into()));
+    }
+
+    let t0 = Instant::now();
+    let mut total_tx = 0u32;
+    let mut total_rx = 0u32;
+    let mut state_evts = Vec::<u8>::new();
+
+    for b in 0..bursts {
+        // Replicate exact SBL CAN LOAD_BUF TX burst shape:
+        // 1 control frame on 0x6C0 + 64 bulk frames on 0x680..0x69F (2 ms pause after every 2nd frame,
+        // with NO br.poll() during the 64-frame TX loop — exact same USB-CDC pressure as load_buf()).
+        let req = [0x00u8, 0x07, 0x04, 0x00, 0x00, 0x00, 0x00, 0x02];
+        br.can_tx(0x06C0, &req)?;
+        total_tx += 1;
+        std::thread::sleep(Duration::from_millis(2));
+
+        let fill = match b & 3 {
+            0 => 0x00u8,
+            1 => 0xFFu8,
+            2 => 0x55u8,
+            _ => (b & 0xFF) as u8,
+        };
+        let frame = [fill; 8];
+        for i in 0u16..64 {
+            let slot = i & 0x1F;
+            br.can_tx(0x0680 + slot, &frame)?;
+            total_tx += 1;
+            if (slot & 1) == 1 && i < 63 {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+
+        // Poll RX for 25 ms after each burst (mirrors waiting for LOAD_BUF CRC reply)
+        let mut rx_burst = 0u32;
+        let poll_end = Instant::now() + Duration::from_millis(25);
+        while Instant::now() < poll_end {
+            if let Some(f) = br.poll()? {
+                if f.cmd == proto::EVT_CAN_RX {
+                    rx_burst += 1;
+                    total_rx += 1;
+                }
+            }
+            if let Some(st) = br.take_can_state_event() {
+                state_evts.push(st);
+            }
+        }
+
+        // Check Gauge.S USB-CDC liveness every 10 bursts, or immediately if unfiltered RX dropped to 0!
+        let suspect = !use_filter && rx_burst == 0;
+        if suspect || (b + 1) % 10 == 0 || b + 1 == bursts {
+            match br.ping() {
+                Ok(Some(p)) => {
+                    if suspect {
+                        sink(Event::Log(format!(
+                            "  Burst [{:3}/{bursts}]: rx_burst=0 (unfiltered!), but Gauge.S PING ALIVE (fw=0x{:04X}, reset={})",
+                            b + 1, p.fw, crate::bridge::reset_reason_str(p.reset_reason)
+                        )));
+                    } else {
+                        sink(Event::Log(format!(
+                            "  Burst [{:3}/{bursts}]: tx={total_tx}, rx={total_rx} (last={rx_burst}), Gauge.S ALIVE, can_state_evts={state_evts:?}",
+                            b + 1
+                        )));
+                    }
+                }
+                Ok(None) => {
+                    br.can_close().ok();
+                    anyhow::bail!(
+                        "can-stress FAIL on burst {}/{bursts} (tx={total_tx}, rx_last={rx_burst}): Gauge.S PING timed out — USB-CDC IN endpoint WEDGED!",
+                        b + 1
+                    );
+                }
+                Err(e) => {
+                    br.can_close().ok();
+                    anyhow::bail!(
+                        "can-stress FAIL on burst {}/{bursts} (tx={total_tx}, rx_last={rx_burst}): Gauge.S PING error ({e})",
+                        b + 1
+                    );
+                }
+            }
+        }
+    }
+
+    // Clear filter and verify live MK60 RX still streams cleanly over USB-CDC
+    if use_filter {
+        br.can_filter(0, 0)?;
+    }
+    let mut post_rx = 0u32;
+    let t_post = Instant::now();
+    while t_post.elapsed() < Duration::from_millis(150) {
+        if let Some(f) = br.poll()? {
+            if f.cmd == proto::EVT_CAN_RX {
+                post_rx += 1;
+            }
+        }
+    }
+    let end_info = br.ping()?;
+    br.can_close().ok();
+    ensure!(
+        post_rx >= 5 && end_info.is_some(),
+        "can-stress post-check FAIL (post_rx={post_rx}, ping_ok={})",
+        end_info.is_some()
+    );
+    sink(Event::Log(format!(
+        "can-stress PASS: {bursts}/{bursts} bursts ({total_tx} TX frames) in {:.2}s | baseline={base_fps:.0} fps, rx_during={total_rx}, post_rx={post_rx}/150ms, can_state_evts={state_evts:?}, Gauge.S ALIVE!",
+        t0.elapsed().as_secs_f32()
+    )));
     Ok(())
 }
 

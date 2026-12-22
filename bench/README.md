@@ -70,9 +70,11 @@ set from one source:
    `Fast flash over CAN`, and full post-flash self-test across all blocks + all shadow rows).
 
 **`Advanced` pane** (auto-widens when open, snaps back on close):
-1. **`BOOTLOADER`** — `Install Boot Hook` (flash-resident Layer 2 only; full pre/post self-tests)
-   and `Delete Bootloader` (removes bootloader & Block 0 hook if present; leaves installed firmware
-   untouched).
+1. **`BOOTLOADER`** — `Run Self Test` (+ `Self-test over CAN` on Gauge.S: read-only 4-part Safety
+   ASIC / all-block CRC / shadow consistency / 32 KB interleaved `LOAD_BUF` stress check with
+   verbose retry telemetry and zero flash writes), `Install Boot Hook` (flash-resident Layer 2 only;
+   full pre/post self-tests), and `Delete Bootloader` (removes bootloader & Block 0 hook if present;
+   leaves installed firmware untouched).
 2. **`CHECKSUM`** — `Fix Checksum` (offline universal MK60 MISR-32 verifier & fixer; writes
    `<name>_checksummed.bin` if any check word changed).
 3. **`RELAY / IGNITION`** — Global ignition-mode toggle (`Manual` | `Relay` on Gauge.S, defaulting
@@ -99,6 +101,7 @@ K+DCAN), `--on-car` (Gauge.S watches A5 for manual key-on instead of toggling re
 e46-mk60-tool dump-binary --out mk60.bin                  # Layer 2-first dump (K-line; add --can on Gauge.S)
 e46-mk60-tool sbl-install-auto                            # Install / update Recovery Bootloader (with backup + hook prompt)
 e46-mk60-tool sbl-boot                                    # Boot into Recovery Bootloader & print status
+e46-mk60-tool sbl-self-test [--can]                       # Read-only 4-part + 32 KB LOAD_BUF stress test (0 flash writes)
 e46-mk60-tool sbl-flash --file custom.bin                 # Block-diff flash + full post-flash self-test
 e46-mk60-tool sbl-update                                  # In-place Layer 2 self-update via CHAIN_SRAM
 e46-mk60-tool sbl-uninstall                               # Remove Recovery Bootloader & boot hook (leaves app FW intact)
@@ -110,6 +113,7 @@ e46-mk60-tool dump-nvm                                    # Dump 512 B config EE
 e46-mk60-tool custom-mode [--set 0|1|2|3]                 # Read/set 817.3 custom mode (gated on KWP 21 46)
 e46-mk60-tool sniff --ms 3000                             # List active CAN IDs (Gauge.S)
 e46-mk60-tool can-monitor --wake --ms 5000                # Wake & decode MK60 CAN telemetry (Gauge.S)
+e46-mk60-tool can-stress --bursts 200 [--filter]          # Full-duplex live CAN + USB-CDC stress test (Gauge.S)
 
 # OEM manufacturing mode & reverse engineering
 e46-mk60-tool mfg-can-dump --out dump.bin                 # Fast 500 kbps TouCAN dump via OEM mfg (Gauge.S)

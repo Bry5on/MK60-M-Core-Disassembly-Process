@@ -3979,6 +3979,8 @@ fn complete_knock_handshake<'a>(
         sram_size: 0,
         sink,
         disarmed: false,
+        stats: crate::sbl::SblStats::default(),
+        verbose_retries: false,
     };
 
     let p = match sess.ping() {
@@ -4379,6 +4381,19 @@ pub fn jump_to_rbl_on_live_mfg<'a>(
     connect_knock(br, false, 0, 2500, kline_only, sink)
 }
 
+/// Clear transition log when no Block 0 boot hook answered and we need to enter OEM mfg mode.
+fn log_no_hook_entering_mfg(br: &Bridge, auto_ign: bool, purpose: &str, sink: Sink) {
+    if auto_ign || br.kind().is_cable() {
+        sink(Event::Log(format!(
+            "No boot hook response — cycle ignition OFF then ON to enter OEM manufacturing mode ({purpose})..."
+        )));
+    } else {
+        sink(Event::Log(format!(
+            "No boot hook response — entering OEM manufacturing mode ({purpose})..."
+        )));
+    }
+}
+
 /// Unified Layer 2 entry path shared by `Boot to Bootloader`, `Flash Binary`, and `Delete Bootloader`:
 /// 1. Assumes the Block 0 boot hook is installed (or Layer 2 is already waiting) and tries the
 ///    9600-baud two-way K-line knock first.
@@ -4402,10 +4417,7 @@ pub fn connect_rbl_or_ram_jump<'a>(
         return Ok(None);
     }
 
-    sink(Event::Log(
-        "No boot hook response — entering OEM manufacturing mode to jump to Recovery Bootloader via RAM stub..."
-            .into(),
-    ));
+    log_no_hook_entering_mfg(br, auto_ign, "jump to Recovery Bootloader via RAM stub", sink);
     br.can_close().ok();
     if ops::mfg_enter(br, off_ms, threshold_mv, first_delay, attempts, b'0', 4800, 1, auto_ign, sink)?
         .is_none()
@@ -4530,6 +4542,7 @@ pub fn dump_flash_on_session(
     let is_cancelled = || cancel.load(Ordering::Relaxed) || ops::cancel_requested();
 
     let t0 = Instant::now();
+    let stats_before = sess.stats;
     let mut out: Vec<u8> = Vec::with_capacity(top as usize);
     (sess.sink)(Event::Progress { done: 0, total: top });
     sess.log(format!(
@@ -4588,22 +4601,26 @@ pub fn dump_flash_on_session(
     }
 
     let secs = t0.elapsed().as_secs_f32().max(0.001);
+    let delta = sess.stats.delta_since(stats_before);
     sess.log(format!(
-        "RBL dump COMPLETE: {} bytes in {:.2}s ({:.1} KB/s, sha256={}).",
+        "RBL dump COMPLETE: {} bytes in {:.2}s ({:.1} KB/s, {}, sha256={}).",
         out.len(),
         secs,
         (out.len() as f32 / 1024.0) / secs,
+        delta.summary(),
         sha256_hex(&out)
     ));
     Ok(out)
 }
 
 /// Unified Layer 2-first `Dump Binary` workflow shared by GUI and CLI:
-/// 1. Probes for an installed Layer 2 Recovery Bootloader first (works seamlessly on hooked modules,
-///    immune to the 180 ms cold-boot knock shift; uses 500 kbps CAN if `use_can && Gauge.S`, else
-///    auto-negotiates the fastest stable K-line baud descending).
-/// 2. If no Recovery Bootloader answers (stock module), seamlessly falls back to OEM manufacturing
-///    mode (`ops::mfg_can_dump` if `use_can && Gauge.S`, else `ops::mfg_dump_fw` over stepped-up K-line).
+/// 1. Probes for a hooked Layer 2 Recovery Bootloader first (fast 9600-baud knock, 1 ignition cycle).
+/// 2. If no boot hook answers, enters OEM manufacturing mode ONCE:
+///    - If an unhooked Layer 2 Recovery Bootloader (`RBL3`) is installed in the second-to-last block,
+///      jumps directly into it via the tiny RAM stub (zero extra ignition cycle!) and dumps over
+///      Layer 2 (500 kbps CAN or stepped-up K-line, with erased-block skip & per-block CRC32 verify).
+///    - Otherwise (stock module), dumps directly on that already-live OEM manufacturing session
+///      (`ops::mfg_can_dump_on_live_session` if `use_can && Gauge.S`, else `ops::mfg_dump`).
 #[allow(clippy::too_many_arguments)]
 pub fn dump_binary_op(
     br: &mut Bridge,
@@ -4625,16 +4642,52 @@ pub fn dump_binary_op(
     if cancel.load(Ordering::Relaxed) || ops::cancel_requested() {
         return Ok(Vec::new());
     }
-    sink(Event::Log(
-        "No Recovery Bootloader detected — falling back to OEM manufacturing mode...".into(),
-    ));
+
+    log_no_hook_entering_mfg(
+        br,
+        auto_ign,
+        "check for unhooked Recovery Bootloader or dump directly",
+        sink,
+    );
+    br.can_close().ok();
+    if ops::mfg_enter(br, off_ms, threshold_mv, first_delay, attempts, b'0', 4800, 1, auto_ign, sink)?
+        .is_none()
+    {
+        if !auto_ign && !br.kind().is_cable() {
+            br.relay_set(false).ok();
+            sink(Event::Ign(false));
+        }
+        if cancel.load(Ordering::Relaxed) || ops::cancel_requested() {
+            return Ok(Vec::new());
+        }
+        sink(Event::Log("Dump Binary: could not enter OEM manufacturing mode; nothing dumped.".into()));
+        return Ok(Vec::new());
+    }
+    std::thread::sleep(Duration::from_millis(200));
+    sink(Event::Ign(true));
+    let flash_size = ops::detect_flash_top(br, "dump auto-size", sink);
+
+    if has_rbl3_on_live_mfg(br, flash_size) {
+        let mut sess = jump_to_rbl_on_live_mfg(br, flash_size, kline_only, sink)?;
+        let data = dump_flash_on_session(&mut sess, cancel)?;
+        sess.close();
+        return Ok(data);
+    }
+
+    sink(Event::Log(format!(
+        "No Recovery Bootloader found — dumping 0x00000000..0x{flash_size:08X} ({} KB) directly on the live OEM manufacturing session...",
+        flash_size / 1024
+    )));
     if use_can && !br.kind().is_cable() {
-        ops::mfg_can_dump(
+        ops::mfg_can_dump_on_live_session(
             br, off_ms, threshold_mv, first_delay, attempts, b'0', 4800, 1, auto_ign,
-            0, 0, 0, 24, true, cancel, sink,
+            0, flash_size, 0, 24, true, cancel, sink,
         )
     } else {
-        ops::mfg_dump_fw(br, off_ms, threshold_mv, first_delay, attempts, auto_ign, cancel, sink)
+        ops::mfg_dump(
+            br, off_ms, threshold_mv, first_delay, attempts, 0, flash_size, auto_ign, true, cancel,
+            sink,
+        )
     }
 }
 
@@ -4848,6 +4901,324 @@ fn run_rbl_live_self_test(
     Ok(())
 }
 
+/// Non-destructive (zero flash writes) 4-part live Recovery Bootloader Self-Test on an ALREADY-OPEN
+/// Layer 2 `SblSession` (leaves `sess` open so a live GUI Bootloader Session stays alive).
+/// Enables verbose retry logging (`retry 1+`) for the duration of the test and runs a full-block
+/// (64 x 512 B = 32 KB) interleaved `LOAD_BUF` + multi-frame `READ_MEM` / `CRC_BLOCK` stress pass
+/// to surface any CAN / K-line arbitration or recovery issues without ever writing flash.
+pub fn sbl_self_test_on_session(sess: &mut SblSession) -> Result<()> {
+    let prev_verbose = sess.verbose_retries;
+    sess.verbose_retries = true;
+    let res = sbl_self_test_on_session_inner(sess);
+    sess.verbose_retries = prev_verbose;
+    res
+}
+
+fn sbl_self_test_on_session_inner(sess: &mut SblSession) -> Result<()> {
+    let flash_size = sess.flash_size;
+    let num_blocks = (flash_size >> 15) as usize;
+    let num_banks = (flash_size >> 18) as usize;
+    let sbl_base = flash_size - 0x0001_0000;
+    let stl_blk = (num_blocks - 2) as u8;
+    const STRESS_PASSES: usize = 64; // 64 x 512 B = 32 KB (4,096 bulk CAN frames)
+
+    let total_steps = (1 + num_blocks + num_banks * 2 + STRESS_PASSES) as u32;
+    let mut done_steps = 0u32;
+    (sess.sink)(Event::Progress { done: 0, total: total_steps });
+
+    let t0 = Instant::now();
+    let stats_before = sess.stats;
+    sess.log(format!(
+        "Self-test ({:?}, {} KB flash): starting 4-part read-only stress diagnostics (verbose retries ON, zero flash writes)...",
+        sess.transport,
+        flash_size / 1024
+    ));
+
+    // [1/4] PING x 2 (210 ms Safety ASIC liveness)
+    sess.log("Self-test [1/4]: PING x 2 (210 ms Safety ASIC liveness)...".into());
+    let p1 = sess.ping()?;
+    std::thread::sleep(Duration::from_millis(210));
+    let p2 = sess.ping()?;
+    let dk = p2.asic_kicks.wrapping_sub(p1.asic_kicks);
+    sess.log(format!(
+        "  kicks {} -> {} (+{}, expect ~29-31), EPEE={}, transport={:?}, CIR=0x{:04X}, fault_pc=0x{:08X}",
+        p1.asic_kicks, p2.asic_kicks, dk, p2.epee as u8, p2.transport, p2.cir, p2.fault_pc
+    ));
+    ensure!(dk >= 20, "Self-test FAIL: Safety ASIC kicks did not advance (+{dk})");
+    ensure!(p2.fault_pc == 0, "Self-test FAIL: unexpected fault_pc=0x{:08X}", p2.fault_pc);
+    ensure!(p2.epee, "Self-test FAIL: EPEE write-enable pin reported 0!");
+    done_steps += 1;
+    (sess.sink)(Event::Progress { done: done_steps, total: total_steps });
+
+    // [2/4] RBL3 header + ALL N flash blocks CRC_BLOCK
+    sess.log(format!(
+        "Self-test [2/4]: verifying RBL3 header + CRC_BLOCK across ALL {num_blocks} blocks..."
+    ));
+    verify_rbl_header_at_base(sess, sbl_base, flash_size)?;
+    let rbl_st = check_rbl_status(sess)?;
+    let meta_raw = sess.read_mem(RBL_META_ADDR, RBL_META_SIZE as u16)?;
+    let hooked = SblMeta::parse(&meta_raw).is_ok();
+    sess.log(format!(
+        "  RBL3 @0x{sbl_base:08X} (block {stl_blk}): CRC=0x{:08X}, perr={}, {}, boot_hook={hooked}",
+        rbl_st.live_crc,
+        rbl_st.live_perr,
+        if rbl_st.up_to_date { "up to date" } else { "outdated" }
+    ));
+    ensure!(
+        rbl_st.present && rbl_st.live_perr == 0,
+        "Self-test FAIL: RBL3 block {stl_blk} invalid (present={}, perr={})",
+        rbl_st.present,
+        rbl_st.live_perr
+    );
+    let mut erased_blks = 0usize;
+    for blk in 0..num_blocks {
+        let (crc, perr) = sess.crc_block(blk as u8)?;
+        if perr == 16384 && sess.check_ff(blk as u8)? == 0xFFFF_FFFF {
+            erased_blks += 1;
+        }
+        done_steps += 1;
+        (sess.sink)(Event::Progress { done: done_steps, total: total_steps });
+        if blk == 0 || blk == stl_blk as usize {
+            sess.log(format!("  Block {blk:2}: CRC=0x{crc:08X}, perr={perr}"));
+        }
+    }
+    sess.log(format!(
+        "  ALL {num_blocks} blocks read cleanly ({erased_blks} erased 0xFF, {} programmed).",
+        num_blocks - erased_blks
+    ));
+
+    // [3/4] ALL CMFR shadow rows READ_SHADOW (2x consistency cross-check)
+    sess.log(format!(
+        "Self-test [3/4]: reading ALL {num_banks} CMFR shadow row(s) x 2 (512 B consistency check)..."
+    ));
+    for bank in 0..num_banks {
+        let sh_a = sess.read_shadow(bank as u8)?;
+        done_steps += 1;
+        (sess.sink)(Event::Progress { done: done_steps, total: total_steps });
+        let sh_b = sess.read_shadow(bank as u8)?;
+        done_steps += 1;
+        (sess.sink)(Event::Progress { done: done_steps, total: total_steps });
+        ensure!(
+            sh_a == sh_b,
+            "Self-test FAIL: shadow Bank {bank} inconsistent across back-to-back READ_SHADOW!"
+        );
+        sess.log(format!(
+            "  Shadow Bank {bank}: 512/512 B identical (sha256={}).",
+            sha256_hex(&sh_a)
+        ));
+    }
+
+    // [4/4] Full-block-scale 32 KB (64 x 512 B) LOAD_BUF + interleaved multi-frame READ_MEM / CRC_BLOCK stress
+    sess.log(format!(
+        "Self-test [4/4]: running {STRESS_PASSES} x 512 B ({} KB) LOAD_BUF + interleaved READ_MEM/CRC_BLOCK stress ({:?})...",
+        (STRESS_PASSES * SBL_BUF_SIZE) / 1024,
+        sess.transport
+    ));
+    let t_lb = Instant::now();
+    let lb_stats_start = sess.stats;
+    let mut min_ms = u128::MAX;
+    let mut max_ms = 0u128;
+    let mut sum_ms = 0u128;
+    let mut interleaved_cmds = 0u32;
+
+    for pass in 0..STRESS_PASSES {
+        let seed = ((pass as u32).wrapping_mul(17) & 0xFF) as u8;
+        let (name, pat): (&str, Vec<u8>) = match pass & 7 {
+            0 => ("prng-1", (0..SBL_BUF_SIZE).map(|i| (((i * 37 + 0x5A) ^ seed as usize) & 0xFF) as u8).collect()),
+            1 => ("all-0x00", vec![0x00u8; SBL_BUF_SIZE]),
+            2 => ("all-0xFF", vec![0xFFu8; SBL_BUF_SIZE]),
+            3 => ("0x55", vec![0x55u8; SBL_BUF_SIZE]),
+            4 => ("0xAA", vec![0xAAu8; SBL_BUF_SIZE]),
+            5 => ("ramp", (0..SBL_BUF_SIZE).map(|i| ((i + pass) & 0xFF) as u8).collect()),
+            6 => ("inv-ramp", (0..SBL_BUF_SIZE).map(|i| (0xFF - ((i + pass) & 0xFF)) as u8).collect()),
+            _ => ("prng-2", (0..SBL_BUF_SIZE).map(|i| (((i * 73 + 0xA5) ^ seed as usize) & 0xFF) as u8).collect()),
+        };
+
+        let tp = Instant::now();
+        let exp_crc = ieee_crc32(&pat);
+        let pass_res: Result<()> = (|| {
+            let got_crc = sess.load_buf(0, &pat)?;
+            ensure!(
+                got_crc == exp_crc,
+                "LOAD_BUF pass {}/{STRESS_PASSES} ({name}) CRC mismatch (got 0x{got_crc:08X}, exp 0x{exp_crc:08X})",
+                pass + 1
+            );
+            let dt = tp.elapsed().as_millis();
+            min_ms = min_ms.min(dt);
+            max_ms = max_ms.max(dt);
+            sum_ms += dt;
+
+            // Interleave multi-frame 0x6C0 commands (2-frame READ_MEM & CRC_BLOCK) to mirror real flash traffic
+            if (pass & 3) == 3 {
+                let off = ((pass as u32) * 256) & 0x7FFF;
+                let _ = sess.read_mem(off, 256)?;
+                interleaved_cmds += 1;
+            }
+            if (pass & 7) == 7 {
+                let blk = ((pass / 8) % num_blocks) as u8;
+                let _ = sess.crc_block(blk)?;
+                interleaved_cmds += 1;
+                let d = sess.stats.delta_since(lb_stats_start);
+                sess.log(format!(
+                    "  Stress [{:2}/{STRESS_PASSES}] ({} KB): LOAD_BUF avg={} ms (min={}, max={}), {} cmds, {}",
+                    pass + 1,
+                    ((pass + 1) * SBL_BUF_SIZE) / 1024,
+                    sum_ms / ((pass + 1) as u128),
+                    min_ms,
+                    max_ms,
+                    interleaved_cmds,
+                    d.summary()
+                ));
+            }
+            Ok(())
+        })();
+
+        if let Err(e) = pass_res {
+            let d = sess.stats.delta_since(stats_before);
+            sess.log(format!(
+                "  Stress [{}/{STRESS_PASSES}] ({name}): FAILED after {} ms ({e}) | {}",
+                pass + 1,
+                tp.elapsed().as_millis(),
+                d.summary()
+            ));
+            // Wait 300 ms (past MCU lb_can_w ~227 ms timeout) then run targeted wedge diagnostics:
+            //   1) 250 ms passive CAN listen (separates Gauge.S TWAI/USB stall vs MK60 app reboot vs MK60 wedge)
+            //   2) Gauge.S CMD_PING (checks ESP32 liveness & reset reason)
+            //   3) MK60 single PING -> Gauge.S CMD_CAN_RESET -> retry MK60 single PING
+            if sess.transport == crate::sbl::SblTransport::Can {
+                // Temporarily open CAN filter to accept-all so the passive listen sees all bus IDs.
+                let _ = sess.br.can_filter(0, 0);
+                let mut id_counts: std::collections::BTreeMap<u16, u32> = std::collections::BTreeMap::new();
+                let mut total_rx: u32 = 0;
+                let mut state_evts: Vec<u8> = Vec::new();
+                if let Some(st) = sess.br.take_can_state_event() {
+                    state_evts.push(st);
+                }
+                let listen_end = Instant::now() + Duration::from_millis(250);
+                while Instant::now() < listen_end {
+                    if let Ok(Some(f)) = sess.br.poll() {
+                        if f.cmd == crate::proto::EVT_CAN_RX && f.payload.len() >= 3 {
+                            let id = u16::from_le_bytes([f.payload[0], f.payload[1]]);
+                            *id_counts.entry(id).or_insert(0) += 1;
+                            total_rx += 1;
+                        }
+                    }
+                    if let Some(st) = sess.br.take_can_state_event() {
+                        state_evts.push(st);
+                    }
+                }
+                let _ = sess.br.can_filter(crate::sbl::CAN_ID_RESP, 0x07FF);
+                let ids_str = if id_counts.is_empty() {
+                    "none".to_string()
+                } else {
+                    id_counts
+                        .iter()
+                        .map(|(id, n)| format!("0x{id:03X}({n})"))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                };
+                let mk60_app_back = id_counts.contains_key(&0x153)
+                    || id_counts.contains_key(&0x1F0)
+                    || id_counts.contains_key(&0x1F3);
+                sess.log(format!(
+                    "  Post-failure CAN listen (250 ms): {total_rx} frames, IDs=[{ids_str}], can_state_evts={state_evts:?}, mk60_app_frames={mk60_app_back}"
+                ));
+                let dongle_alive = match sess.br.ping() {
+                    Ok(Some(info)) => {
+                        sess.log(format!(
+                            "  Post-failure Gauge.S PING: ALIVE (fw=0x{:04X}, board={}, reset={})",
+                            info.fw, info.board, crate::bridge::reset_reason_str(info.reset_reason)
+                        ));
+                        true
+                    }
+                    Ok(None) => {
+                        sess.log("  Post-failure Gauge.S PING: NO REPLY (USB-CDC / ESP32 stalled!)".into());
+                        false
+                    }
+                    Err(pe) => {
+                        sess.log(format!("  Post-failure Gauge.S PING: ERROR ({pe})"));
+                        false
+                    }
+                };
+                if dongle_alive {
+                    match sess.ping_once(Duration::from_millis(600)) {
+                        Ok(p) => sess.log(format!(
+                            "  Post-failure MK60 PING (pre-reset): ALIVE/RECOVERED (kicks={}, fault_pc=0x{:08X}, transport={:?})",
+                            p.asic_kicks, p.fault_pc, p.transport
+                        )),
+                        Err(pe) => {
+                            sess.log(format!("  Post-failure MK60 PING (pre-reset): NO REPLY ({pe}) — issuing Gauge.S CMD_CAN_RESET..."));
+                            let _ = sess.br.can_reset();
+                            std::thread::sleep(Duration::from_millis(50));
+                            match sess.ping_once(Duration::from_millis(600)) {
+                                Ok(p) => sess.log(format!(
+                                    "  Post-failure MK60 PING (POST-CAN_RESET): RECOVERED! (kicks={}, fault_pc=0x{:08X}) -> ESP32 TWAI was wedged!",
+                                    p.asic_kicks, p.fault_pc
+                                )),
+                                Err(pe2) => sess.log(format!(
+                                    "  Post-failure MK60 PING (POST-CAN_RESET): STILL NO REPLY ({pe2}) -> MK60 side is wedged/gone!"
+                                )),
+                            }
+                        }
+                    }
+                }
+            } else {
+                std::thread::sleep(Duration::from_millis(300));
+                match sess.ping_once(Duration::from_millis(600)) {
+                    Ok(p) => sess.log(format!(
+                        "  Post-failure wedge check PING (+300 ms): ALIVE/RECOVERED (kicks={}, fault_pc=0x{:08X}, transport={:?})",
+                        p.asic_kicks, p.fault_pc, p.transport
+                    )),
+                    Err(pe) => sess.log(format!(
+                        "  Post-failure wedge check PING (+300 ms): WEDGED/NO REPLY ({pe})"
+                    )),
+                }
+            }
+            return Err(e);
+        }
+        done_steps += 1;
+        (sess.sink)(Event::Progress { done: done_steps, total: total_steps });
+    }
+
+    let lb_ms = t_lb.elapsed().as_millis().max(1);
+    let lb_kbs = ((STRESS_PASSES * SBL_BUF_SIZE) as f64 / 1024.0) / (lb_ms as f64 / 1000.0);
+    let total_delta = sess.stats.delta_since(stats_before);
+    sess.log(format!(
+        "Self-test PASS ({:?}): ALL 4 CHECKS PASSED in {:.2}s (32 KB LOAD_BUF avg={} ms [min={}, max={}] @ {:.1} KB/s + {interleaved_cmds} interleaved cmds, {}, zero flash writes)!",
+        sess.transport,
+        t0.elapsed().as_secs_f32(),
+        sum_ms / (STRESS_PASSES as u128),
+        min_ms,
+        max_ms,
+        lb_kbs,
+        total_delta.summary()
+    ));
+    Ok(())
+}
+
+/// Standalone read-only Bootloader Self-Test: connects to the installed flash Recovery Bootloader
+/// via 9600-baud knock (falling back to OEM mfg + tiny RAM jump stub if unhooked), runs all 4
+/// non-destructive self-test checks (PING, full-flash CRC_BLOCK, shadow consistency, and 8x512 B
+/// multi-pattern LOAD_BUF), then exits cleanly. Never erases or writes flash.
+#[allow(clippy::too_many_arguments)]
+pub fn sbl_self_test_auto_op(
+    br: &mut Bridge,
+    off_ms: u64,
+    threshold_mv: u16,
+    auto_ign: bool,
+    kline_only: bool,
+    sink: Sink,
+) -> Result<()> {
+    let Some(mut sess) = connect_rbl_or_ram_jump(
+        br, auto_ign, off_ms, threshold_mv, 40, 4, kline_only, sink,
+    )? else {
+        return Ok(());
+    };
+    let res = sbl_self_test_on_session(&mut sess);
+    sess.close();
+    res
+}
+
 /// Program a 32 KB block sequentially via `LOAD_BUF` + `PROG_BUF` (512 B chunks), optionally
 /// emitting `Event::Progress { done, total }` via `progress = Some((done_bytes_mut, total_bytes))`.
 /// Never skips all-0xFF chunks: MK60 hardware flash parity requires `0x0000` parity for `0xFFFF`
@@ -4865,10 +5236,26 @@ fn prog_block_seq_progress(
     let mut tot_pp = 0u32;
     let mut tot_pm = 0u32;
     let mut off = 0usize;
+    let mut last_loaded: Option<(&[u8], u32)> = None;
     while off < data.len() {
         let take = (data.len() - off).min(SBL_BUF_SIZE);
         let slice = &data[off..off + take];
-        let crc = sess.load_buf(0, slice)?;
+        // PROG_BUF never mutates the 512 B SRAM staging buffer (0x00400040) and always re-verifies
+        // its IEEE CRC-32 on the MCU before enabling EHV, so consecutive identical chunks (e.g. the
+        // 52 all-0xFF parity-fill chunks of a Layer 2 install) can skip redundant LOAD_BUF bursts.
+        let crc = if let Some((prev_slice, prev_crc)) = last_loaded {
+            if prev_slice == slice {
+                prev_crc
+            } else {
+                let c = sess.load_buf(0, slice)?;
+                last_loaded = Some((slice, c));
+                c
+            }
+        } else {
+            let c = sess.load_buf(0, slice)?;
+            last_loaded = Some((slice, c));
+            c
+        };
         let (pp, pm) = sess.prog_buf(blk_base + off as u32, take as u16, crc, unlock)?;
         tot_pp += pp as u32;
         tot_pm += pm as u32;
@@ -5628,11 +6015,8 @@ where
         return Ok(());
     }
 
-    // Phase 2: Enter OEM mfg ONCE -> if unhooked RBL3 exists, jump & update; else fresh install via Layer 1!
-    sink(Event::Log(
-        "No boot hook response — entering OEM manufacturing mode to inspect bootloader state..."
-            .into(),
-    ));
+    // Phase 2: Enter OEM mfg ONCE -> inspect/install/upgrade Layer 2 safely via transient Layer 1!
+    log_no_hook_entering_mfg(br, auto_ign, "inspect bootloader state", sink);
     br.can_close().ok();
     if ops::mfg_enter(br, off_ms, threshold_mv, first_delay, attempts, b'0', 4800, 1, auto_ign, sink)?
         .is_none()
@@ -5654,18 +6038,14 @@ where
         flash_size / 1024
     );
 
-    if has_rbl3_on_live_mfg(br, flash_size) {
-        let mut sess = jump_to_rbl_on_live_mfg(br, flash_size, kline_only, sink)?;
-        sbl_update_on_session(&mut sess, backup_dir, kline_only, |s| {
-            hook_override.unwrap_or_else(|| on_hook_prompt(s))
-        })?;
-        sess.close();
-        return Ok(());
-    }
-
-    // No existing RBL3 in second-to-last block -> fresh install using the ALREADY-OPEN OEM mfg session!
+    // Never blindly jump into an unverified second-to-last block from OEM mfg (a prior interrupted
+    // install could have written the 4-byte RBL3 magic without completing the rest of the block!).
+    // Bootstrapping transient Layer 1 in SRAM verifies CRC_BLOCK(stl_blk) + perr == 0 first:
+    //   - if already complete & latest -> skips flashing and jumps cleanly to self-test + hook prompt
+    //   - if partial or outdated RBL3  -> erases stl_blk cleanly and installs verified latest Layer 2
+    //   - if empty                     -> backs up stock flash + shadows and performs fresh install
     sink(Event::Log(
-        "No existing Recovery Bootloader found — bootstrapping transient SRAM SBL (Layer 1) for fresh install..."
+        "Bootstrapping transient SRAM SBL (Layer 1) to inspect/install Layer 2 safely..."
             .into(),
     ));
     let mut sess = SblSession::connect_transient_on_live_mfg(br, flash_size, kline_only, sink)?;
@@ -5713,24 +6093,82 @@ where
         }
     }
 
-    // Mandatory pre-install backup on disk: ALL shadow rows + full stock flash image (SHA-256 verified!)
+    // Mandatory pre-install backup on disk: ALL shadow rows + full stock flash image (SHA-256 verified!).
+    // If block `stl_blk` already holds a partial/older RBL3 from an earlier attempt and a clean stock
+    // backup for this exact Block 0 CRC already exists on disk, reuse that clean stock backup rather
+    // than overwriting/saving a dump with a partial RBL3 in `stl_blk`.
     let unit_dir = backup_dir.join(format!("unit_{live_b0_crc:08X}"));
     let pre_shadows = read_all_shadows(&mut sess)?;
     for (bank, sh) in pre_shadows.iter().enumerate() {
         save_shadow_backup(&unit_dir, bank as u8, sh, sess.sink)?;
     }
 
-    sess.log(format!(
-        "Install step [1/3]: dumping mandatory full stock flash backup to {}...",
-        unit_dir.display()
-    ));
-    let stock_full = dump_flash_on_session(&mut sess, cancel)?;
-    ensure!(
-        stock_full.len() == flash_size as usize,
-        "Install aborted: stock flash backup incomplete ({} / {} B).",
-        stock_full.len(),
-        flash_size
-    );
+    let existing_clean_stock: Option<(PathBuf, Vec<u8>)> = if ff != 0xFFFF_FFFF {
+        fs::read_dir(&unit_dir).ok().and_then(|rd| {
+            rd.filter_map(|e| e.ok().map(|e| e.path()))
+                .filter(|p| {
+                    p.file_name()
+                        .and_then(|n| n.to_str())
+                        .map(|n| n.starts_with("stock_") && n.ends_with(&format!("_{live_b0_crc:08X}.bin")))
+                        .unwrap_or(false)
+                })
+                .find_map(|p| {
+                    let bytes = fs::read(&p).ok()?;
+                    if bytes.len() == flash_size as usize
+                        && ieee_crc32(&bytes[0..32768]) == live_b0_crc
+                        && bytes[sbl_base as usize..sbl_base as usize + 32768]
+                            .iter()
+                            .all(|&b| b == 0xFF)
+                    {
+                        Some((p, bytes))
+                    } else {
+                        None
+                    }
+                })
+        })
+    } else {
+        None
+    };
+
+    let stock_full = if let Some((bak_path, bytes)) = existing_clean_stock {
+        sess.log(format!(
+            "Install step [1/3]: reusing verified clean stock backup on disk: {} ({} KB, sha256={}).",
+            bak_path.display(),
+            flash_size / 1024,
+            sha256_hex(&bytes),
+        ));
+        bytes
+    } else {
+        sess.log(format!(
+            "Install step [1/3]: dumping mandatory full stock flash backup to {}...",
+            unit_dir.display()
+        ));
+        let dumped = dump_flash_on_session(&mut sess, cancel)?;
+        ensure!(
+            dumped.len() == flash_size as usize,
+            "Install aborted: stock flash backup incomplete ({} / {} B).",
+            dumped.len(),
+            flash_size
+        );
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let bak_path = unit_dir.join(format!("stock_{ts}_{live_b0_crc:08X}.bin"));
+        fs::write(&bak_path, &dumped)
+            .with_context(|| format!("write stock backup {}", bak_path.display()))?;
+        let verify_disk = fs::read(&bak_path)
+            .with_context(|| format!("re-read stock backup {}", bak_path.display()))?;
+        let sha_mem = sha256_hex(&dumped);
+        let sha_disk = sha256_hex(&verify_disk);
+        ensure!(sha_mem == sha_disk, "Stock backup on-disk SHA-256 verification failed!");
+        sess.log(format!(
+            "  Stock backup verified on disk: {} ({} KB, sha256={sha_disk}).",
+            bak_path.display(),
+            flash_size / 1024
+        ));
+        dumped
+    };
     let exp_blk0_crc = ieee_crc32(&stock_full[0..32768]);
     ensure!(
         exp_blk0_crc == live_b0_crc,
@@ -5738,24 +6176,6 @@ where
     );
     let patched_blk0 = patch_block0(&stock_full[0..32768], sbl_base, flash_size)?;
     let exp_patched_b0_crc = ieee_crc32(&patched_blk0);
-
-    let ts = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    let bak_path = unit_dir.join(format!("stock_{ts}_{live_b0_crc:08X}.bin"));
-    fs::write(&bak_path, &stock_full)
-        .with_context(|| format!("write stock backup {}", bak_path.display()))?;
-    let verify_disk = fs::read(&bak_path)
-        .with_context(|| format!("re-read stock backup {}", bak_path.display()))?;
-    let sha_mem = sha256_hex(&stock_full);
-    let sha_disk = sha256_hex(&verify_disk);
-    ensure!(sha_mem == sha_disk, "Stock backup on-disk SHA-256 verification failed!");
-    sess.log(format!(
-        "  Stock backup verified on disk: {} ({} KB, sha256={sha_disk}).",
-        bak_path.display(),
-        flash_size / 1024
-    ));
 
     // Snapshot every flash block's pre-install `(crc32, parity_err)` before any erase/program
     let pre_blocks = snapshot_all_blocks(&mut sess)?;
@@ -6043,6 +6463,7 @@ where
     (sess.sink)(Event::Progress { done: 0, total: total_prog });
 
     let t_all = Instant::now();
+    let stats_before = sess.stats;
     // Program Blocks 1..N-3 FIRST (per bank), Block 0 LAST!
     let mut blk0_changed = false;
     for bank in 0..(flash_size >> 18) as u8 {
@@ -6143,10 +6564,12 @@ where
     post_exp[stl_blk as usize] = BlockExpect::Exact { crc: exp_rbl_crc, perr: exp_rbl_perr };
     run_rbl_live_self_test(sess, "Post-flash self-test", &pre_snap, &post_exp, rbl_st.present)?;
     (sess.sink)(Event::Progress { done: total_prog, total: total_prog });
+    let delta = sess.stats.delta_since(stats_before);
     sess.log(format!(
-        "sbl-flash PASS: {} block(s) written + full flash, RBL3 & shadow self-test verified in {:.2}s!",
+        "sbl-flash PASS: {} block(s) written + full flash, RBL3 & shadow self-test verified in {:.2}s ({})!",
         changed.len(),
-        t_all.elapsed().as_secs_f32()
+        t_all.elapsed().as_secs_f32(),
+        delta.summary()
     ));
     Ok(())
 }

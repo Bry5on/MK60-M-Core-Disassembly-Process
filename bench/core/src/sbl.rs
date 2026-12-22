@@ -2459,6 +2459,49 @@ pub struct PingInfo {
     pub fault_pc: u32,
 }
 
+/// Per-session transport retry telemetry (tracked across `transact()` and `load_buf()` so even
+/// quiet retries `1..4` are always visible in end-of-operation summaries and self-test reports).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SblStats {
+    pub cmd_retries: u32,
+    pub cmd_crc_retries: u32,
+    pub load_buf_retries: u32,
+    pub load_buf_ack_retries: u32,
+    pub load_buf_crc_retries: u32,
+}
+
+impl SblStats {
+    pub fn delta_since(&self, earlier: SblStats) -> SblStats {
+        SblStats {
+            cmd_retries: self.cmd_retries.saturating_sub(earlier.cmd_retries),
+            cmd_crc_retries: self.cmd_crc_retries.saturating_sub(earlier.cmd_crc_retries),
+            load_buf_retries: self.load_buf_retries.saturating_sub(earlier.load_buf_retries),
+            load_buf_ack_retries: self.load_buf_ack_retries.saturating_sub(earlier.load_buf_ack_retries),
+            load_buf_crc_retries: self.load_buf_crc_retries.saturating_sub(earlier.load_buf_crc_retries),
+        }
+    }
+
+    pub fn total_retries(&self) -> u32 {
+        self.cmd_retries + self.load_buf_retries
+    }
+
+    pub fn summary(&self) -> String {
+        let tot = self.total_retries();
+        if tot == 0 {
+            "0 retries".into()
+        } else {
+            format!(
+                "{tot} retries (cmd={} [crc={}], load_buf={} [ack={}, crc={}])",
+                self.cmd_retries,
+                self.cmd_crc_retries,
+                self.load_buf_retries,
+                self.load_buf_ack_retries,
+                self.load_buf_crc_retries
+            )
+        }
+    }
+}
+
 pub struct SblSession<'a> {
     pub br: &'a mut Bridge,
     pub transport: SblTransport,
@@ -2468,6 +2511,11 @@ pub struct SblSession<'a> {
     /// When false, `Drop` sends `REBOOT(mode=0)` + waits 120 ms + drops KL15 so abnormal `?`
     /// returns never leave the MK60 Safety ASIC latched on KL30 self-hold.
     pub disarmed: bool,
+    /// Cumulative retry counters for this session.
+    pub stats: SblStats,
+    /// When true (e.g. during diagnostic Self-Test), log every retry starting from retry 1.
+    /// When false, routine retries 1..4 stay quiet (only 5+ log inline; totals still show in summary).
+    pub verbose_retries: bool,
 }
 
 impl Drop for SblSession<'_> {
@@ -2496,26 +2544,49 @@ pub fn encode_kline_frame(cmd: u8, payload: &[u8]) -> Vec<u8> {
     out
 }
 
-/// Parse an MCU Stage 2 K-line reply `[0xA5, status, len_lo, len_hi, payload..., crc16_hi, crc16_lo]`.
-pub fn parse_kline_reply(buf: &[u8]) -> Option<(u8, Vec<u8>)> {
+#[derive(Debug, PartialEq, Eq)]
+enum KlineReplyParse {
+    Incomplete,
+    Complete(u8, Vec<u8>),
+    BadCrc,
+}
+
+fn parse_kline_reply_state(buf: &[u8]) -> KlineReplyParse {
+    let mut saw_bad_crc = false;
     for start in 0..buf.len() {
         if buf[start] != 0xA5 || start + 6 > buf.len() {
             continue;
         }
         let status = buf[start + 1];
         let len = (buf[start + 2] as usize) | ((buf[start + 3] as usize) << 8);
+        if len > 520 {
+            continue;
+        }
         let total = 4 + len + 2;
         if start + total > buf.len() {
-            return None;
+            return KlineReplyParse::Incomplete;
         }
         let body = &buf[start + 1..start + 4 + len];
         let want = proto::crc16(body, 0xFFFF);
         let got = ((buf[start + 4 + len] as u16) << 8) | (buf[start + 5 + len] as u16);
         if want == got {
-            return Some((status, buf[start + 4..start + 4 + len].to_vec()));
+            return KlineReplyParse::Complete(status, buf[start + 4..start + 4 + len].to_vec());
         }
+        saw_bad_crc = true;
     }
-    None
+    if saw_bad_crc {
+        KlineReplyParse::BadCrc
+    } else {
+        KlineReplyParse::Incomplete
+    }
+}
+
+/// Parse an MCU Stage 2 K-line reply `[0xA5, status, len_lo, len_hi, payload..., crc16_hi, crc16_lo]`.
+pub fn parse_kline_reply(buf: &[u8]) -> Option<(u8, Vec<u8>)> {
+    match parse_kline_reply_state(buf) {
+        KlineReplyParse::Complete(st, pay) => Some((st, pay)),
+        _ => None,
+    }
 }
 
 fn kline_wait_reply(br: &mut Bridge, skip_echo: usize, timeout: Duration) -> Result<(u8, Vec<u8>)> {
@@ -2526,8 +2597,18 @@ fn kline_wait_reply(br: &mut Bridge, skip_echo: usize, timeout: Duration) -> Res
             if f.cmd == proto::EVT_KLINE_RX {
                 rx.extend_from_slice(&f.payload);
                 if rx.len() >= skip_echo {
-                    if let Some(rep) = parse_kline_reply(&rx[skip_echo..]) {
-                        return Ok(rep);
+                    match parse_kline_reply_state(&rx[skip_echo..]) {
+                        KlineReplyParse::Complete(st, pay) => return Ok((st, pay)),
+                        KlineReplyParse::BadCrc => {
+                            std::thread::sleep(Duration::from_millis(15));
+                            br.drain_ready();
+                            bail!(
+                                "SBL K-line reply CRC-16 mismatch (rx {} B: [{}])",
+                                rx.len(),
+                                ops::hexs(&rx[..rx.len().min(32)])
+                            );
+                        }
+                        KlineReplyParse::Incomplete => {}
                     }
                 }
             }
@@ -2583,7 +2664,8 @@ fn can_send_packet(br: &mut Bridge, cmd: u8, payload: &[u8]) -> Result<()> {
     let mut off = first;
     let mut seq: u8 = 1;
     while off < payload.len() {
-        std::thread::sleep(Duration::from_millis(1));
+        // 4 ms spacing prevents Frame 0 & Frame 1 from bunching in ESP32 TWAI TX on a busy car PT-CAN bus
+        std::thread::sleep(Duration::from_millis(4));
         let take = (payload.len() - off).min(7);
         let mut fn_buf = Vec::with_capacity(1 + take);
         fn_buf.push(seq);
@@ -2631,6 +2713,16 @@ fn can_recv_packet(br: &mut Bridge, timeout: Duration) -> Result<(u8, Vec<u8>)> 
                 if out.len() >= exp_len {
                     return Ok((status.unwrap(), out));
                 }
+            } else {
+                std::thread::sleep(Duration::from_millis(15));
+                br.drain_ready();
+                bail!(
+                    "SBL CAN reply sequence mismatch (got seq {}, exp {}, {}/{} B)",
+                    data[0],
+                    exp_seq,
+                    out.len(),
+                    exp_len
+                );
             }
         }
     }
@@ -2829,6 +2921,8 @@ pub(crate) fn upload_stage2_into_bridge_baud(
         sram_size: 0,
         sink,
         disarmed: true,
+        stats: SblStats::default(),
+        verbose_retries: false,
     };
     let p = tmp.ping()?;
     tmp.log(format!(
@@ -2877,6 +2971,8 @@ pub(crate) fn upload_stage2_from_s1<'a>(
         sram_size,
         sink,
         disarmed: false,
+        stats: SblStats::default(),
+        verbose_retries: false,
     })
 }
 
@@ -2969,18 +3065,81 @@ impl<'a> SblSession<'a> {
     }
 
     pub fn transact(&mut self, cmd: u8, payload: &[u8], timeout: Duration) -> Result<(u8, Vec<u8>)> {
-        match self.transport {
-            SblTransport::Kline => kline_transact(self.br, cmd, payload, timeout),
-            SblTransport::Can => {
+        let idempotent = matches!(
+            cmd,
+            CMD_PING | CMD_CRC_BLOCK | CMD_CHECK_FF | CMD_READ_MEM | CMD_READ_SHADOW
+        );
+        const MAX_RETRIES: usize = 10;
+        let log_retry_from: usize = if self.verbose_retries { 1 } else { 5 };
+        let max_attempts = MAX_RETRIES + 1;
+        let mut last_err: Option<anyhow::Error> = None;
+        for attempt in 0..max_attempts {
+            if attempt > 0 {
+                std::thread::sleep(Duration::from_millis(25));
                 self.br.drain_ready();
-                can_send_packet(self.br, cmd, payload)?;
-                can_recv_packet(self.br, timeout)
+            }
+            let res = match self.transport {
+                SblTransport::Kline => kline_transact(self.br, cmd, payload, timeout),
+                SblTransport::Can => {
+                    self.br.drain_ready();
+                    can_send_packet(self.br, cmd, payload)?;
+                    can_recv_packet(self.br, timeout)
+                }
+            };
+            match res {
+                // ST_ERR_CRC is returned by the MCU BEFORE executing the command (bad K-line frame CRC
+                // or staging-buffer CRC check), so retrying it is safe for all commands.
+                Ok((ST_ERR_CRC, _)) if attempt + 1 < max_attempts => {
+                    self.stats.cmd_retries += 1;
+                    self.stats.cmd_crc_retries += 1;
+                    if attempt + 1 >= log_retry_from {
+                        self.log(format!(
+                            "  SBL {:?} cmd 0x{cmd:02X} MCU bad-CRC reply, retry {}/{}...",
+                            self.transport,
+                            attempt + 1,
+                            MAX_RETRIES
+                        ));
+                    }
+                    last_err = Some(anyhow!("MCU reported ST_ERR_CRC on cmd 0x{cmd:02X}"));
+                }
+                Ok(v) => return Ok(v),
+                Err(e) if idempotent && attempt + 1 < max_attempts => {
+                    self.stats.cmd_retries += 1;
+                    if attempt + 1 >= log_retry_from {
+                        self.log(format!(
+                            "  SBL {:?} cmd 0x{cmd:02X} transient error ({e}), retry {}/{}...",
+                            self.transport,
+                            attempt + 1,
+                            MAX_RETRIES
+                        ));
+                    }
+                    last_err = Some(e);
+                }
+                Err(e) => return Err(e),
             }
         }
+        Err(last_err.unwrap_or_else(|| anyhow!("SBL cmd 0x{cmd:02X} failed")))
     }
 
     pub fn ping(&mut self) -> Result<PingInfo> {
         let (st, rep) = self.transact(CMD_PING, &[], Duration::from_millis(1000))?;
+        Self::decode_ping(st, &rep)
+    }
+
+    /// Single-attempt `PING` with no retries (used for fast post-failure wedge diagnostics).
+    pub fn ping_once(&mut self, timeout: Duration) -> Result<PingInfo> {
+        let (st, rep) = match self.transport {
+            SblTransport::Kline => kline_transact(self.br, CMD_PING, &[], timeout)?,
+            SblTransport::Can => {
+                self.br.drain_ready();
+                can_send_packet(self.br, CMD_PING, &[])?;
+                can_recv_packet(self.br, timeout)?
+            }
+        };
+        Self::decode_ping(st, &rep)
+    }
+
+    fn decode_ping(st: u8, rep: &[u8]) -> Result<PingInfo> {
         ensure!(st == ST_OK && rep.len() >= 18, "PING failed: {} ({} B)", status_str(st), rep.len());
         Ok(PingInfo {
             version: u16::from_be_bytes([rep[0], rep[1]]),
@@ -2997,6 +3156,9 @@ impl<'a> SblSession<'a> {
     pub fn can_probe(&mut self, timeout_ms: u16) -> Result<bool> {
         ensure!(self.transport == SblTransport::Kline, "can_probe must be called while on K-line");
         self.br.can_open(false)?;
+        // Filter Gauge.S CAN RX to 0x6C1 only (FW >= 0x0019) so ~700 fps live-car PT-CAN traffic
+        // is dropped on-device before USB-CDC, preventing full-duplex TinyUSB IN/OUT collisions.
+        let _ = self.br.can_filter(CAN_ID_RESP, 0x07FF);
         std::thread::sleep(Duration::from_millis(15));
         self.br.drain_ready();
 
@@ -3161,25 +3323,55 @@ impl<'a> SblSession<'a> {
                     pay.extend_from_slice(&data[pos..pos + take]);
                     let chunk_crc = ieee_crc32(&data[pos..pos + take]);
                     let mut ok = false;
-                    for _ in 0..3 {
-                        if let Ok((ST_OK, rep)) =
-                            kline_transact(self.br, CMD_LOAD_BUF, &pay, Duration::from_millis(1500))
-                        {
-                            if rep.len() >= 4
-                                && u32::from_be_bytes([rep[0], rep[1], rep[2], rep[3]]) == chunk_crc
+                    const LOAD_MAX_RETRIES: usize = 10;
+                    let log_retry_from: usize = if self.verbose_retries { 1 } else { 5 };
+                    for attempt in 0..=LOAD_MAX_RETRIES {
+                        if attempt > 0 {
+                            std::thread::sleep(Duration::from_millis(25));
+                            self.br.drain_ready();
+                        }
+                        match kline_transact(self.br, CMD_LOAD_BUF, &pay, Duration::from_millis(1500)) {
+                            Ok((ST_OK, rep))
+                                if rep.len() >= 4
+                                    && u32::from_be_bytes([rep[0], rep[1], rep[2], rep[3]]) == chunk_crc =>
                             {
                                 ok = true;
                                 break;
                             }
+                            Ok((st, _)) if attempt < LOAD_MAX_RETRIES => {
+                                self.stats.load_buf_retries += 1;
+                                if st == ST_ERR_CRC {
+                                    self.stats.load_buf_crc_retries += 1;
+                                }
+                                if attempt + 1 >= log_retry_from {
+                                    self.log(format!(
+                                        "  K-line LOAD_BUF @+0x{chunk_off:04X} status {}, retry {}/{LOAD_MAX_RETRIES}...",
+                                        status_str(st),
+                                        attempt + 1
+                                    ));
+                                }
+                            }
+                            Err(e) if attempt < LOAD_MAX_RETRIES => {
+                                self.stats.load_buf_retries += 1;
+                                if attempt + 1 >= log_retry_from {
+                                    self.log(format!(
+                                        "  K-line LOAD_BUF @+0x{chunk_off:04X} error ({e}), retry {}/{LOAD_MAX_RETRIES}...",
+                                        attempt + 1
+                                    ));
+                                }
+                            }
+                            _ => {}
                         }
                     }
-                    ensure!(ok, "K-line LOAD_BUF @+0x{chunk_off:04X} failed after 3 tries");
+                    ensure!(ok, "K-line LOAD_BUF @+0x{chunk_off:04X} failed after {} attempts", LOAD_MAX_RETRIES + 1);
                     pos += take;
                 }
                 Ok(exp_crc)
             }
             SblTransport::Can => {
-                for attempt in 0..3 {
+                const LOAD_MAX_RETRIES: usize = 10;
+                let log_retry_from: usize = if self.verbose_retries { 1 } else { 5 };
+                for attempt in 0..=LOAD_MAX_RETRIES {
                     let len = data.len() as u16;
                     let req = [
                         (off & 0xFF) as u8,
@@ -3189,8 +3381,38 @@ impl<'a> SblSession<'a> {
                     ];
                     self.br.drain_ready();
                     can_send_packet(self.br, CMD_LOAD_BUF, &req)?;
-                    let (st, _) = can_recv_packet(self.br, Duration::from_millis(500))?;
-                    ensure!(st == ST_OK, "CAN LOAD_BUF ready ACK failed: {}", status_str(st));
+                    match can_recv_packet(self.br, Duration::from_millis(500)) {
+                        Ok((ST_OK, _)) => {}
+                        Ok((st, _)) => {
+                            if attempt < LOAD_MAX_RETRIES {
+                                self.stats.load_buf_retries += 1;
+                                self.stats.load_buf_ack_retries += 1;
+                                if attempt + 1 >= log_retry_from {
+                                    self.log(format!(
+                                        "  CAN LOAD_BUF ready ACK {}, retry {}/{LOAD_MAX_RETRIES}...",
+                                        status_str(st),
+                                        attempt + 1
+                                    ));
+                                }
+                                std::thread::sleep(Duration::from_millis(25));
+                            }
+                            continue;
+                        }
+                        Err(e) => {
+                            if attempt < LOAD_MAX_RETRIES {
+                                self.stats.load_buf_retries += 1;
+                                self.stats.load_buf_ack_retries += 1;
+                                if attempt + 1 >= log_retry_from {
+                                    self.log(format!(
+                                        "  CAN LOAD_BUF ready ACK error ({e}), retry {}/{LOAD_MAX_RETRIES}...",
+                                        attempt + 1
+                                    ));
+                                }
+                                std::thread::sleep(Duration::from_millis(25));
+                            }
+                            continue;
+                        }
+                    }
 
                     let mut pos = 0usize;
                     let mut slot = 0u16;
@@ -3201,9 +3423,9 @@ impl<'a> SblSession<'a> {
                         self.br.can_tx(CAN_ID_BULK_BASE + slot, &frame)?;
                         slot = (slot + 1) & 0x1F;
                         pos += 8;
-                        // Gauge.S ESP32 TWAI TX queue is only 5 frames deep; pacing every 4 frames
-                        // (~1 ms wire time at 500 kbps) with a 2 ms pause guarantees zero queue drops.
-                        if (slot & 3) == 0 && pos < data.len() {
+                        // Pace every 2 frames with a 2 ms pause so TouCAN MB15 ID re-arming stays
+                        // well clear of arbitration bunching on a busy live car PT-CAN bus.
+                        if (slot & 1) == 0 && pos < data.len() {
                             std::thread::sleep(Duration::from_millis(2));
                         }
                     }
@@ -3214,27 +3436,43 @@ impl<'a> SblSession<'a> {
                             if got == exp_crc {
                                 return Ok(got);
                             }
-                            self.log(format!(
-                                "  CAN LOAD_BUF CRC mismatch (got 0x{got:08X}, exp 0x{exp_crc:08X}), retry {}/3...",
-                                attempt + 1
-                            ));
+                            if attempt < LOAD_MAX_RETRIES {
+                                self.stats.load_buf_retries += 1;
+                                self.stats.load_buf_crc_retries += 1;
+                                if attempt + 1 >= log_retry_from {
+                                    self.log(format!(
+                                        "  CAN LOAD_BUF CRC mismatch (got 0x{got:08X}, exp 0x{exp_crc:08X}), retry {}/{LOAD_MAX_RETRIES}...",
+                                        attempt + 1
+                                    ));
+                                }
+                            }
                         }
                         Ok((st, _)) => {
-                            self.log(format!(
-                                "  CAN LOAD_BUF status {}, retry {}/3...",
-                                status_str(st),
-                                attempt + 1
-                            ));
+                            if attempt < LOAD_MAX_RETRIES {
+                                self.stats.load_buf_retries += 1;
+                                if attempt + 1 >= log_retry_from {
+                                    self.log(format!(
+                                        "  CAN LOAD_BUF status {}, retry {}/{LOAD_MAX_RETRIES}...",
+                                        status_str(st),
+                                        attempt + 1
+                                    ));
+                                }
+                            }
                         }
                         Err(e) => {
-                            self.log(format!(
-                                "  CAN LOAD_BUF error ({e}), retry {}/3...",
-                                attempt + 1
-                            ));
+                            if attempt < LOAD_MAX_RETRIES {
+                                self.stats.load_buf_retries += 1;
+                                if attempt + 1 >= log_retry_from {
+                                    self.log(format!(
+                                        "  CAN LOAD_BUF error ({e}), retry {}/{LOAD_MAX_RETRIES}...",
+                                        attempt + 1
+                                    ));
+                                }
+                            }
                         }
                     }
                 }
-                bail!("CAN LOAD_BUF failed after 3 attempts")
+                bail!("CAN LOAD_BUF failed after {} attempts", LOAD_MAX_RETRIES + 1)
             }
         }
     }

@@ -4,13 +4,13 @@
 // Frame: SYNC(0x55) | CMD | LEN(u16 LE) | PAYLOAD | CRC16(LE, CCITT-FALSE over CMD+LEN+PAYLOAD)
 
 #define PROTO_SYNC 0x55
-#define FW_VER     0x0017 // 0x0017: 64B-batched/paced CAN USB-CDC TX + chunked reliable TX + CDC stall recovery
+#define FW_VER     0x001A // 0x001A: 4 ms USB-OUT quiet guard in can_poll() (eliminates TinyUSB Core-0/1 race even unfiltered)
 
 // host -> dongle
 #define CMD_PING        0x01
 #define CMD_CAN_OPEN    0x10   // [bitrate u8 (0=500k)][mode u8 (0=normal,1=listen)]
 #define CMD_CAN_CLOSE   0x11
-#define CMD_CAN_FILTER  0x12   // [id u16][mask u16]  (fw accepts all; host filters)
+#define CMD_CAN_FILTER  0x12   // [id u16][mask u16]  ((rx.id & mask) == (id & mask); mask=0 accepts all, reset on can_open)
 #define CMD_CAN_TX      0x13   // [id u16][dlc u8][data...]
 #define CMD_CAN_RESET   0x14   // (no payload) re-init TWAI in place (same mode). On-demand; added FW 0x000B.
 #define CMD_KLINE_OPEN  0x20   // [baud u32][fmt u8 optional: 0=8E1(default) 1=8N1 2=8O1]

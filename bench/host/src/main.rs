@@ -452,6 +452,32 @@ enum Cmd {
         #[arg(long, default_value_t = 4)]
         attempts: u64,
     },
+    /// Read-only 4-part Bootloader Self-Test (zero flash writes): PING x 2 Safety ASIC liveness,
+    /// RBL3 header + all-block CRC_BLOCK, shadow-row 2x consistency, and 64 x 512 B (32 KB) interleaved LOAD_BUF stress.
+    #[command(name = "sbl-self-test")]
+    SblSelfTest {
+        /// Use fast 500 kbps CAN (Gauge.S only); defaults to off (stepped-up K-line).
+        #[arg(long)]
+        can: bool,
+        #[arg(long, default_value_t = 500)]
+        off_ms: u64,
+        #[arg(long, default_value_t = 10000)]
+        threshold_mv: u16,
+    },
+    /// Bench/car read-only full-duplex CAN + USB-CDC stress test: uses the MK60's own ~430 fps normal-app
+    /// telemetry as background RX traffic while blasting LOAD_BUF-shaped 64-frame TX bursts (zero flash writes).
+    #[command(name = "can-stress")]
+    CanStress {
+        /// Number of 64-frame TX bursts to send (default 100 = 6,500 TX frames).
+        #[arg(long, default_value_t = 100)]
+        bursts: u32,
+        /// Enable bootloader CAN RX filter (0x06C1 / 0x07FF, active on FW >= 0x0019).
+        #[arg(long)]
+        filter: bool,
+        /// Skip sending the MK60 wake keepalive burst (use when already awake on car).
+        #[arg(long)]
+        no_wake: bool,
+    },
     /// Phase 3: Install Layer 2 Persistent Recovery Bootloader into the empty second-to-last block,
     /// run the mandatory 4-part Pre-Hook Live Self-Test directly from flash, then hook Block 0
     /// (with enforced shadow-row backup/restore) unless --no-hook is passed.
@@ -1029,6 +1055,12 @@ fn main() -> Result<()> {
                 ));
                 sess.close();
             }
+        }
+        Cmd::SblSelfTest { can, off_ms, threshold_mv } => {
+            rbl::sbl_self_test_auto_op(&mut br, off_ms, threshold_mv, ext_edge, !can, &mut log)?;
+        }
+        Cmd::CanStress { bursts, filter, no_wake } => {
+            ops::can_stress(&mut br, bursts, filter, !no_wake, &mut log)?;
         }
         Cmd::SblInstall { backup_bin, backup_dir, no_hook, kline_only, off_ms, threshold_mv, first_delay, attempts } => {
             rbl::sbl_install_op(

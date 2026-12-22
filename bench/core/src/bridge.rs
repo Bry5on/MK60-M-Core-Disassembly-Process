@@ -509,6 +509,15 @@ impl Bridge {
         }
         self.send(proto::CMD_CAN_CLOSE, &[])
     }
+    /// Set firmware-side CAN RX filter (`(rx.id & mask) == (id & mask)`; `mask == 0` accepts all).
+    /// Active on Gauge.S FW >= 0x0019 (drops live-car PT-CAN noise before USB-CDC); harmless no-op on older FW.
+    pub fn can_filter(&mut self, id: u16, mask: u16) -> Result<()> {
+        self.require_gauges("CAN")?;
+        let mut p = [0u8; 4];
+        p[0..2].copy_from_slice(&id.to_le_bytes());
+        p[2..4].copy_from_slice(&mask.to_le_bytes());
+        self.send(proto::CMD_CAN_FILTER, &p)
+    }
     /// On-demand TWAI re-init on the dongle (CMD_CAN_RESET, FW >= 0x000B). Since FW 0x000D the firmware
     /// auto-recovers from bus-off on its own (can_service), so this is now only a manual full re-init for
     /// an unforeseen CAN controller wedge. No-op on older firmware.

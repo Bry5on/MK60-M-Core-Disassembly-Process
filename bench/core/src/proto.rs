@@ -9,8 +9,7 @@ include!(concat!(env!("OUT_DIR"), "/fw_ver.rs"));
 pub const CMD_PING: u8 = 0x01;
 pub const CMD_CAN_OPEN: u8 = 0x10;
 pub const CMD_CAN_CLOSE: u8 = 0x11;
-#[allow(dead_code)] // protocol-complete: fw accepts-all, host filters in software
-pub const CMD_CAN_FILTER: u8 = 0x12;
+pub const CMD_CAN_FILTER: u8 = 0x12; // [id u16][mask u16] (FW >= 0x0019; mask=0 accepts all)
 pub const CMD_CAN_TX: u8 = 0x13;
 pub const CMD_CAN_RESET: u8 = 0x14; // on-demand TWAI re-init
 pub const CMD_KLINE_OPEN: u8 = 0x20; // [baud u32][fmt u8 optional: 0=8E1 default, 1=8N1, 2=8O1]

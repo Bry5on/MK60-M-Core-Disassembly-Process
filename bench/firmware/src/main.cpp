@@ -35,6 +35,7 @@ static uint32_t last_cmd_ms = 0;
 #if ARDUINO_USB_CDC_ON_BOOT
 static uint8_t  cdc_tx_stalls = 0;
 static uint32_t last_usb_tx_us = 0;
+static uint32_t last_usb_rx_us = 0;
 #endif
 
 static uint16_t encode_frame(uint8_t* dst, uint8_t cmd, const uint8_t* p, uint16_t len) {
@@ -113,9 +114,13 @@ static void send_info() {
 // the TWAI goes bus-off; instead of letting the error path starve loop() until the 8s watchdog reboots, we
 // initiate recovery and suppress TX until the bus returns, and tell the host via EVT_CAN_STATE. This is
 // hardware hygiene, not protocol logic - all BMW/CCP/ISO-TP decisions still live on the host.
-static bool can_up = false;
-static bool can_busoff = false;  // true between bus-off and recovery complete: TX suppressed
-static uint8_t can_mode = 0;  // remembered for CMD_CAN_RESET (0=normal, 1=listen-only)
+static bool     can_up = false;
+static bool     can_busoff = false;  // true between bus-off and recovery complete: TX suppressed
+static uint8_t  can_mode = 0;        // remembered for CMD_CAN_RESET (0=normal, 1=listen-only)
+static uint16_t can_filt_id = 0;     // CMD_CAN_FILTER: match (rx.id & mask) == (id & mask)
+static uint16_t can_filt_mask = 0;   // 0 = accept all (reset on can_open, preserved across can_reset)
+static bool     can_has_pending = false;
+static twai_message_t can_pending_rx;
 // Safely tear down the TWAI driver from ANY state. twai_stop()/twai_driver_uninstall() require a
 // stoppable state; from BUS_OFF they fail (and uninstalling a driver mid-recovery was corrupting it and
 // wedging the loop - the flag sweep's per-probe close landing during a power-cycle bus-off). So: if
@@ -136,13 +141,18 @@ static void can_teardown() {
   twai_driver_uninstall();  // from STOPPED; harmless error if not installed
   can_up = false;
   can_busoff = false;
+  can_has_pending = false;
 }
 static void can_open(uint8_t mode) {
   can_teardown();  // clear any leaked/half-torn driver (from a prior close during bus-off) before install
   can_mode = mode;
+  can_filt_id = 0;
+  can_filt_mask = 0;
+  can_has_pending = false;
   twai_general_config_t g = TWAI_GENERAL_CONFIG_DEFAULT(
       (gpio_num_t)CAN_TX, (gpio_num_t)CAN_RX, mode ? TWAI_MODE_LISTEN_ONLY : TWAI_MODE_NORMAL);
   g.rx_queue_len = 64;  // default 5 overflows on back-to-back 500k burst dumps; 64 holds 512 B in ISR ring
+  g.tx_queue_len = 16;  // room for 4-frame bulk bursts + control frames while arbitrating on live car PT-CAN
   twai_timing_config_t t = TWAI_TIMING_CONFIG_500KBITS();   // 500k only
   twai_filter_config_t f = TWAI_FILTER_CONFIG_ACCEPT_ALL(); // host does the filtering
   if (twai_driver_install(&g, &t, &f) == ESP_OK && twai_start() == ESP_OK) {
@@ -169,14 +179,20 @@ static void can_close() {
 }
 static void can_reset() {  // host-driven on-demand TWAI re-init (CMD_CAN_RESET)
   if (!can_up) return;
+  uint16_t saved_id = can_filt_id;
+  uint16_t saved_mask = can_filt_mask;
   can_teardown();
   can_open(can_mode);
+  can_filt_id = saved_id;
+  can_filt_mask = saved_mask;
 }
+static uint32_t can_tx_stuck_ms = 0;
 static void can_tx(uint16_t id, uint8_t dlc, const uint8_t* d) {
   if (can_busoff) return;   // bus in recovery - don't enqueue into a stopped controller
   twai_message_t m = {};
-  m.flags = TWAI_MSG_FLAG_SS;  // SINGLE-SHOT: a non-ACKing bus (module off) drops the frame instead of
-                               // retransmitting forever - that per-frame retry was the ISR-storm wedge.
+  m.flags = 0;              // Normal CAN TX: hardware retries automatically on arbitration loss (critical on
+                            // live car PT-CAN where OEM IDs 0x153..0x615 out-prioritize 0x6C0/0x680..0x69F).
+                            // Unpowered/non-ACKing bus stalls are bounded by can_service() TEC watchdog below.
   m.identifier = id; m.data_length_code = dlc;
   for (int i = 0; i < dlc && i < 8; i++) m.data[i] = d[i];
   twai_transmit(&m, 0);  // NON-BLOCKING: enqueue if there's room, else drop - never wait
@@ -187,41 +203,90 @@ static void can_tx(uint16_t id, uint8_t dlc, const uint8_t* d) {
 // (0x01=bus-off/recovering, 0x00=running/recovered) so it sees the drop explicitly instead of silence.
 static void can_service() {
   uint32_t alerts = 0;
-  if (twai_read_alerts(&alerts, 0) != ESP_OK) return;  // non-blocking; TIMEOUT when nothing pending
-  // EVT_CAN_STATE is DROPPABLE (true): it is an advisory notice, and during a bus-off thrash with the CDC
-  // congested a non-droppable send would spin up to 500 ms per event and starve the loop (the wedge seen
-  // on the CCP sweep). The local can_busoff flag below still gates TX immediately regardless of delivery.
-  if (alerts & TWAI_ALERT_BUS_OFF) {
-    can_busoff = true;
-    twai_initiate_recovery();              // BUS_OFF -> RECOVERING (completes after 128x11 recessive bits)
-    uint8_t s[1] = { 0x01 }; send_frame(EVT_CAN_STATE, s, 1, true);
+  if (twai_read_alerts(&alerts, 0) == ESP_OK) {
+    // EVT_CAN_STATE is DROPPABLE (true): it is an advisory notice, and during a bus-off thrash with the CDC
+    // congested a non-droppable send would spin up to 500 ms per event and starve the loop (the wedge seen
+    // on the CCP sweep). The local can_busoff flag below still gates TX immediately regardless of delivery.
+    if (alerts & TWAI_ALERT_BUS_OFF) {
+      can_busoff = true;
+      can_tx_stuck_ms = 0;
+      twai_initiate_recovery();              // BUS_OFF -> RECOVERING (completes after 128x11 recessive bits)
+      uint8_t s[1] = { 0x01 }; send_frame(EVT_CAN_STATE, s, 1, true);
+    }
+    if (alerts & TWAI_ALERT_BUS_RECOVERED) {
+      twai_start();                          // STOPPED -> RUNNING
+      can_busoff = false;
+      can_tx_stuck_ms = 0;
+      uint8_t s[1] = { 0x00 }; send_frame(EVT_CAN_STATE, s, 1, true);
+    }
   }
-  if (alerts & TWAI_ALERT_BUS_RECOVERED) {
-    twai_start();                          // STOPPED -> RUNNING
-    can_busoff = false;
-    uint8_t s[1] = { 0x00 }; send_frame(EVT_CAN_STATE, s, 1, true);
+  // Guard against normal-mode infinite retransmit on a non-ACKing bus (e.g., bench module powered off):
+  // arbitration loss on a live car keeps TEC == 0, whereas missing ACK drives TEC >= 96 (Error Passive).
+  // If frames stay stuck with TEC >= 96 for >= 50 ms, reset TWAI cleanly to drop the un-ACKed TX.
+  if (!can_busoff) {
+    twai_status_info_t st;
+    if (twai_get_status_info(&st) == ESP_OK && st.msgs_to_tx > 0 && st.tx_error_counter >= 96) {
+      if (can_tx_stuck_ms == 0) {
+        can_tx_stuck_ms = millis();
+      } else if ((uint32_t)(millis() - can_tx_stuck_ms) >= 50) {
+        can_tx_stuck_ms = 0;
+        can_reset();
+      }
+    } else {
+      can_tx_stuck_ms = 0;
+    }
   }
 }
 // Drain received CAN frames to the host. Called ONLY when CAN is open.
-// On ESP32-S3 native USB-CDC (TinyUSB, 64 B TX FIFO), calling Serial.write() back-to-back per frame
-// invokes tud_cdc_n_write_flush() on Core 1 concurrently with TinyUSB's usbd task on Core 0 and can
-// stall the IN endpoint under sustained bursts. Instead:
-//   1) Pace consecutive CAN USB writes to >=500 us (still 3 frames / 500 us = 6,000 fps > 500k wire max).
-//   2) Check availableForWrite() BEFORE popping twai_receive() so frames stay buffered in TWAI's
-//      64-frame ISR ring while USB drains rather than being dropped.
-//   3) Pack up to 3 EVT_CAN_RX frames (3 * 21 = 63 B <= 64 B USB bulk packet) into ONE Serial.write().
+// On ESP32-S3 native USB-CDC (TinyUSB, ARDUINO_USB_MODE=0, 64 B TX FIFO), concurrent full-duplex
+// Serial.write() from Core 1 + host CMD_CAN_TX OUT packets on Core 0 can deadlock the TinyUSB IN
+// endpoint under sustained live-car PT-CAN traffic (~700 fps). To eliminate that race:
+//   1) When CMD_CAN_FILTER is active (e.g. 0x6C1/0x07FF during bootloader, 0x680/0x07E0 during
+//      mfg_can_dump), non-matching car frames are drained & dropped immediately in RAM with ZERO
+//      USB-CDC TX activity — making live-car LOAD_BUF 100% half-duplex just like the bench!
+//   2) Pace consecutive USB CAN writes to >=1000 us and cap each write to <=42 B (2 frames, well
+//      below the 64 B TinyUSB bulk packet boundary; still 2,000 fps for full-bus Sniff).
 static void can_poll() {
+  if (can_filt_mask != 0 && !can_has_pending) {
+    twai_message_t rx;
+    while (twai_receive(&rx, 0) == ESP_OK) {
+      if (((uint16_t)rx.identifier & can_filt_mask) == (can_filt_id & can_filt_mask)) {
+        can_pending_rx = rx;
+        can_has_pending = true;
+        break;
+      }
+    }
+    if (!can_has_pending) return;  // no matching frames -> zero USB-CDC activity
+  }
+
 #if ARDUINO_USB_CDC_ON_BOOT
-  if ((uint32_t)(micros() - last_usb_tx_us) < 500) return;
+  // Hold off USB-CDC IN writes while host OUT bursts are actively arriving (<4 ms since last RX byte)
+  // so Core 1 never invokes tud_cdc_n_write_flush() concurrently with Core 0 handling DWC2 OUT packets.
+  if ((uint32_t)(micros() - last_usb_rx_us) < 4000) return;
+  if ((uint32_t)(micros() - last_usb_tx_us) < 1000) return;
 #endif
   int avail = Serial.availableForWrite();
   if (avail < 21) return;  // leave frames safely in TWAI's 64-frame RX queue until TX FIFO has room
-  int limit = (avail > 63) ? 63 : avail;
+  int limit = (avail > 42) ? 42 : avail;
 
-  uint8_t batch[64];
+  uint8_t batch[48];
   uint16_t batch_len = 0;
   twai_message_t rx;
-  while (batch_len + 21 <= limit && twai_receive(&rx, 0) == ESP_OK) {
+  while (batch_len + 21 <= limit) {
+    if (can_has_pending) {
+      rx = can_pending_rx;
+      can_has_pending = false;
+    } else {
+      bool got = false;
+      while (twai_receive(&rx, 0) == ESP_OK) {
+        if (can_filt_mask == 0 ||
+            (((uint16_t)rx.identifier & can_filt_mask) == (can_filt_id & can_filt_mask))) {
+          got = true;
+          break;
+        }
+      }
+      if (!got) break;
+    }
     uint8_t p[3 + 8 + 4]; uint16_t n = 0;
     p[n++] = rx.identifier & 0xFF; p[n++] = (rx.identifier >> 8) & 0xFF;
     uint8_t dlc = rx.data_length_code; if (dlc > 8) dlc = 8;
@@ -412,7 +477,13 @@ static void handle_cmd(uint8_t cmd, const uint8_t* p, uint16_t len) {
     case CMD_PING:          send_info(); break;
     case CMD_CAN_OPEN:      if (len >= 2) can_open(p[1]); break;  // p[0]=bitrate (ignored, 500k), p[1]=mode
     case CMD_CAN_CLOSE:     can_close(); break;
-    case CMD_CAN_FILTER:    /* accept-all in fw; host filters in software */ break;
+    case CMD_CAN_FILTER:
+      if (len >= 4) {
+        can_filt_id   = (uint16_t)p[0] | ((uint16_t)p[1] << 8);
+        can_filt_mask = (uint16_t)p[2] | ((uint16_t)p[3] << 8);
+        can_has_pending = false;
+      }
+      break;
     case CMD_CAN_TX:        if (len >= 3) can_tx(p[0] | (p[1] << 8), p[2], p + 3); break;
     case CMD_CAN_RESET:     can_reset(); break;
     case CMD_KLINE_OPEN:    if (len >= 4) kline_open((uint32_t)p[0] | (p[1]<<8) | (p[2]<<16) | ((uint32_t)p[3]<<24),
@@ -512,7 +583,12 @@ void setup() {
 }
 void loop() {
   esp_task_wdt_reset();                                        // feed the last-resort watchdog
-  while (Serial.available()) pc_feed((uint8_t)Serial.read());  // host commands
+  while (Serial.available()) {
+    pc_feed((uint8_t)Serial.read());                           // host commands
+#if ARDUINO_USB_CDC_ON_BOOT
+    last_usb_rx_us = micros();
+#endif
+  }
   if (can_up) { can_service(); can_poll(); }                   // GATED: zero TWAI work unless CAN is open
   kline_poll();                                                // K-line RX (no-op unless K-line is open)
 #ifdef RELAY_EE
