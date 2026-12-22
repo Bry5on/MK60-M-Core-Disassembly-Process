@@ -114,9 +114,12 @@ e46-mk60-tool sniff --ms 3000                             # List active CAN IDs 
 e46-mk60-tool can-monitor --wake --ms 5000                # Wake & decode MK60 CAN telemetry (Gauge.S)
 e46-mk60-tool can-stress --bursts 200 [--filter]          # Full-duplex live CAN + USB-CDC stress test (Gauge.S)
 
-# OEM manufacturing mode & reverse engineering
+# OEM manufacturing mode & reverse engineering (see examples/asm/ for ready-to-run routines)
 e46-mk60-tool mfg-can-dump --out dump.bin                 # Fast 500 kbps TouCAN dump via OEM mfg (Gauge.S)
-e46-mk60-tool mfg-exec-routine --asm-file probe.asm       # Upload & execute M-CORE assembly in RAM
+e46-mk60-tool mfg-exec-routine \
+  --asm-file bench/examples/asm/flash_discriminators.asm  # Upload & execute read-only EPEE/CIR probe
+e46-mk60-tool mfg-exec-routine \
+  --asm-file bench/examples/asm/flash_size_probe.asm      # Detect 256 / 384 / 512 KB flash + CMFR islands
 
 # Offline utilities (no hardware required)
 e46-mk60-tool fix-checksum --file patched.bin             # Verify/fix MK60 MISR-32 check words

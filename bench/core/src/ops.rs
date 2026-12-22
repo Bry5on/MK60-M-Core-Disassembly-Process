@@ -2000,7 +2000,7 @@ const MBOX_HDR: u32 = 0x18; // mailbox header: args 0x00-0x0F, STATUS/COUNT 0x10
 const MBOX_CAP: u8 = 255; // bytes per pass (single-byte COUNT); drained in multiple 0xA4 reads
 const MBOX_PASS_OK: u8 = 0x55; // PASS byte (MBOX+0x13) value the routine writes iff its window completed
                                // normally; any other value (incl. 0) = the routine aborted mid-window (fault)
-/// STATUS byte at MBOX+0x10 - the closed enum documented in work/asm/CONTRACT.md. `Ran` (0x55) is the only
+/// STATUS byte at MBOX+0x10 - the closed enum documented in `bench/examples/asm/CONTRACT.md`. `Ran` (0x55) is the only
 /// success; `from_byte` is fail-safe, mapping EVERY other wire value (including the pre-exec 0) to `NotRun`
 /// so a garbage STATUS is never read as success. (Distinct from the coincidentally-0x55 "stub ran" sentinel
 /// the mmio-probe / discovery stubs write to their own scratch.)
@@ -6559,6 +6559,33 @@ mod tests {
             let b_code = crate::masm::assemble(&b_src).unwrap_or_else(|e| panic!("{name} TouCAN B: {e}"));
             assert_eq!(b_code.len(), expected_len, "{name} TouCAN B length mismatch");
             assert_eq!(&b_code[b_code.len() - 2..], &[0x00, 0xCF]);
+        }
+    }
+
+    #[test]
+    fn example_asm_routines_assemble_and_fit() {
+        let prologue_len = mcore_build_u32(5, 6, super::MBOX_ADDR).len();
+        for (name, src) in [
+            ("flash_discriminators.asm", include_str!("../../examples/asm/flash_discriminators.asm")),
+            ("flash_size_probe.asm", include_str!("../../examples/asm/flash_size_probe.asm")),
+            ("dump_range.asm", include_str!("../../examples/asm/dump_range.asm")),
+            ("sweep.asm", include_str!("../../examples/asm/sweep.asm")),
+        ] {
+            let code = crate::masm::assemble(src)
+                .unwrap_or_else(|e| panic!("example {name} failed to assemble: {e}"));
+            assert!(code.len() >= 2, "example {name} assembled to empty code");
+            assert_eq!(
+                &code[code.len() - 2..],
+                &[0x00, 0xCF],
+                "example {name} must end in jmp r15 (00 CF)"
+            );
+            assert!(
+                code.len() + prologue_len <= 312,
+                "example {name} ({} B + {} B prologue = {} B) exceeds 820.3 312 B limit",
+                code.len(),
+                prologue_len,
+                code.len() + prologue_len
+            );
         }
     }
 

@@ -44,6 +44,106 @@ fn main() -> eframe::Result<()> {
     eframe::run_native("E46 MK60 Tool", opts, Box::new(|_cc| Ok(Box::<App>::default())))
 }
 
+/// Built-in example M-CORE RAM routines embedded from `bench/examples/asm/`.
+struct AsmExample {
+    label: &'static str,
+    loop_mode: bool,
+    sink: LoopSink,
+    args: &'static str,
+    source: &'static str,
+}
+
+const DEFAULT_EXEC_SCAFFOLD: &str = "\
+# ---- Mailbox address computed by host, stored in r5. ----
+# Contract: see bench/examples/asm/CONTRACT.md
+
+# ---- Save callee-saved r8..r15 (M-CORE ABI; preserves r0, r2, r8..r15) ----
+subi   r0, 32
+.hword 0x0078            # stm r8-r15, (r0)
+
+# ---- Elevate via the mfcr-ss4 gate and check for supervisor mode, retrying if necessary. ----
+movi   r14, 3            # Retry count
+elevate:
+mfcr   r1, ss4           # user fault -> vec-5 gate (0x10A1) -> EPSR.S set, stepped over; r1 := 1
+mfcr   r1, psr           # read PSR (supervisor now, if the gate fired)
+st.w   r1, (r5, 0x14)    # PSR -> MBOX+0x14 (top byte 0x80 => S=1 => elevated)
+btsti  r1, 0x1f          # C = PSR bit 31 (S)
+bt     elevated
+subi   r14, 1
+cmpnei r14, 0            # C = (tries remaining != 0)
+bt     elevate
+br     ret               # not elevated -> PSR reported, STATUS left 0, skip run
+
+# ---- Load range args (arg0=LO, arg1=HI) and derive the data buffer. arg2/arg3 unused. ----
+elevated:
+ld.w   r3, (r5, 0)       # arg0 (loop mode: cursor = LO)
+ld.w   r4, (r5, 4)       # arg1 (loop mode: HI, inclusive)
+mov    r6, r5            # dst = START = MBOX + 0x18 (data buffer base)
+addi   r6, 0x18
+mov    r11, r6           # end = END = START + 0x400 (1 KB data buffer ceiling)
+movi   r1, 1
+lsli   r1, 10
+addu   r11, r1
+
+# ---- Set up counters and status outputs. ----
+mov    r10, r5
+addi   r10, 16           # r10 = MBOX+0x10 (STATUS/COUNT; st.b disp max 15)
+movi   r8, 0             # n = 0
+bmaski r9, 8             # CAP = 255  (N=8 -> legal)
+movi   r12, 0x55
+st.b   r12, (r10, 0)     # STATUS = 0x55
+
+# ---- Main logic here. ----
+<Fill me in>
+
+# ---- Drop back to user mode, then return. ----
+drop:
+mfcr   r1, psr
+bclri  r1, 0x1f          # clear S (bit 31) -> USER
+mtcr   r1, psr
+ret:
+.hword 0x0068            # ldm r8-r15, (r0)
+addi   r0, 32
+jmp    r15";
+
+const ASM_EXAMPLES: &[AsmExample] = &[
+    AsmExample {
+        label: "Flash discriminators (EPEE + CIR)",
+        loop_mode: false,
+        sink: LoopSink::SaveBin,
+        args: "",
+        source: include_str!("../../examples/asm/flash_discriminators.asm"),
+    },
+    AsmExample {
+        label: "Flash size probe (256 / 384 / 512 KB)",
+        loop_mode: false,
+        sink: LoopSink::SaveBin,
+        args: "",
+        source: include_str!("../../examples/asm/flash_size_probe.asm"),
+    },
+    AsmExample {
+        label: "Dump range (loop, save .bin)",
+        loop_mode: true,
+        sink: LoopSink::SaveBin,
+        args: "0x00000000, 0x000000FF",
+        source: include_str!("../../examples/asm/dump_range.asm"),
+    },
+    AsmExample {
+        label: "Memory sweep (loop, addr = val)",
+        loop_mode: true,
+        sink: LoopSink::Sweep,
+        args: "0x00EFFA00, 0x00EFFA1E, 0x2, 0x0",
+        source: include_str!("../../examples/asm/sweep.asm"),
+    },
+    AsmExample {
+        label: "Blank scaffold (custom)",
+        loop_mode: false,
+        sink: LoopSink::SaveBin,
+        args: "",
+        source: DEFAULT_EXEC_SCAFFOLD,
+    },
+];
+
 /// Which action a worker is running, so the UI can update state when it finishes Ok.
 #[derive(Clone, Copy, PartialEq)]
 enum Action {
@@ -344,51 +444,7 @@ impl Default for App {
             // default routine = a mailbox routine scaffold. mfg exec (mailbox setup on) prepends `r5 = MBOX`,
             // so this runs with r5 = the mailbox: it elevates via the SS4 gate, loads the args, sets up the
             // STATUS/COUNT outputs, leaves the main logic as a `<Fill me in>` placeholder, then de-elevates.
-            exec_routine: "# ---- Mailbox address computed by host, stored in r5. ----\n\
-                           \n\
-                           # ---- Elevate via the mfcr-ss4 gate and check for supervisor mode, retrying if necessary. ----\n\
-                           movi   r14, 3            # Retry count\n\
-                           elevate:\n\
-                           mfcr   r1, ss4           # user fault -> vec-5 gate (0x10A1) -> EPSR.S set, stepped over; r1 := 1\n\
-                           mfcr   r1, psr           # read PSR (supervisor now, if the gate fired)\n\
-                           st.w   r1, (r5, 0x14)    # PSR -> MBOX+0x14 (top byte 0x80 => S=1 => elevated)\n\
-                           btsti  r1, 0x1f          # C = PSR bit 31 (S)\n\
-                           bt     elevated\n\
-                           subi   r14, 1\n\
-                           cmpnei r14, 0            # C = (tries remaining != 0)\n\
-                           bt     elevate\n\
-                           br     ret               # not elevated -> PSR reported, STATUS left 0, skip dump\n\
-                           \n\
-                           # ---- Load range args (arg0=LO, arg1=HI) and derive the data buffer. arg2/arg3 unused. ----\n\
-                           elevated:\n\
-                           ld.w   r3, (r5, 0)       # arg0 (loop mode: cursor = LO)\n\
-                           ld.w   r4, (r5, 4)       # arg1 (loop mode: HI, inclusive)\n\
-                           mov    r6, r5            # dst = START = MBOX + 0x18 (data buffer base)\n\
-                           addi   r6, 0x18\n\
-                           mov    r11, r6           # end = END = START + 0x400 (1 KB data buffer ceiling)\n\
-                           movi   r1, 1\n\
-                           lsli   r1, 10\n\
-                           addu   r11, r1\n\
-                           \n\
-                           # ---- Set up counters and status outputs. ----\n\
-                           mov    r10, r5\n\
-                           addi   r10, 16           # r10 = MBOX+0x10 (STATUS/COUNT; st.b disp max 15)\n\
-                           movi   r8, 0             # n = 0\n\
-                           bmaski r9, 8             # CAP = 255  (N=8 -> legal)\n\
-                           movi   r12, 0x55\n\
-                           st.b   r12, (r10, 0)     # STATUS = 0x55\n\
-                           \n\
-                           # ---- Main logic here. ----\n\
-                           <Fill me in>\n\
-                           \n\
-                           # ---- Drop back to user mode, then return. ----\n\
-                           drop:\n\
-                           mfcr   r1, psr\n\
-                           bclri  r1, 0x1f          # clear S (bit 31) -> USER\n\
-                           mtcr   r1, psr\n\
-                           ret:\n\
-                           jmp    r15"
-                .into(),
+            exec_routine: DEFAULT_EXEC_SCAFFOLD.into(),
             exec_no_mailbox: false,
             exec_verbose: false,
             exec_loop: false,
@@ -2847,7 +2903,28 @@ impl eframe::App for App {
                     });
                 }
             });
-            ui.label(egui::RichText::new("routine (M-CORE asm or hex bytes)").small().weak());
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new("routine (M-CORE asm or hex bytes)").small().weak());
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.add_enabled_ui(mfg_action_ok, |ui| {
+                        egui::ComboBox::from_id_salt("exec_example")
+                            .selected_text("Load example...")
+                            .show_ui(ui, |ui| {
+                                for ex in ASM_EXAMPLES {
+                                    if ui.selectable_label(false, ex.label).clicked() {
+                                        self.exec_routine = ex.source.to_string();
+                                        self.exec_loop = ex.loop_mode;
+                                        self.exec_loop_sink = ex.sink;
+                                        self.exec_args = ex.args.to_string();
+                                        self.exec_no_mailbox = false;
+                                    }
+                                }
+                            })
+                            .response
+                            .on_hover_text("Load a built-in read-only M-CORE routine from bench/examples/asm/ (also sets Loop/Data/Args to match).");
+                    });
+                });
+            });
             ui.add_enabled(mfg_action_ok, egui::TextEdit::multiline(&mut self.exec_routine)
                 .desired_rows(8)
                 .desired_width(f32::INFINITY)
