@@ -5250,6 +5250,7 @@ fn mfg_enter_cable(br: &mut Bridge, _first_delay: u64, sel: u8, auto_ign: bool, 
     if auto_ign {
         // Prime from the current line so an already-on key isn't read as a fresh edge.
         let mut last_high = br.modem_lines().map(|l| l.ignition()).unwrap_or(false);
+        sink(Event::Ign(last_high));
         sink(Event::IgnPrompt(if last_high {
             IgnPrompt::MfgTurnOff
         } else {
@@ -5291,6 +5292,9 @@ fn mfg_enter_cable(br: &mut Bridge, _first_delay: u64, sel: u8, auto_ign: bool, 
                     lines.cts as u8, lines.dsr as u8, lines.cd as u8, lines.ri as u8
                 )));
                 last_line_log = Instant::now();
+            }
+            if high != last_high {
+                sink(Event::Ign(high));
             }
             if !high && last_high {
                 sink(Event::IgnPrompt(IgnPrompt::MfgTurnOn));
@@ -5350,6 +5354,7 @@ fn mfg_enter_cable(br: &mut Bridge, _first_delay: u64, sel: u8, auto_ign: bool, 
             seqs += 1;
             if seq.iter().any(|&b| b == 0x6A || b == 0x69) {
                 // Caught inside the knock itself (rare) - the accept arrived before we could settle.
+                sink(Event::Ign(true));
                 sink(Event::IgnPrompt(IgnPrompt::Clear));
                 sink(Event::Log(format!("mfg cable entry: ACCEPTED after {seqs} sequence(s). Session live.")));
                 return Ok(Some(seq));
@@ -5362,6 +5367,7 @@ fn mfg_enter_cable(br: &mut Bridge, _first_delay: u64, sel: u8, auto_ign: bool, 
                     sink(Event::Log("  knock-ack 0x64 seen - selection already sent; going quiet to catch the accept (no more knock bytes).".into()));
                 }
                 if let Some(win) = cable_resolve_ack(br, &seq, sink) {
+                    sink(Event::Ign(true));
                     sink(Event::IgnPrompt(IgnPrompt::Clear));
                     sink(Event::Log(format!("mfg cable entry: ACCEPTED after {seqs} sequence(s), {acks} ack(s). Session live.")));
                     return Ok(Some(win));
@@ -5503,6 +5509,7 @@ fn mfg_enter_oncar(
     let mut adc_errs: u32 = 0;
     const MIN_OFF_DEBOUNCE: Duration = Duration::from_millis(100);
     const MAX_ADC_ERRS: u32 = 4;
+    sink(Event::Ign(last_high));
     sink(Event::IgnPrompt(if last_high {
         IgnPrompt::MfgTurnOff
     } else {
@@ -5548,6 +5555,9 @@ fn mfg_enter_oncar(
             }
         };
         let high = mv >= threshold_mv;
+        if high != last_high {
+            sink(Event::Ign(high));
+        }
         if last_log.elapsed() >= Duration::from_secs(2) {
             let hint = if high { "ignition ON - cycle OFF then ON" } else { "waiting for ignition ON" };
             sink(Event::Log(format!("  A5 = {:.1} V ({hint})", a5_volts(mv))));
@@ -5855,9 +5865,11 @@ pub(crate) fn mfg_enter(
         for attempt in 1..=attempts {
             if cancel_requested() {
                 br.relay_set(false).ok();
+                sink(Event::Ign(false));
                 return Ok(None);
             }
             if let Some(rx) = mfg_enter_once(br, off_ms, threshold_mv, first_delay, try_sel, baud, fmt)? {
+                sink(Event::Ign(true));
                 entered = Some(rx);
                 break;
             }
@@ -5869,6 +5881,7 @@ pub(crate) fn mfg_enter(
                 if let Some(rx_rbl) = crate::rbl::try_enter_mfg_via_rbl(
                     br, off_ms, threshold_mv, try_sel, baud, fmt, false, sink,
                 )? {
+                    sink(Event::Ign(true));
                     entered = Some(rx_rbl);
                     break;
                 }
@@ -5883,8 +5896,10 @@ pub(crate) fn mfg_enter(
         // Unstable at post_baud - drop KL15 cleanly before trying the next lower baud.
         br.kline_close().ok();
         br.relay_set(false).ok();
+        sink(Event::Ign(false));
     }
     br.relay_set(false).ok();
+    sink(Event::Ign(false));
     Ok(None)
 }
 
