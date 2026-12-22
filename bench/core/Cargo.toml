@@ -2,13 +2,15 @@
 name = "e46-mk60-tool-core"
 version = "0.1.0"
 edition = "2021"
-description = "Reusable E46 MK60 Tool logic — Gauge.S serial bridge, CCP dump, KWP arm, CRO/DTO probe. Shared by the CLI and GUI front ends."
+description = "Reusable E46 MK60 Tool logic — Gauge.S & K+DCAN serial bridge, KWP2000, CAN telemetry, OEM mfg, M-CORE assembler, Recovery Bootloader, and MISR fixer."
 
 [dependencies]
 serialport = "4"
 anyhow = "1"
-md-5 = "0.10"
-# CH341A USB programmer (direct 25LC040 read). Vendored libusb = no system libusb / brew needed.
+
+# macOS-only: drop the FTDI latency timer from 16 ms to 1 ms via a no-claim EP0 control transfer.
+# Vendored libusb = no Homebrew libusb needed on macOS, and Windows/Linux skip building C libusb entirely.
+[target.'cfg(target_os = "macos")'.dependencies]
 rusb = { version = "0.9", features = ["vendored"] }
 
 # Windows-only: read the FTDI VCP latency timer from the registry to warn when it isn't set to 1 ms (the

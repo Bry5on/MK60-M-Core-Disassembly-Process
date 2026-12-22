@@ -165,7 +165,7 @@ The setters write the RAM variables the control layer reads; the timeout handler
 | 0x43D | 8 | 0.0 → 3 | 0x1D3DC (0x1D12C) | gear through 0x1E02A, only when 0x40073F is 6 | 71 → 0x1DEC6 |
 | | | 0.3 → 1 | 0x1D39E (0x1D0DE) | bit 0 of 0x40074B when the type is 6, otherwise fault 0xC0002 | |
 | 0x235 | 4 | 0.4 → 2 | 0x1D19E (0x1CEF6) | only with variant byte 0x36: bit 2 of 0x400741 when the value is 3, timer 0x400793 | 71 → 0x1DEA0 |
-| 0x615 | 8 | 1.1 → 1 | 0x1D5FC (0x1D336) | with coded feature 3: bit 0 of 0x40072A, the CAN input of the second driver function (channel 1 of the mode logic); clears bit 7 of 0x40072D | 142 → 0x1DF50: sets that bit, fault 0xB0004 |
+| 0x615 | 8 | 1.1 → 1 | 0x1D5FC (0x1D336) | with coded feature 3: bit 0 of 0x40072A (clears bit 7 of 0x40072D). Note: on 818.3 the equivalent byte `0x400726` was later proven write-only; driver-mode channel 1 is a hardwired GPIO (see `e46_m3_mk60_can_map.md`) | 142 → 0x1DF50: sets that bit, fault 0xB0004 |
 | 0x613 | 8 | 0 → 16 | 0x1D5CE (0x1D314) | 0x400798 = value unless 0xFFFF (bit 7 of 0x4007A1 marks invalid) | 142 → 0x1DF2A: fault 0xB0004 |
 | 0x610 | 8 | whole frame | 0x1D562 (0x1D284) | the first frame after power-up is latched into 0x40079C..0x4007A0 (five bytes, the first compared on its high nibble only); later frames that differ set bit 0 of 0x4007A2. The latch is primed at init (0x1DFB0) from EEPROM block 6 through the synchronous read 0x1633C, so this is an identity check against a stored value | 28 → 0x1DEF0: re-arms the mailbox up to five times, then faults 0xB0004 and 0xB0002 |
 
@@ -211,7 +211,7 @@ The twelve vehicle-bus message records, the sensor-bus records, lists and signal
 
 - Message record bytes 8 and 9, and byte 5 flag bits other than 0x08.
 - The physical meaning and units of the 0x1F3 words 0x4009A0, 0x40096A, 0x40098E and of the six sensor-cluster words; the speed scaling of 0x1F0 and 0x153 (× 4 / 25 of the wheel-block speed) in km/h.
-- Whether 0x7FFC80 is a second CAN module or an alias of the first; the ZCP image's discovered MMIO pages do not include it.
+- *(Resolved Dec 2026: `0x7FFC80` is a true independent **TouCAN B** controller — sensor bus on E46, primary bus on single-CAN R50 `862.3`; see `docs/mk60-bootloader-design.md`.)*
 - The meaning of 0x400EE4..0x400EE7, 0x400954, 0x400959, 0x40095A and the other control-state bits reported in 0x153 byte 0 and 7; they are reported as found.
 - The tick period (10 ms assumed) and so the absolute timeouts.
 

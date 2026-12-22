@@ -1,11 +1,12 @@
 // Gauge.S MK60 Tool bridge - a DUMB USB<->CAN/K-line pass-through. ALL protocol logic (BMW-FAST
-// framing, seed/key, CCP, ISO-TP, the dump loop) lives on the PC host; the firmware only moves raw
-// bytes/frames and offers on-demand resets. The main loop does NO CAN/TWAI work unless CAN is open, so
-// a timing-sensitive half-duplex K-line transaction is never interleaved with TWAI servicing.
+// KWP2000, OEM mfg, Layer 1/2 Recovery Bootloader, dump/flash loops) lives on the PC host; the
+// firmware only moves raw bytes/frames, handles timing-critical KLINE_KNOCK + 12V relay brownout
+// protection, and offers on-demand resets. The main loop does NO CAN/TWAI work unless CAN is open,
+// so a timing-sensitive half-duplex K-line transaction is never interleaved with TWAI servicing.
 //
 //   PC link : Serial  (UART0 FTDI on V4, native USB-CDC on V5) @ 921600
-//   K-line  : Serial2 (SERIAL_KLINE_RX/TX) @ 9600 8E1 -> transceiver -> MK60 pin 2
-//   CAN     : TWAI    (CAN_RX/CAN_TX) @ 500k           -> transceiver -> MK60 11/15
+//   K-line  : Serial2 (SERIAL_KLINE_RX/TX) @ host-selected baud & format (8E1 KWP, 8N1 mfg/RBL)
+//   CAN     : TWAI    (CAN_RX/CAN_TX) @ 500k -> transceiver -> MK60 11/15
 #include <Arduino.h>
 #include "driver/twai.h"
 #include "driver/uart.h"          // uart_flush_input() - hardware RX-FIFO reset for the K-line UART
@@ -52,7 +53,7 @@ static uint16_t encode_frame(uint8_t* dst, uint8_t cmd, const uint8_t* p, uint16
 
 // `droppable`: true ONLY for advisory/broadcast events (EVT_CAN_STATE, EVT_CAN_RX) - drop if the
 // TX FIFO doesn't have room right now so a flood can never block loop().
-// false for replies the host blocks on (EVT_INFO, EVT_KLINE_RX, EVT_SPI_RX, EVT_ERROR): send in
+// false for replies the host blocks on (EVT_INFO, EVT_KLINE_RX, EVT_ADC, EVT_ERROR): send in
 // <=64-byte chunks (ESP32-S3 TinyUSB TX FIFO is 64 B, so waiting for >64 B would always time out)
 // with a bounded 500 ms wait per chunk. If USB-CDC stays permanently stalled while the host is
 // actively sending commands, self-heal via esp_restart() instead of wedging until physical replug.
@@ -113,7 +114,7 @@ static void send_info() {
 // The one auto-recovery the firmware runs (see can_service): when the module drops off the bus mid-probe
 // the TWAI goes bus-off; instead of letting the error path starve loop() until the 8s watchdog reboots, we
 // initiate recovery and suppress TX until the bus returns, and tell the host via EVT_CAN_STATE. This is
-// hardware hygiene, not protocol logic - all BMW/CCP/ISO-TP decisions still live on the host.
+// hardware hygiene, not protocol logic - all KWP/mfg/bootloader decisions still live on the host.
 static bool     can_up = false;
 static bool     can_busoff = false;  // true between bus-off and recovery complete: TX suppressed
 static uint8_t  can_mode = 0;        // remembered for CMD_CAN_RESET (0=normal, 1=listen-only)
@@ -205,8 +206,8 @@ static void can_service() {
   uint32_t alerts = 0;
   if (twai_read_alerts(&alerts, 0) == ESP_OK) {
     // EVT_CAN_STATE is DROPPABLE (true): it is an advisory notice, and during a bus-off thrash with the CDC
-    // congested a non-droppable send would spin up to 500 ms per event and starve the loop (the wedge seen
-    // on the CCP sweep). The local can_busoff flag below still gates TX immediately regardless of delivery.
+    // congested a non-droppable send would spin up to 500 ms per event and starve the loop.
+    // The local can_busoff flag below still gates TX immediately regardless of delivery.
     if (alerts & TWAI_ALERT_BUS_OFF) {
       can_busoff = true;
       can_tx_stuck_ms = 0;
@@ -323,7 +324,7 @@ static uint32_t kl_fmt_from_code(uint8_t c) {
 // Full (re)install of the K-line UART: tear down any existing Serial2, HARD-reset the peripheral,
 // (re)install with a larger RX ring, reset the RX FIFO. Clears a desynced RX (leading-byte mis-sampling
 // observed as the `B8 29 F1 ...` echo read back as `60 95 16 ...`) that a driver-only end()+begin() can't.
-// Wire format fixed at 8E1 (KLINE_SERIAL_FORMAT) - the confirmed E46 MK60 DS2 format.
+// Uses the active `kl_baud` and `kl_fmt` (default 8E1, host-selectable 8N1/8O1 via CMD_KLINE_OPEN).
 static void kline_reinit() {
   if (kl_up) Serial2.end();
   periph_module_reset(PERIPH_UART2_MODULE);
@@ -336,20 +337,6 @@ static void kline_open(uint32_t baud, uint32_t fmt) {
   kl_baud = baud;
   kl_fmt = fmt;
   kline_reinit();  // also the host-reconnect recovery path (re-sent CMD_KLINE_OPEN fully re-inits)
-}
-// ISO-14230 fast-init wake-up: detach the UART from the TX pin, bit-bang LOW 25 ms / HIGH 25 ms, then
-// hand the pin back to the UART ready for the host's StartCommunication. Bounded ~50 ms, on-demand.
-static void kline_fastinit() {
-  if (kl_up) Serial2.end();
-  pinMode(SERIAL_KLINE_TX, OUTPUT);
-  digitalWrite(SERIAL_KLINE_TX, LOW);
-  delay(25);                                     // TiniL
-  digitalWrite(SERIAL_KLINE_TX, HIGH);
-  delay(25);                                     // TiniH
-  Serial2.setRxBufferSize(1024);
-  Serial2.begin(kl_baud, kl_fmt, SERIAL_KLINE_RX, SERIAL_KLINE_TX);
-  uart_flush_input((uart_port_t)KLINE_UART_NUM);
-  kl_up = true;
 }
 // CMD_KLINE_KNOCK: run the mfg_test_cycle knock `@ 01 02 <sel>` with PRECISE on-device timing. The host
 // can't hit the module's ~1-tick selection read-slot over USB (latency + OS-scheduler jitter, worst on
@@ -389,56 +376,6 @@ static void kline_poll() {
   while (kl_up && Serial2.available() && n < sizeof(p)) p[n++] = (uint8_t)Serial2.read();
   if (n) send_frame(EVT_KLINE_RX, p, n, false);  // K-line reply the host waits on - deliver reliably
 }
-
-// ---------- raw SPI master (bit-bang) - 25LC040 config-EEPROM read/write ----------
-// DUMB relay: the firmware knows NOTHING about the 25LC040 command set. It only clocks whatever bytes the
-// host hands it out on MOSI (MSB-first, SPI mode 0: SCK idles LOW, data sampled on the rising edge) while
-// sampling MISO per bit, framed by one CS low..high pulse per CMD_SPI_XFER. The host builds every opcode /
-// address / data byte and handles the A8-in-opcode addressing, page boundaries and WIP polling. Only built
-// on boards that define the SPI pins (V5, PCB_VER > 40); V4 has no such header.
-#ifdef SPI_SCK
-static bool spi_up = false;
-static uint8_t spi_half_us = 1;  // microseconds per half clock (~500 kHz by default; conservative)
-
-static void spi_open(uint8_t half_us) {
-  spi_half_us = half_us ? half_us : 1;
-  pinMode(SPI_CS, OUTPUT);
-  digitalWrite(SPI_CS, HIGH);     // CS idle high - host frames CS per transaction
-  pinMode(SPI_SCK, OUTPUT);
-  digitalWrite(SPI_SCK, LOW);     // mode 0: clock idles low
-  pinMode(SPI_MOSI, OUTPUT);
-  digitalWrite(SPI_MOSI, LOW);
-  pinMode(SPI_MISO, INPUT);
-  spi_up = true;
-}
-
-// Clock one byte out/in, MSB-first, SPI mode 0. MOSI is set while SCK is low; the slave samples it on the
-// rising edge, and the master samples MISO on that same rising edge.
-static uint8_t spi_byte(uint8_t out) {
-  uint8_t in = 0;
-  for (int b = 7; b >= 0; b--) {
-    digitalWrite(SPI_MOSI, (out >> b) & 1);
-    delayMicroseconds(spi_half_us);
-    digitalWrite(SPI_SCK, HIGH);                 // rising edge: slave samples MOSI, master samples MISO
-    in = (uint8_t)((in << 1) | (digitalRead(SPI_MISO) & 1));
-    delayMicroseconds(spi_half_us);
-    digitalWrite(SPI_SCK, LOW);                  // falling edge
-  }
-  return in;
-}
-
-// One full CS-framed transaction. Transforms the buffer IN PLACE (rx replaces each tx byte) and returns it
-// via EVT_SPI_RX, so no second large buffer is needed.
-static void spi_xfer(uint8_t* buf, uint16_t len) {
-  if (!spi_up) { uint8_t e[1] = { 0x30 }; send_frame(EVT_ERROR, e, 1, false); return; }
-  digitalWrite(SPI_CS, LOW);
-  delayMicroseconds(spi_half_us);
-  for (uint16_t i = 0; i < len; i++) buf[i] = spi_byte(buf[i]);
-  delayMicroseconds(spi_half_us);
-  digitalWrite(SPI_CS, HIGH);
-  send_frame(EVT_SPI_RX, buf, len, false);       // reply the host waits on - deliver reliably
-}
-#endif // SPI_SCK
 
 #ifdef RELAY_EE
 // ---------- relay + ignition/supply sense ----------
@@ -502,17 +439,8 @@ static void handle_cmd(uint8_t cmd, const uint8_t* p, uint16_t len) {
         Serial2.write(p, len);
       }
       break;
-    case CMD_KLINE_CFG:     /* reserved: inter-byte timing / echo-suppress */ break;
     case CMD_KLINE_RESET:   if (kl_up) kline_reinit(); break;  // host-triggered UART recovery (no replug)
-    case CMD_KLINE_FASTINIT: kline_fastinit(); break;          // ISO-14230 fast-init wake-up (boot knock)
     case CMD_KLINE_KNOCK:   if (len >= 1 && kl_up) kline_knock(p[0], len >= 2 ? p[1] : 0, len >= 3 ? p[2] : 0); break;
-#ifdef SPI_SCK
-    case CMD_SPI_OPEN:      spi_open(len ? p[0] : 0); break;   // [half_us u8 optional]
-    case CMD_SPI_XFER:      if (len) spi_xfer((uint8_t*)p, len); break;  // p aliases rxbuf (writable)
-#else
-    case CMD_SPI_OPEN:
-    case CMD_SPI_XFER:      { uint8_t e[1] = { 0x31 }; send_frame(EVT_ERROR, e, 1, false); } break;  // no SPI header on this board
-#endif
 #ifdef RELAY_EE
     case CMD_RELAY_SET:     if (len >= 1) relay_set(p[0] != 0); break;                        // 1=relay ON (sink IN)
     case CMD_ADC_READ: {    uint16_t mv = a5_line_mv();                                       // actual line mV at A5

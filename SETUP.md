@@ -48,8 +48,8 @@ Override `JAVA_HOME` if yours differs (`/usr/libexec/java_home -V` lists install
 
 ## 3. Python 3
 
-Any Python 3 (stdlib only — no pip packages). Used by `parse_0pa.py`, `find_boundary.py`, and
-`port_symbols.py`.
+Any Python 3 (stdlib only — no pip packages). Used by `parse_0pa.py`, `bin2hex.py`, `find_boundary.py`,
+`port_symbols.py`, `fuzzy_port.py`, and `check_word_verify.py`.
 
 ## 4. Build the patched M·CORE SLEIGH  ← the important one
 

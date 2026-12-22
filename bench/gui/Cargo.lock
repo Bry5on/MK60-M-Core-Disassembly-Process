@@ -1037,7 +1037,6 @@ name = "e46-mk60-tool-core"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "md-5 0.10.6",
  "rusb",
  "serialport",
  "winreg",

@@ -2,7 +2,7 @@
 
 Cross-platform CLI and desktop GUI for dumping, flashing, diagnosing, and installing/managing the
 **MK60 Recovery Bootloader** on BMW E46 / R50 Motorola M-CORE MK60 ABS/DSC modules — over either a
-**Gauge.S** ESP32 bridge (K-line + 500 kbps CAN + bench KL15 relay + A5 ignition sense + SPI EEPROM)
+**Gauge.S** ESP32 bridge (K-line + 500 kbps CAN + bench KL15 relay + A5 ignition sense)
 or a generic **`$20` FTDI K+DCAN cable** (K-line only, works on-car and on the bench).
 
 For the full hardware ground truth, two-layer bootloader architecture, wire protocol, and safety
@@ -11,7 +11,7 @@ invariants, see [`docs/mk60-bootloader-design.md`](../docs/mk60-bootloader-desig
 ```text
 bench/
   protocol.md     serial bridge contract (PC <-> Gauge.S)
-  firmware/       PlatformIO — dumb ESP32 bridge (CAN, K-line, relay/ADC, SPI)
+  firmware/       PlatformIO — dumb ESP32 bridge (CAN, K-line, relay/ADC)
   core/           Rust lib (e46-mk60-tool-core) — bridge, KWP2000, CAN telemetry, OEM mfg,
                   M-CORE assembler (masm), Layer 1 SBL, Layer 2 Recovery Bootloader, MISR fixer
   flash/          espflash helper for backing up / flashing Gauge.S firmware
@@ -60,7 +60,7 @@ set from one source:
 ## GUI Overview
 
 **Main pane:**
-1. **`CONNECTION`** — Interface selector (`Gauge.S` or `K+DCAN`), serial port selector, Connect/Disconnect.
+1. **`CONNECTION`** — Interface selector (`Gauge.S` or `K+DCAN`), serial port selector, `Ping`.
 2. **`DUMP`** — `Dump Binary` (Layer 2-first, automatic fallback to OEM mfg mode on stock modules;
    optional `Fast dump over CAN` on Gauge.S).
 3. **`FLASH`** — `Install/Update Bootloader` (backs up full stock flash + all CMFR shadow rows to
@@ -80,12 +80,11 @@ set from one source:
 3. **`RELAY / IGNITION`** — Global ignition-mode toggle (`Manual` | `Relay` on Gauge.S, defaulting
    to `Manual` with a top-bar `[Relay]` badge when active; `Auto-Respond to Ignition` | `Manual` on
    K+DCAN), plus Gauge.S relay and A5 ADC controls.
-4. **`KWP`** — `Ident` (`1A 94`), `Read DTCs` (`18 02 FF FF`), `Clear DTCs` (`14 FF 00`), raw KWP.
-5. **`CAN`** *(Gauge.S only)* — `Sniff`, `Wake`, `CAN Monitor` (auto-opens the right-hand monitor
-   drawer).
-6. **`NVM`** — `Dump NVM` (`0x000..0x1FF` via KWP `0x23`), `Restore NVM` (`0x3D`), VIN read/write.
+4. **`KWP`** — Raw KWP2000 hex input + `Send KWP` (e.g. `1A 94` ident, `18 02 FF FF` Read DTCs, `14 FF 00` Clear DTCs).
+5. **`CAN`** *(Gauge.S only)* — `Sniff` and `Wake + sniff + decode` (auto-opens the right-hand `CAN MONITOR` drawer).
+6. **`NVM`** — `Dump NVM (0x23)` (`0x000..0x1FF`) and `Restore NVM from file` (`0x3D`, configurable base address).
 7. **`GAUGE.S FIRMWARE`** *(Gauge.S only)* — Backup / Flash / Restore ESP32 dongle firmware.
-8. **`MFG EXEC`** — Run custom M-CORE routines (`--asm` / `--asm-file`), loop dumps, raw mfg frames.
+8. **`MFG EXEC`** — Run custom M-CORE assembly or raw hex routines (single-shot or Loop mode with Save/Sweep/None sink).
 
 ---
 
@@ -118,8 +117,6 @@ e46-mk60-tool can-stress --bursts 200 [--filter]          # Full-duplex live CAN
 # OEM manufacturing mode & reverse engineering
 e46-mk60-tool mfg-can-dump --out dump.bin                 # Fast 500 kbps TouCAN dump via OEM mfg (Gauge.S)
 e46-mk60-tool mfg-exec-routine --asm-file probe.asm       # Upload & execute M-CORE assembly in RAM
-e46-mk60-tool mfg-mmio-read --addr 0x00EFFA00             # Isolated single MMIO read
-e46-mk60-tool mfg-mmio-sweep --start 0xEFFA00 --end 0xEFFB40 --step 4
 
 # Offline utilities (no hardware required)
 e46-mk60-tool fix-checksum --file patched.bin             # Verify/fix MK60 MISR-32 check words
@@ -132,8 +129,8 @@ e46-mk60-tool masm --asm "movi r2, 0x55; jmp r15"         # Assemble M-CORE inst
 
 Two ESP32 board families, selected at build time:
 - **V4** — classic ESP32 (external FTDI on UART0; manual BOOT/RST for upload).
-- **V5 / V5.1** — ESP32-S3 (native USB-CDC on USB-C; auto-resets into download mode; supports
-  relay EE/GPIO3, A5/GPIO1 ignition sense, 12V input monitor, and bit-bang SPI EEPROM).
+- **V5 / V5.1** — ESP32-S3 (native USB-CDC on USB-C; hold BOOT + tap RST to enter download mode;
+  supports relay EE/GPIO3, A5/GPIO1 ignition sense, and 12 V input monitor).
 
 ```bash
 cd bench/firmware

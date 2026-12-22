@@ -1,6 +1,6 @@
 # nonm_mk60_image Analysis
 
-2026-11-16 · Claude Doc: https://claude.ai/artifact/GDFEZgPfd85xvDaucA7vJn
+2026-11-16
 
 `images/non_m_mk60_full_dump.bin` is a genuine Continental Teves MK60 firmware, an earlier generation of the same code base as the E9x MK60E5 images on a smaller chip, not a different family. The lineage shows in the factory K-line protocol, the valve and pump drivers and the wheel and yaw control vocabulary, all of which match the M3 image function by function; the distance shows in the size, the peripheral map, the flat single program with no loader, and the absence of CCP. Project: `projects/820.3_E46_non_m_mk60` (program `non_m_mk60_full_dump.cpu.hex`), recovered with the pipeline at commit 112614f.
 
@@ -78,7 +78,7 @@ The E46 image runs the manufacturing protocol documented in `mfg_test_cycle.md` 
 | State 5 wait | counter > 40 | same |
 | Reduced test-mode task | 10 ms body 0x17F42 switches to 0x17FCA when `ecu_mode_ge(3)` | same |
 
-The divisor ratio is the one hardware tell: the baud set is the same and only the SCI clock differs, so the default is still about 4800 or about 9600 baud under the two clock readings in `mfg_test_cycle.md`.
+The divisor ratio is the one hardware tell: `f_sys = 28 MHz`, giving `28,000,000 / (32 × 182) ≈ 4,808 Bd` default knock baud (settled in `e46_mk60_clock_touscan_nvm.md`).
 
 **How the window re-arms: a software re-boot at ignition-on.** The session start (0x1AC84) is called only from the application initialisation 0x16BCE, and the window counter 0x4005BC is only ever incremented. What makes the window recur is the 10 ms body: every tick it tests a restart-request bit (bit 0 of 0x4005BE, helper 0x16D08) and, when set, zeroes RAM 0x400300..0x401800 (0x166DA) and re-runs the whole initialisation through 0x166F0, which arms the protocol, refills the stack with 0xA5A5 and parks in `br .` at 0x16720. That loop is the normal idle loop: the cold boot (reset vector 0x14DE0, then 0x14E70 and 0x15CDC) ends in an identical one, the image has no `wait`, `doze` or `stop` instruction, and all work runs from the timer interrupt 0x17B5C, whose phase 0 calls the scheduler and the 10 ms body. So after the restart the tick, the counter and the state machine are live, and the restart is a re-boot that skips the reset vector. The 4 KB `0xA5A5` file from the first dump attempt was a snapshot of that refilled stack.
 
@@ -164,8 +164,8 @@ None of the M3's CCP routines (`ccp_command_dispatch`, `ccp_dto_0x798_build`, `c
 
 ## Open questions
 
-- [ ] Which bus it speaks: find the CAN receive dispatch and read the identifiers it filters; an E46 unit should show the PT-CAN set 0x153, 0x1F0, 0x316, 0x329, 0x545.
-- [ ] Which diagnostic protocol the K-line carries: an E46 unit should speak DS2 with an XOR checksum rather than KWP; the UART driver and the `mfg_*` entry points are already named and are the place to start.
+- [x] Which bus it speaks: settled in `zcp_can_frames.md` and `e46_m3_mk60_can_map.md` (TouCAN A `0xFFFC80` vehicle bus + TouCAN B `0x7FFC80` sensor bus, both 500 kbps; `0x545` is not received by the MK60).
+- [x] Which diagnostic protocol the K-line carries: BMW-FAST **KWP2000** at 9600 8E1 with XOR checksum (settled on the bench; not DS2).
 - [ ] Part number and variant: no identification block was found; the calibration tail at 0x3CF6F is the next place to look.
 - [x] Whether the factory knock window, timing and 8N1 configuration documented for the E5 hold here: they do, with the differences listed in the factory-protocol section; the window re-arms at every KL15 rising edge through a software re-boot.
 - [ ] The polarity of bit 7 of 0x40063B rests on the E5 cross-reference and the bench behaviour; a direct read of the ASIC status layout would close it.

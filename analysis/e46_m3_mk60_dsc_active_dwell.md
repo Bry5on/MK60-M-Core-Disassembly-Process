@@ -33,7 +33,7 @@ The bit therefore means **"AYC yaw controller (OS or US) active, or the torque-p
 
 | Item | Address / value | Conf |
 |---|---|---|
-| Error compared | `yaw_os_err_ctrl` `0x400936` | [I] identity, [C] use |
+| Error compared | `yaw_os_error_abs` `0x400936` (resolved `[C]` in `e46_m3_mk60_818_3_dsc_walkthrough.md`) | [C] |
 | Entry bar | `yaw_os_bar` `0x40042A`; set A `0x3D170` = 1396 (4.00 °/s), set B `0x3D172` = 2792 (8.00 °/s), speed-tapered | [C] |
 | Hold bar (hysteresis) | `yaw_os_hold_bar` `0x40042E` (previously labelled `yaw_us_bar`); set A `0x3D174` = 698 (2.00 °/s), set B `0x3D176` = 2094 (6.00 °/s), same taper | [C] |
 | On/off counter | `ayc_os_onoff_counter` `0x400458` (signed byte) | [C] |
@@ -78,7 +78,7 @@ Method: the same offline `r_ref` (dataset 10, non-ZCP), mode-1 bar and hold = 0.
 
 ## Still open
 
-- Exact identity of `0x400936`, `0x400954`, `0x400938`, `0x400344` and the TCS inputs `0x400EBA` / `0x400EC4` / `0x400EE4` **[?]**.
+- Exact identity of `0x400954`, `0x400344`, and the TCS inputs `0x400EBA` / `0x400EC4` / `0x400EE4` **[?]** (`0x400936` `yaw_os_error_abs` and `0x400938` `yaw_err_rate` were later confirmed `[C]` in `e46_m3_mk60_818_3_dsc_walkthrough.md`).
 - Whether `yaw_ctrl_alt_brake_hold` (`0x12438`) can hold `0x400932` bit 0 past the AYC release (task order) **[?]**.
 - Hardware tick of the yaw task: assumed 10 ms, consistent with the log **[I]**.
 

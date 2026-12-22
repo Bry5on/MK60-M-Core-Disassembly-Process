@@ -1,8 +1,8 @@
 # Workspace for the E46 MK60 Tool.
-#   core/  — e46-mk60-tool-core: reusable bridge/CCP/KWP/probe logic (lib)
-#   host/  — e46-mk60-tool: CLI front end (bin), depends on core
-# gui/ is kept out of the workspace for now (heavy egui deps, its own lock); it will
-# depend on core once the bus flows are validated and we wire it to real calls.
+#   core/  — e46-mk60-tool-core: reusable bridge, KWP2000, CAN, OEM mfg, masm, SBL/RBL, MISR (lib)
+#   flash/ — e46-mk60-tool-flash: espflash helper for Gauge.S firmware backup/flash (lib)
+#   host/  — e46-mk60-tool: CLI front end (bin), depends on core + flash
+# gui/ has its own Cargo.lock (heavy egui deps) and depends on core + flash via path deps.
 [workspace]
 resolver = "2"
 members = ["core", "flash", "host"]

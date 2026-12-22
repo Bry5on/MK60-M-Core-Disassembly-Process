@@ -2,7 +2,7 @@
 name = "e46-mk60-tool"
 version = "0.1.0"
 edition = "2021"
-description = "E46 MK60 Tool — arms the CCP slave over K-line and dumps memory over CAN, through a Gauge.S USB bridge"
+description = "E46 MK60 Tool CLI — dump, flash, diagnose, and manage the MK60 Recovery Bootloader over Gauge.S or K+DCAN"
 
 [dependencies]
 e46-mk60-tool-core = { path = "../core" }

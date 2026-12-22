@@ -1,13 +1,12 @@
-//! E46 MK60 Tool (CLI front end). Drives a Gauge.S USB bridge: arm the CCP slave over
-//! K-line, then probe/dump over CAN. All transport/protocol logic lives in `e46-mk60-tool-core`;
-//! this crate is just argument parsing and command orchestration.
+//! E46 MK60 Tool (CLI front end). Drives a Gauge.S USB bridge or K+DCAN cable for dumping,
+//! flashing, diagnosing, and managing the MK60 Recovery Bootloader. All transport/protocol logic
+//! lives in `e46-mk60-tool-core`; this crate is argument parsing and command orchestration.
 
 use anyhow::Result;
 use clap::{Parser, Subcommand, ValueEnum};
 use e46_mk60_tool_core::bridge::{Bridge, LinkKind};
 use e46_mk60_tool_core::ops::{self, Event};
 use e46_mk60_tool_core::rbl;
-use e46_mk60_tool_core::sbl;
 use e46_mk60_tool_flash as flash;
 use std::io::{IsTerminal, Write};
 use std::time::Duration;
@@ -15,9 +14,9 @@ use std::time::Duration;
 /// Which physical link drives the K-line.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, ValueEnum)]
 enum Link {
-    /// Gauge.S ESP32 dongle (full feature set: relay, ADC, CAN, SPI)
+    /// Gauge.S ESP32 dongle (full feature set: relay, ADC, CAN, K-line)
     Gauges,
-    /// Generic K+DCAN FTDI cable (K-line only; no relay/ADC/CAN/SPI)
+    /// Generic K+DCAN FTDI cable (K-line only; no relay/ADC/CAN)
     Kdcan,
 }
 
@@ -111,7 +110,7 @@ enum Cmd {
         #[arg(long, value_parser = parse_hex16, default_value = "0x000")]
         base: u16,
     },
-    /// Dump raw NVM 0x000..0x1FF (0x23) to bench/dumps and print the hex, for cross-unit diffs.
+    /// Dump raw NVM 0x000..0x1FF (0x23) to ~/.e46-mk60-tool/dumps (or bench/dumps in dev builds) and print the hex.
     DumpNvm,
     /// Read or set the 817.3 Custom Mode EEPROM record at 0x174..0x177 (Block 13) over KWP 0x23/0x3D.
     /// Modes: 0=Off (Stock), 1=M-Track Memory, 2=DSC+M-Track Memory, 3=Sport-Triggered M-Track.
@@ -127,34 +126,9 @@ enum Cmd {
     /// Relay (EE MOSFET) OFF (FW >= 0x0012).
     #[command(name = "relay-off")]
     RelayOff,
-    /// Read the A5 ignition-feedback once: prints pin mV + the line voltage (FW >= 0x0012).
+    /// Read the A5 ignition-feedback once: prints line mV / voltage (FW >= 0x0012; line mV since 0x0014).
     #[command(name = "adc-read")]
     AdcRead,
-    /// mfg mmio-read: read ONE MMIO/register address via an uploaded exec stub (word by default; --byte for a
-    /// byte). One address per run so a faulting/hanging probe is isolated. Use to hunt the non-M flash
-    /// controller (not in the app image) and to check peripherals (0xFF8032 = 0x00D8). Read-only; a hang
-    /// needs a KL30 power cycle.
-    #[command(name = "mfg-mmio-read")]
-    MfgMmioRead {
-        /// MMIO address to read (hex).
-        #[arg(long, value_parser = parse_hex32)]
-        addr: u32,
-        /// Access width in bytes: 1, 2 (halfword, default - non-M peripherals are 16-bit), or 4 (word).
-        #[arg(long, default_value_t = 2)]
-        width: u8,
-        #[arg(long, default_value_t = 500)]
-        off_ms: u64,
-        #[arg(long, default_value_t = 10000)]
-        threshold_mv: u16,
-        #[arg(long, default_value_t = 40)]
-        first_delay: u64,
-        #[arg(long, default_value_t = 4)]
-        attempts: u64,
-        /// Keep the mfg session live and reuse it (skip the ignition knock when a session is already up).
-        /// Pays off across ops in one process / the GUI; end it with `mfg-end-session`.
-        #[arg(long)]
-        keep_alive: bool,
-    },
     /// mfg end-session: close the K-line and drop KL15/the relay to power the module down after a keep-alive
     /// run.
     #[command(name = "mfg-end-session")]
@@ -181,36 +155,6 @@ enum Cmd {
         /// Keep the mfg session live for reuse (skip the next knock); power down with `mfg-end-session`.
         #[arg(long)]
         keep_alive: bool,
-    },
-    /// mfg mmio-sweep: read a RANGE of MMIO addresses (--start..=--end, stride --step) as --width reads in
-    /// ONE reused session - one ignition knock for the whole range. One compact line per address + a mapped
-    /// summary. Stops on a hang (KL30 to recover, resume from the next address). Hunts the flash controller.
-    #[command(name = "mfg-mmio-sweep")]
-    MfgMmioSweep {
-        /// First address (hex, inclusive).
-        #[arg(long, value_parser = parse_hex32)]
-        start: u32,
-        /// Last address (hex, inclusive).
-        #[arg(long, value_parser = parse_hex32)]
-        end: u32,
-        /// Address stride (hex). 0 (default) uses the access width.
-        #[arg(long, default_value_t = 0, value_parser = parse_hex32)]
-        step: u32,
-        /// Access width in bytes: 1, 2 (halfword, default - non-M peripherals are 16-bit), or 4 (word).
-        #[arg(long, default_value_t = 2)]
-        width: u8,
-        /// Fast mode: one 0xA4 'U' byte read per address (no exec stub) - far quicker, but byte-width only
-        /// (forces --width 1) and an unreadable address just advances instead of hard-stopping.
-        #[arg(long, default_value_t = false)]
-        fast: bool,
-        #[arg(long, default_value_t = 500)]
-        off_ms: u64,
-        #[arg(long, default_value_t = 10000)]
-        threshold_mv: u16,
-        #[arg(long, default_value_t = 40)]
-        first_delay: u64,
-        #[arg(long, default_value_t = 4)]
-        attempts: u64,
     },
     /// mfg dump: stream 0xA4 'U' reads from --addr for --len bytes into --out (.bin), in one persistent mfg
     /// session (re-entering on any drop). The firmware dump over the OBD K-line.
@@ -358,38 +302,6 @@ enum Cmd {
         #[arg(long)]
         keep_alive: bool,
     },
-    /// Phase 2 read-only SBL diagnostic: bootstrap Stage 1+2 SRAM SBL, verify Safety ASIC liveness
-    /// (PING x 2), read Block 0 CRC32, CHECK_FF second-to-last block, and 512 B LOAD_BUF roundtrip.
-    #[command(name = "sbl-ping")]
-    SblPing {
-        /// Force K-line-only transport (skip CAN_PROBE upgrade).
-        #[arg(long)]
-        kline_only: bool,
-        #[arg(long, default_value_t = 500)]
-        off_ms: u64,
-        #[arg(long, default_value_t = 10000)]
-        threshold_mv: u16,
-        #[arg(long, default_value_t = 40)]
-        first_delay: u64,
-        #[arg(long, default_value_t = 4)]
-        attempts: u64,
-    },
-    /// Phase 2 full 32 KB block write + verify + erase stress test on the empty second-to-last block
-    /// (aborts if not 100% 0xFF/0x0001; erases cleanly back to 0xFF when done).
-    #[command(name = "sbl-block-test")]
-    SblBlockTest {
-        /// Force K-line-only transport (skip CAN_PROBE upgrade).
-        #[arg(long)]
-        kline_only: bool,
-        #[arg(long, default_value_t = 500)]
-        off_ms: u64,
-        #[arg(long, default_value_t = 10000)]
-        threshold_mv: u16,
-        #[arg(long, default_value_t = 40)]
-        first_delay: u64,
-        #[arg(long, default_value_t = 4)]
-        attempts: u64,
-    },
     /// Layer 2-first Dump Binary (exact same code path as the GUI "Dump Binary" button):
     /// probes for an installed Recovery Bootloader first, falling back to OEM mfg mode on stock modules.
     /// Defaults to K-line (auto-negotiating fastest stable K-line baud); pass --can for 500 kbps CAN on Gauge.S.
@@ -478,46 +390,7 @@ enum Cmd {
         #[arg(long)]
         no_wake: bool,
     },
-    /// Phase 3: Install Layer 2 Persistent Recovery Bootloader into the empty second-to-last block,
-    /// run the mandatory 4-part Pre-Hook Live Self-Test directly from flash, then hook Block 0
-    /// (with enforced shadow-row backup/restore) unless --no-hook is passed.
-    #[command(name = "sbl-install")]
-    SblInstall {
-        /// Path to verified full-flash stock backup (.bin, 256 KB or 512 KB). Mandatory before any write.
-        #[arg(long)]
-        backup_bin: String,
-        /// Directory where shadow_bank{0,1}.bin backups are written.
-        #[arg(long, default_value = "work/backups")]
-        backup_dir: String,
-        /// Stop after flashing Layer 2 and running the 4-part Pre-Hook Self-Test (leaves Block 0 100% stock!).
-        #[arg(long)]
-        no_hook: bool,
-        /// Force K-line-only transport (skip CAN_PROBE upgrade).
-        #[arg(long)]
-        kline_only: bool,
-        #[arg(long, default_value_t = 500)]
-        off_ms: u64,
-        #[arg(long, default_value_t = 10000)]
-        threshold_mv: u16,
-        #[arg(long, default_value_t = 40)]
-        first_delay: u64,
-        #[arg(long, default_value_t = 4)]
-        attempts: u64,
-    },
-    /// Phase 3: Cold-boot connect to an installed Layer 2 Recovery Bootloader via 9600-baud two-way
-    /// K-line knock, verify PING x 2, CRC_BLOCK(0), Block 0 SblMeta, READ_SHADOW(0), and LOAD_BUF.
-    #[command(name = "sbl-knock")]
-    SblKnock {
-        /// Do not cycle the KL15 relay (connect to an already-waiting Recovery Bootloader).
-        #[arg(long)]
-        no_cycle: bool,
-        /// Force K-line-only transport (skip CAN_PROBE upgrade).
-        #[arg(long)]
-        kline_only: bool,
-        #[arg(long, default_value_t = 500)]
-        off_ms: u64,
-    },
-    /// Phase 3: Update an installed Layer 2 Recovery Bootloader in-place via 0x0E CHAIN_SRAM
+    /// Update an installed Layer 2 Recovery Bootloader in-place via 0x0E CHAIN_SRAM
     /// (zero OEM mfg knock, Block 0 untouched, works even if app Blocks 1..3 are erased).
     #[command(name = "sbl-update")]
     SblUpdate {
@@ -543,9 +416,10 @@ enum Cmd {
         /// Path to target application binary (.bin, 256 KB or 512 KB).
         #[arg(long)]
         file: String,
-        /// Directory for shadow_bank{0,1}.bin backups and power-loss shadow recovery.
-        #[arg(long, default_value = "work/backups")]
-        backup_dir: String,
+        /// Directory for shadow_bank{0,1}.bin backups and power-loss shadow recovery
+        /// (defaults to ~/.e46-mk60-tool/mk60_backups).
+        #[arg(long)]
+        backup_dir: Option<String>,
         /// Do not cycle the KL15 relay before knocking.
         #[arg(long)]
         no_cycle: bool,
@@ -567,32 +441,13 @@ enum Cmd {
         #[arg(long, default_value_t = 500)]
         off_ms: u64,
     },
-    /// Phase 3 Run 3.1B: Full end-to-end stress test of Layer 2 running from flash on two empty
-    /// application blocks (default Blocks 4 & 5 on 862.3) — exercises K-line SET_BAUD, CAN_PROBE,
-    /// full 32 KB PROG_BUF, ERASE_BLOCK, 64 KB parallel PROG_MULTI, and live 0x0E CHAIN_SRAM while
-    /// keeping Block 0 100% untouched stock!
-    #[command(name = "sbl-rbl-selftest")]
-    SblRblSelftest {
-        #[arg(long, default_value_t = 4)]
-        blk_a: u8,
-        #[arg(long, default_value_t = 5)]
-        blk_b: u8,
-        #[arg(long, default_value_t = 500)]
-        off_ms: u64,
-        #[arg(long, default_value_t = 10000)]
-        threshold_mv: u16,
-        #[arg(long, default_value_t = 40)]
-        first_delay: u64,
-        #[arg(long, default_value_t = 4)]
-        attempts: u64,
-    },
-    /// Phase 3: Remove the Layer 2 Recovery Bootloader (unhooks Block 0 if hooked with enforced shadow
+    /// Remove the Layer 2 Recovery Bootloader (unhooks Block 0 if hooked with enforced shadow
     /// preservation, then wipes the second-to-last block back to 0xFF; leaves application FW untouched).
     #[command(name = "sbl-uninstall")]
     SblUninstall {
-        /// Directory for shadow_bank{0,1}.bin backups.
-        #[arg(long, default_value = "work/backups")]
-        backup_dir: String,
+        /// Directory for shadow_bank{0,1}.bin backups (defaults to ~/.e46-mk60-tool/mk60_backups).
+        #[arg(long)]
+        backup_dir: Option<String>,
         /// Force K-line-only transport (skip CAN_PROBE upgrade).
         #[arg(long)]
         kline_only: bool,
@@ -600,10 +455,6 @@ enum Cmd {
         off_ms: u64,
         #[arg(long, default_value_t = 10000)]
         threshold_mv: u16,
-        #[arg(long, default_value_t = 40)]
-        first_delay: u64,
-        #[arg(long, default_value_t = 4)]
-        attempts: u64,
     },
     /// Offline: verify and fix MK60 MISR-32 check words in a .bin image (no hardware needed).
     #[command(name = "fix-checksum")]
@@ -886,10 +737,6 @@ fn main() -> Result<()> {
         Cmd::RelayOn => ops::relay_set(&mut br, true, &mut log)?,
         Cmd::RelayOff => ops::relay_set(&mut br, false, &mut log)?,
         Cmd::AdcRead => ops::adc_read(&mut br, &mut log)?,
-        Cmd::MfgMmioRead { addr, width, off_ms, threshold_mv, first_delay, attempts, keep_alive } => {
-            ops::set_keep_session_alive(keep_alive);
-            ops::mfg_mmio_read(&mut br, off_ms, threshold_mv, first_delay, attempts, b'0', 4800, 1, ext_edge, addr, width, &mut log)?
-        }
         Cmd::MfgEndSession => {
             ops::mfg_end_session(&mut br, &mut log)?
         }
@@ -897,9 +744,6 @@ fn main() -> Result<()> {
             ops::set_keep_session_alive(keep_alive);
             let payload = ops::parse_hex_bytes(&bytes).map_err(anyhow::Error::msg)?;
             ops::mfg_raw(&mut br, off_ms, threshold_mv, first_delay, attempts, b'0', 4800, 1, ext_edge, &payload, raise, &mut log)?
-        }
-        Cmd::MfgMmioSweep { start, end, step, width, fast, off_ms, threshold_mv, first_delay, attempts } => {
-            ops::mfg_mmio_sweep(&mut br, off_ms, threshold_mv, first_delay, attempts, b'0', 4800, 1, ext_edge, start, end, step, width, fast, &mut log)?
         }
         Cmd::MfgDump { addr, len, out, off_ms, threshold_mv, first_delay, attempts, auto_ign } => {
             let never = std::sync::atomic::AtomicBool::new(false);
@@ -971,18 +815,6 @@ fn main() -> Result<()> {
                 std::fs::write(&out, &bytes)?;
                 log(Event::Log(format!("wrote {} bytes to {out}", bytes.len())));
             }
-        }
-        Cmd::SblPing { kline_only, off_ms, threshold_mv, first_delay, attempts } => {
-            sbl::sbl_ping_op(
-                &mut br, off_ms, threshold_mv, first_delay, attempts, b'0', 4800, 1, ext_edge,
-                kline_only, &mut log,
-            )?;
-        }
-        Cmd::SblBlockTest { kline_only, off_ms, threshold_mv, first_delay, attempts } => {
-            sbl::sbl_block_test_op(
-                &mut br, off_ms, threshold_mv, first_delay, attempts, b'0', 4800, 1, ext_edge,
-                kline_only, &mut log,
-            )?;
         }
         Cmd::DumpBinary { can, out, off_ms, threshold_mv, first_delay, attempts } => {
             let cancel = std::sync::atomic::AtomicBool::new(false);
@@ -1062,35 +894,17 @@ fn main() -> Result<()> {
         Cmd::CanStress { bursts, filter, no_wake } => {
             ops::can_stress(&mut br, bursts, filter, !no_wake, &mut log)?;
         }
-        Cmd::SblInstall { backup_bin, backup_dir, no_hook, kline_only, off_ms, threshold_mv, first_delay, attempts } => {
-            rbl::sbl_install_op(
-                &mut br,
-                std::path::Path::new(&backup_bin),
-                std::path::Path::new(&backup_dir),
-                !no_hook,
-                off_ms,
-                threshold_mv,
-                first_delay,
-                attempts,
-                b'0',
-                4800,
-                1,
-                ext_edge,
-                kline_only,
-                &mut log,
-            )?;
-        }
-        Cmd::SblKnock { no_cycle, kline_only, off_ms } => {
-            rbl::sbl_knock_op(&mut br, !no_cycle && !ext_edge, off_ms, kline_only, &mut log)?;
-        }
         Cmd::SblUpdate { no_cycle, kline_only, force, knock_baud, off_ms } => {
             rbl::sbl_update_op(&mut br, !no_cycle && !ext_edge, off_ms, kline_only, force, knock_baud, &mut log)?;
         }
         Cmd::SblFlash { file, backup_dir, no_cycle, no_parallel, kline_only, auto_update, allow_block0, abort_after_erase_block, off_ms } => {
+            let dir = backup_dir
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(rbl::mk60_backup_dir);
             rbl::sbl_flash_op(
                 &mut br,
                 std::path::Path::new(&file),
-                std::path::Path::new(&backup_dir),
+                &dir,
                 !no_cycle && !ext_edge,
                 off_ms,
                 !no_parallel,
@@ -1142,22 +956,15 @@ fn main() -> Result<()> {
                 &mut log,
             )?;
         }
-        Cmd::SblRblSelftest { blk_a, blk_b, off_ms, threshold_mv, first_delay, attempts } => {
-            rbl::sbl_rbl_selftest_op(
-                &mut br, blk_a, blk_b, off_ms, threshold_mv, first_delay, attempts, b'0', 4800, 1, ext_edge, &mut log,
-            )?;
-        }
-        Cmd::SblUninstall { backup_dir, kline_only, off_ms, threshold_mv, first_delay, attempts } => {
-            rbl::sbl_uninstall_op(
+        Cmd::SblUninstall { backup_dir, kline_only, off_ms, threshold_mv } => {
+            let dir = backup_dir
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(rbl::mk60_backup_dir);
+            rbl::sbl_uninstall_auto_op(
                 &mut br,
-                std::path::Path::new(&backup_dir),
+                &dir,
                 off_ms,
                 threshold_mv,
-                first_delay,
-                attempts,
-                b'0',
-                4800,
-                1,
                 ext_edge,
                 kline_only,
                 &mut log,

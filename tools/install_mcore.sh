@@ -18,9 +18,8 @@ echo "Installing module -> $DST"
 rm -rf "$DST"
 cp -R "$SRC" "$DST"
 
-# Our compiler spec (calling convention, return address) — the module ships none
-# usable for this image, and it lives in a gitignored clone, so the tracked copy
-# in tools/patches/ is authoritative.
+# Our compiler spec (calling convention, return address) — the upstream module ships none
+# usable for this image, so the tracked copy in tools/patches/ is authoritative.
 cp "$(dirname "$0")/patches/mcore.cspec" "$DST/data/languages/mcore.cspec"
 
 # Local fixes to the upstream module (tracked in tools/patches/).

@@ -1,12 +1,8 @@
 //! E46 MK60 Tool - desktop UI (egui/eframe).
 //!
-//! A thin front end over `e46-mk60-tool-core`: every button runs the SAME `ops`/`bridge` code the
-//! CLI uses. Actions run on a worker thread and stream `ops::Event`s (log / progress / CAN)
-//! back here over a channel; the UI drains them each frame. No simulated logic.
-//!
-//! Until the MK60 harness exists, `ping`/`sniff` work against the bare dongle, and
-//! `arm`/`probe`/`dump` run for real but return clean timeout errors (no ECU to answer) -
-//! which is exactly the behaviour to debug against once the ECU is wired in.
+//! A thin front end over `e46-mk60-tool-core`: every button runs the SAME `ops`/`rbl`/`bridge`
+//! code the CLI uses. Actions run on a worker thread and stream `ops::Event`s (log / progress /
+//! CAN / ignition prompts) back here over a channel; the UI drains them each frame.
 
 // Windows: hide the console window for release builds (a GUI app shouldn't spawn a terminal), but
 // keep it in debug builds so panics/logs are visible while developing. No-op on macOS/Linux.
@@ -83,7 +79,6 @@ struct StatusReading {
     fw_num: Option<u16>,
     board: String,
     ign: Option<bool>,
-    ign_mv: Option<u16>,
     batt: Option<bool>,
     batt_v: Option<f32>,
     relay_trip_mv: Option<u16>, // firmware auto-dropped the relay (12V lost), if seen this poll
@@ -261,7 +256,6 @@ struct App {
     // Live monitors (refreshed by a background poller when idle). Some(true/false) = on/off, None = not
     // readable. Battery = the main-connector 12 V input (ANALOG_0, FW >= 0x0013); batt_v is its voltage.
     ign: Option<bool>,
-    ign_mv: Option<u16>,
     batt: Option<bool>,
     batt_v: Option<f32>,
     status_inflight: bool, // a status-poll worker is currently holding the port
@@ -342,7 +336,6 @@ impl Default for App {
             fw: "-".into(),
             board: "-".into(),
             ign: None,
-            ign_mv: None,
             batt: None,
             batt_v: None,
             status_inflight: false,
@@ -532,8 +525,6 @@ impl App {
         }
     }
 
-    /// Spawn a worker that opens its own Bridge and runs `body`, reporting completion via Msg::Done.
-    /// `body` may send extra messages (Info/Probe/DumpData) through the provided sender.
     /// Spawn a short-lived worker that reads live link status (connection + ignition/battery) and reports it
     /// via Msg::Status. Only called when idle (see `update`), so it doesn't contend with a running op.
     fn poll_status(&mut self) {
@@ -1156,7 +1147,6 @@ impl App {
                         }
                     }
                     self.ign = s.ign;
-                    self.ign_mv = s.ign_mv;
                     self.batt = s.batt;
                     self.batt_v = s.batt_v;
                     if let Some(mv) = s.relay_trip_mv {
@@ -1174,7 +1164,7 @@ impl App {
                             self.connected = true;
                             self.fw = "-".into();
                             self.board = "cable".into();
-                            self.log("K+DCAN cable port open (K-line only; no ignition control/CAN/SPI).");
+                            self.log("K+DCAN cable port open (K-line only; no ignition control or CAN).");
                         } else {
                             self.connected = false;
                             self.fw = "-".into();
@@ -1770,8 +1760,8 @@ fn confirm_disable_cycle_ignition() -> bool {
 }
 
 /// Read live link status for the top-bar monitors, over the shared persistent connection (the caller opens
-/// it). Gauge.S: ping for identity + A5 ADC for ignition (battery/KL30 has no ADC -> None). K+DCAN cable:
-/// port open = present; ignition from the pin-1 modem line (battery/pin-16 isn't exposed -> None).
+/// it). Gauge.S: ping for identity + A5 ADC for ignition + ANALOG_0 for 12 V battery input. K+DCAN cable:
+/// port open = present; ignition from the pin-1 modem line (battery/pin-16 isn't exposed).
 fn read_status(br: &mut Bridge, link: LinkKind) -> StatusReading {
     let mut s = StatusReading::default();
     match link {
@@ -1786,8 +1776,7 @@ fn read_status(br: &mut Bridge, link: LinkKind) -> StatusReading {
                 _ => return s,
             }
             if let Ok(mv) = br.adc_read() {
-                s.ign_mv = Some(mv);
-                s.ign = Some(mv >= 800); // ~>4.4 V on the line through the 10k/2.2k divider = ignition on
+                s.ign = Some(mv >= 4500); // >=4.5 V line voltage (firmware applies 10k/2.2k divider since FW 0x0014)
             }
             // Battery = the permanent 12 V input rail (ANALOG_0). Needs FW >= 0x0013; older FW errors -> None.
             if let Ok(mv) = br.read_12v_in() {
@@ -1870,10 +1859,10 @@ impl eframe::App for App {
             }
             self.saved_oncar_lead = oncar_hint;
         }
-        // Track start time for flash dump / flash / install / delete ops so the right-pane diagram shows B/s + ETA.
+        // Track start time for flash dump / flash / install / self-test / delete ops so the right-pane diagram shows B/s + ETA.
         if matches!(
             self.current,
-            Some(Action::MfgDump | Action::SblInstall | Action::SblInstallHook | Action::SblFlash | Action::SblDelete)
+            Some(Action::MfgDump | Action::SblInstall | Action::SblInstallHook | Action::SblSelfTest | Action::SblFlash | Action::SblDelete)
         ) {
             self.dump_t0.get_or_insert_with(Instant::now);
         } else {
@@ -2038,7 +2027,7 @@ impl eframe::App for App {
             });
             if cable {
                 ui.label(
-                    egui::RichText::new("cable: K-line only (no ignition control/CAN/SPI)")
+                    egui::RichText::new("cable: K-line only (no ignition control or CAN)")
                         .weak()
                         .small(),
                 );
@@ -2722,7 +2711,8 @@ impl eframe::App for App {
                 );
             });
             if ui.add_enabled(idle_k, egui::Button::new("Dump NVM (0x23)").min_size(big)).clicked() {
-                self.log("Dumping raw NVM 0x000..0x1FF to bench/dumps and logging the hex.");
+                let dir = e46_mk60_tool_core::ops::dumps_dir();
+                self.log(format!("Dumping raw NVM 0x000..0x1FF to {dir} and logging the hex."));
                 self.start(Action::DumpNvm, move |br, tx| {
                     let mut sink = |e: Event| {
                         let _ = tx.send(Msg::Event(e));
@@ -2853,7 +2843,7 @@ impl eframe::App for App {
                                 ui.selectable_value(&mut self.exec_loop_sink, LoopSink::Sweep, "sweep (addr = value)");
                                 ui.selectable_value(&mut self.exec_loop_sink, LoopSink::None, "none (side effects)");
                             })
-                            .response.on_hover_text("What the loop does with each pass's data buffer. save .bin = collect every pass and save a dump. sweep = read 16-bit big-endian samples and log addr = value using arg0 (start) + arg2 (stride), like mmio-sweep. none = run for side effects, persist nothing (logs a per-pass status line).");
+                            .response.on_hover_text("What the loop does with each pass's data buffer. save .bin = collect every pass and save a dump. sweep = read 16-bit big-endian samples and log addr = value using arg0 (start) + arg2 (stride). none = run for side effects, persist nothing (logs a per-pass status line).");
                     });
                 }
             });

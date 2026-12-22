@@ -84,18 +84,19 @@ tools/ghidra/mcore_import.sh <image.0pa | image.cpu.hex | image.bin> <proj_dir> 
   peripherals (see the discovered blocks above). Recovers with the same pipeline once the bounds
   come from the image (`flashLO=0`, `codeLO=0x200`): 416 prologues, 1577 functions, HEALTHY.
   A second one, the E46 M3 ZCP dump (`projects/817.3_e46_m3_zcp_mk60`, 2026-11-17, `AWT?26F1.DFT`
-  calibration names): **the chip is 0x41000 bytes (266,240), not 256 KB** — a first read stopped
-  at `0x40000` and cut off a trailing calibration block `0x40000..0x40320` (same shape as the
-  non-M's block at `0x3F860`, referenced from thirteen pool words in `0x356E4..0x3B714`), with
-  erased `0xFF` from `0x40320` to the end. Dump the whole chip. The pipeline needed no change for
-  the odd size: `bin2hex.py` keeps the erased run, `find_boundary.py` takes `dataHI` from the end
-  of the image segment (`0x41000`), and the sidecar records it. Same layout as the non-M, same ten
-  discovered MMIO pages, 410 prologues, 1670 functions, code to `0x3CDD0`, data from `0x3D1B6`,
-  HEALTHY in 3 rounds; about half of its 16-byte shingles occur in the non-M image and 1.5% in
-  the E9x M3, so it is the non-M's close sibling. One artefact of the erased tail: `ClassifyData`
-  types a couple of all-`FF` words there (`0x4032C`, `0x4036C`) as pointers, because
+  calibration names): the chip is a **512 KB (`0x80000`) dual-bank CMFR** device whose application
+  data extends slightly past 256 KB (`0x40000..0x40320`, same shape as the non-M's block at
+  `0x3F860`, referenced from thirteen pool words in `0x356E4..0x3B714`, followed by erased `0xFF`
+  out to the end of flash). An early partial read stopped at `0x40000` and cut off that block; a
+  `0x41000`-byte dump captured it, and full `0x80000` reads capture the whole chip. The pipeline
+  needed no change for the odd size: `bin2hex.py` keeps the erased run, `find_boundary.py` takes
+  `dataHI` from the end of the image segment (`0x41000`), and the sidecar records it. Same layout as
+  the non-M, same ten discovered MMIO pages, 410 prologues, 1670 functions, code to `0x3CDD0`, data
+  from `0x3D1B6`, HEALTHY in 3 rounds; about half of its 16-byte shingles occur in the non-M image
+  and 1.5% in the E9x M3, so it is the non-M's close sibling. One artefact of the erased tail:
+  `ClassifyData` types a couple of all-`FF` words there (`0x4032C`, `0x4036C`) as pointers, because
   `0xFFFFFFFF` falls inside the auto-discovered `MMIO_auto_FFFFF000` block. Harmless.
-  A third one, the E46 M3 non-ZCP dump (`projects/e46_m3_non_zcp_mk60`, 2026-11-17, `AUT?24F1.DFT`
+  A third one, the E46 M3 non-ZCP dump (`projects/818.3_e46_m3_mk60`, 2026-11-17, `AUT?24F1.DFT`
   names): complete at 256 KB (data to `0x3FCEC`, the `0x320`-byte block the ZCP keeps past `0x40000`
   sits inside), 409 prologues, 1585 functions, code to `0x3C910`, data from `0x3CCF6`, HEALTHY in 3
   rounds, no pipeline change; 96% of its functions are the ZCP's. **Completeness check for any new

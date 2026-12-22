@@ -51,17 +51,18 @@ CREDITS.md                                      third-party components & license
 tools/
   install_mcore.sh        build the patched M·CORE SLEIGH into your Ghidra
   parse_0pa.py            BMW .0pa  ->  CPU-address Intel HEX + region .bin files
+  bin2hex.py              raw flash .bin  ->  CPU-address Intel HEX
   find_boundary.py        prologue-scan: arch check + programmatic code/data boundary
   port_symbols.py         cross-image symbol porting by function signature
-  ss4_ustat_probe.py      read-only SS4 escape stub and mfg A5/A6/A4 dry-run frames
+  fuzzy_port.py           cross-image symbol porting by fuzzy shingle similarity
+  check_word_verify.py    standalone MK60 MISR-32 check-word verifier
   decode_coding.py        decode + verify an E46 95040 coding block via a local NCS-Dummy export
-  analyze_dump.py         flash-writability triage for an image (0x200, KWP services, loader)
   mmioscan.py             list lrw MMIO-band literals + code sites (M·CORE)
   callers.py              find bsr/jsri/lrw references to given addresses (M·CORE)
   patches/                mcore.patch, mcore.cspec, make_mcore_patch.py
   ghidra-mcore/           vendored CUB3D M·CORE Ghidra module (Apache-2.0)
   ghidra/
-    mcore_import.sh  mcore_recover.sh  mcore_verify.sh  mcore_port.sh  dump.sh
+    mcore_import.sh  mcore_recover.sh  mcore_verify.sh  mcore_port.sh  mcore_fuzzy_port.sh  dump.sh
     scripts/*.java        the Ghidra analysis scripts the drivers run
 ```
 

@@ -11,9 +11,11 @@ acquisition/driver functions that read them. Items marked confirmed were read in
 ## MCU
 
 Freescale **SC550080MFU33** - custom ("SC" = customer-specific) Motorola/Freescale part, M-CORE core,
-big-endian, QFP - confirmed from the board photo (`Harness/20261102_202717.jpg`). No public datasheet. The
-flash controller, SRAM and all peripherals below are on-die. The external system ASIC (analog front end +
-actuator drive) and a small serial EEPROM (95040, VIN/coding) are separate packages.
+big-endian, QFP. No public datasheet. The flash controller (Motorola CMFR), SRAM and all peripherals below
+are on-die. The external system ASIC (analog front end + actuator drive) and a small serial EEPROM (95040 /
+25LC040, VIN/coding) are separate packages.
+
+> **Update (Dec 2026):** Live hardware bringup established the exact flash/clock/CAN registers below (256 KB / 512 KB dual-bank **CMFR** at `0x00EFFA00`/`0x00EFFB00`, `SYPCR` at `0x00EFFF02`, FMPLL `SYNCR`/`SYNSR` at `0x00EFFF18`/`0x00EFFF1A`, and **TouCAN A/B** at `0x00FFFC80`/`0x007FFC80`). See [`docs/mk60-bootloader-design.md`](../docs/mk60-bootloader-design.md) for the verified hardware ground truth.
 
 ## Address map (overview)
 
@@ -21,13 +23,13 @@ Ranges are inclusive `[lo, hi]` - `hi` is the last byte in the range.
 
 | Region | Range `[lo, hi]` | Contents |
 |---|---|---|
-| Flash (FW) | [0x00000000, 0x0005FFFF] | 256 KB program/cal (real data to ~0x3FC00), then erased 0xFF tail to the end of the readable window |
-| Flash ECC mirror | [0x00100000, 0x0015FFFF] | per-halfword EVEN-PARITY of the flash (read-only shadow, one 16-bit cell per flash halfword). The lower part holds the parity bits; above where the flash data ends it reads 0 (parity of the 0xFF tail) |
-| SRAM | [0x00400000, 0x004017FF] | ~6 KB work RAM (byte-measured; RAM-clear loop runs 0x400300..0x401800) |
-| Timer twin page | [0x007F8000, 0x007F80FF] | mirror of the 0xFF8000 timer (~8 MB lower) |
+| Flash (FW) | [0x00000000, 0x0007FFFF] | 256 KB (`0x40000`, 1 CMFR bank: e.g. `862.3`) or 512 KB (`0x80000`, 2 CMFR banks: e.g. `817.3`/`813.3`) program/cal, 32 KB erase blocks |
+| Flash parity array | [0x00100000, 0x0017FFFF] | independent writable **CMFR parity array** (`0x00EFFB00`/`0x00EFFB20`), one 16-bit cell per main halfword (`popcount16(w) & 1`, even parity). Physically erased parity reads `0x0001` (not `0`); `0x0000` appears only after programming all-`0xFF` words. |
+| SRAM | [0x00400000, 0x004017FF] | 4 KB (`862.3`, `0x400000..0x400FFF`) or 6 KB (`817.3`/`813.3`/`818.3`/`820.3`, `0x400000..0x4017FF`) work RAM |
+| Timer B + TouCAN B | [0x007F8000, 0x007FFDFF] | twin input-capture timer (`0x7F8000`) + **TouCAN B** (`0x7FFC80`, sensor bus on dual-CAN E46, primary bus on single-CAN R50 `862.3`) |
 | Reset/clock config | [0x00E60000, 0x00E6FFFF] | one-time reset/clock setup (registers 0xE6004D..0xE6015B) |
-| Peripheral page (ports) | [0x00EF0000, 0x00EFFFFF] | GPIO/digital I/O, QSPI chip-selects, CRC, watchdog/clock-enable |
-| Peripheral page (comms/timer) | [0x00FF0000, 0x00FFFFFF] | timer input-capture, QSPI/ASIC link, CAN |
+| Peripheral page (CMFR + ports) | [0x00EF0000, 0x00EFFFFF] | `0xEF8000` parity/CRC/wdog, **`0xEFFA00`/`0xEFFA20` CMFR main**, **`0xEFFB00`/`0xEFFB20` CMFR parity**, `0xEFFF00` SIM (`SYPCR`/`FMPLL`/GPIO) |
+| Peripheral page (comms/timer) | [0x00FF0000, 0x00FFFFFF] | timer input-capture (`0xFF8000`), QSM/SCI1/QSPI (`0xFFFA00`), **TouCAN A** (`0xFFFC80`) |
 
 Registers sit in the UPPER HALF (+0x8000) of each 64 KB page; the per-bank extents are in the next table.
 Everything above SRAM except these banks reads no-reply to the mfg 0xA4 probe - see "Why MMIO can't be
@@ -42,12 +44,14 @@ byte reads.
 | Base | Bank / module | What it is | Byte-readable `[lo, hi]` | Referenced-only `[lo, hi]` |
 |---|---|---|---|---|
 | 0x007F8000 | Timer B (input-capture) | second capture timer, a full mirror of 0xFF8000; driver-init `{0x7F8000 -> 0x3CDB0}` (FUN_00016bce) | [0x007F8010, 0x007F803D] | - |
+| 0x007FFC80 | TouCAN B | second Motorola TouCAN controller (`0x7FFC80..0x7FFCA7` control + `0x7FFD00..0x7FFDFF` 16 mailboxes): sensor bus on E46, primary bus on R50 `862.3` | [0x007FFC86, 0x007FFDFD] | - |
 | 0x00E60000 | System / clock config | registers 0xE6004D/86/102/120/15A written once at CPU init (FUN_00014e70); inert at runtime | none | [0x00E6004D, 0x00E6015B] |
-| 0x00EF8000 | Watchdog / clock-enable + CRC | 0xEF8200/8500 peripheral-enable & watchdog gating (FUN_00016e0c); 0xEF8400 CRC engine (FUN_00015464). **DO NOT PROBE - HARD-HANG**: a live read survives a KL15 cycle and recovers only on removing KL30. Disassembly-only and INCOMPLETELY mapped (bytes also respond below 0xEF8200, e.g. 0xEF8104/8120, before the hang) | do not probe | [0x00EF8200, 0x00EF8503] |
-| 0x00EFFF00 | Digital I/O + peripheral control | input port 0xEFFF28/2A/2B (buttons, FUN_00016fca); QSPI chip-select 0xEFFF21; control/status configured at reset with a config-then-poll handshake (0xEFFF18/1A/40, FUN_00014e70) | [0x00EFFF20, 0x00EFFF3F] | [0x00EFFF00, 0x00EFFF1F] |
+| 0x00EF8000 | Watchdog / parity-monitor + CRC | 0xEF8200/8500 flash parity-monitor clear & gating (`st.w 7` clears parity latch); 0xEF8400 CRC engine (FUN_00015464). **DO NOT PROBE - HARD-HANG**: a live read at `0xEF8304..0xEF830A` survives a KL15 cycle and recovers only on removing KL30 | do not probe | [0x00EF8200, 0x00EF8503] |
+| 0x00EFFA00 / 0x00EFFB00 | CMFR flash controllers | Motorola CDR MoneT Flash EEPROM: `0xEFFA00`/`0xEFFA20` main Bank 0/1, `0xEFFB00`/`0xEFFB20` parity Bank 0/1 (supervisor-only, `CMFRMCR`/`CMFRCTL`, `EPEE` bit gates flashability) | supervisor-only | [0x00EFFA00, 0x00EFFB3F] |
+| 0x00EFFF00 | SIM / FMPLL / Digital I/O | `0xEFFF02` `SYPCR` (write-once wdog ctrl); `0xEFFF18`/`1A` FMPLL `SYNCR`/`SYNSR` (14 MHz POR `0x2100` → 28 MHz `0x2040`); `0xEFFF21` QSPI CS; `0xEFFF28/2A/2B` button input ports | [0x00EFFF20, 0x00EFFF3F] | [0x00EFFF00, 0x00EFFF1F] |
 | 0x00FF8000 | Timer A - wheel-speed capture | capture 0xFF8014/18 (word) -> wheel RAM 0x400664; status 0xFF8032; counter 0xFF8024; cal 0xFF8010; ISR FUN_00017cb6 | [0x00FF8010, 0x00FF803D] | - |
-| 0x00FFFA00 | QSPI / ASIC link | on-chip SPI master to the external system ASIC (analog front end): control 0xFFFA1C (bit15 start), status 0xFFFA1F (bit7 done), config 0xFFFA1A; data 0xFFFB00 (digitized ASIC result) / 0xFFFB20 (tx, channel); driver FUN_0003c360 | [0x00FFFA08, 0x00FFFB3F] | - |
-| 0x00FFFC80 | CAN controller | TX mailbox at 0xFFFC80; RX mailbox array 0xFFFD00..0xFFFDFF = 16 x 16-byte buffers (control/ID/8 data), FlexCAN-style | [0x00FFFC86, 0x00FFFDFD] | - |
+| 0x00FFFA00 | QSM (SCI1 + QSPI / ASIC link) | `0xFFFA00` `QSMCR`, `0xFFFA08..0E` `SCI1` (K-line), `0xFFFA18..1F` QSPI ctrl/status, `0xFFFB00`/`20` QSPI RX/TX RAM to external Safety ASIC | [0x00FFFA08, 0x00FFFB3F] | - |
+| 0x00FFFC80 | TouCAN A | Motorola TouCAN controller (`0xFFFC80..0xFFFCA7` control/timing + `0xFFFD00..0xFFFDFF` 16 × 16-byte mailboxes) | [0x00FFFC86, 0x00FFFDFD] | - |
 
 Internal holes (no-reply inside a byte-readable extent): GPIO [0x00EFFF34, 0x00EFFF37] (word-only); QSPI
 [0x00FFFA10, 0x00FFFA13] and [0x00FFFA20, 0x00FFFAFF]; CAN [0x00FFFCA8, 0x00FFFCFF] except a short live span
@@ -104,8 +108,8 @@ chip-select above).
   also appears in the CPU-init fault path (FUN_00014e70).
 - 0xEF8400 - CRC / checksum engine (write 1, feed words, read result at +4; FUN_00015464).
 
-### CAN (0xFF bank)
-- TX mailbox region ~0xFFFC80. Frame/signal detail in `zcp_can_frames.md`.
+### CAN (0xFF & 0x7F banks)
+- Motorola **TouCAN A** (`0x00FFFC80`, 16 mailboxes at `0x00FFFD00..0x00FFFDFF`) and **TouCAN B** (`0x007FFC80`, 16 mailboxes at `0x007FFD00..0x007FFDFF`). Register & timing detail in `e46_mk60_clock_touscan_nvm.md`; frame/signal detail in `e46_m3_mk60_can_map.md` and `zcp_can_frames.md`.
 
 ### Reset / clock (0xE60000 bank)
 - 0xE60086 / 0xE6009A / 0xE60102 / 0xE60120 / 0xE6015A - one-time reset/clock config (FUN_00014e70).
@@ -132,16 +136,14 @@ DATA/00/FF); "no-reply" = the access faults (width-restricted or write-only regi
 | 0x7F8000 timer twin | 0x7F8010..0x7F803D | identical to 0xFF8000 - confirms a live mirror instance |
 | 0xFFFAxx QSPI ctrl/status | 0xFFFA08..0xFFFA0F, 0xFFFA14..0xFFFA1F | holes at 0xFFFA10..13, 0xFFFA20..0xFFFAFF |
 | 0xFFFBxx QSPI data | 0xFFFB00..0xFFFB3F | reading 0xFFFB00 pops the ASIC SPI FIFO |
-| 0xFFFCxx CAN TX mailbox | 0xFFFC86..0xFFFCA7 | |
-| 0xFFFDxx CAN mailbox array | 0xFFFD00..0xFFFDFF | **16 mailboxes x 16 bytes**; each readable at offsets 0..D, no-reply at E..F (word-only timestamp/reserved). FlexCAN-style message-buffer layout |
+| 0xFFFCxx TouCAN A ctrl | 0xFFFC86..0xFFFCA7 | Motorola TouCAN control/timing block (500 kbps = `CANCTRL1=0x12, PRESDIV=0x03, CANCTRL2=0x24`) |
+| 0xFFFDxx TouCAN A mailboxes | 0xFFFD00..0xFFFDFF | **16 mailboxes x 16 bytes**; each readable at offsets 0..D, no-reply at E..F (word-only timestamp/reserved) |
 | 0xE60xxx reset/clock | none | all no-reply to byte reads (write-only/width-restricted); inert, no hang |
 | **0xEF8xxx wdog/clock/enable** | **DO NOT PROBE** | byte-reading this block HARD-HANGS the module: survives a KL15 cycle, recovers only on removing KL30. Not a permanent brick, but do not probe live |
 
 So byte reads (0xA4 'U' len 1) reach most of the peripheral space - ports, both timers, QSPI control/status/data,
 the CAN mailboxes. The remaining no-reply registers (0xEFFF34, timer/QSPI holes, CAN E..F fields) are
-width-restricted or write-only; the mfg protocol has no native-width READ (0xA4 lacks an 'R' sub-command - 'R'
-is write-only on 0xA5), so reading those would require the code-exec path (upload a ld.w/ld.h stub, run via
-0xA6 'O', read the result from RAM). Reads are brick-safe EXCEPT the 0xEF8xxx hard-hang above.
+width-restricted or write-only (see `e46_m3_mk60_mfg_exec_handler.md` for `0xA4 'R'` / `0xA6 'O'` native-width RAM-stub reads). Reads are brick-safe EXCEPT the `0xEF8xxx` hard-hang above.
 
 ## See also
 

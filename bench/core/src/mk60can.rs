@@ -15,10 +15,8 @@
 //! is UNVERIFIED on our bench; the reference tool only re-sends on each boot RTR.)
 //!
 //! ## What this gates - and what it does NOT
-//! This handshake is about CAN **broadcast**. The K-line diagnostic channel (our
-//! `arm`) and the gated CCP slave (our `dump`) are request/response and are believed
-//! independent of it. UNVERIFIED whether a non-woken MK60 still answers CCP - resolve
-//! on the bench; if a cold module ignores CCP, send the keepalive first.
+//! This handshake is about normal-app CAN **broadcast**. The K-line diagnostic channels (KWP2000,
+//! OEM mfg, and the Recovery Bootloader) are request/response and work independently of it.
 //!
 //! ## Provenance
 //! Frame bytes and decode layouts are the empirically-derived set from

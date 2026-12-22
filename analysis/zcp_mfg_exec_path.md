@@ -1,5 +1,7 @@
 # ZCP MK60 — mfg protocol write + code-execution path
 
+> **Update (Dec 2026):** Sections 1–3 remain the canonical trace of the ZCP `0xA5`/`0xA6` write/exec path. The flash-controller & open-milestone notes in §§4–5 (SGFM `0x00D00000`, OnCE/BDM, open CAN dump, open watchdog) are **resolved & superseded**: the flash controller is **CMFR** (`0x00EFFA00`/`0x00EFFB00`), CAN dumping (`mfg-can-dump`, `dump-binary --can`) and full Layer 1/2 flashing are implemented and verified, and the watchdog is the external Safety ASIC QSPI dual-LFSR (`~7.0 ms` kick). See [`docs/mk60-bootloader-design.md`](../docs/mk60-bootloader-design.md).
+
 Hand-written trace (2026-11-17; updated 2026-11-25), companion to `zcp_mk60_image.md`. Not pipeline output. Covers the
 manufacturing (mfg_test_cycle) protocol's **memory-write** and **code-execution** primitives on the E46 M3
 ZCP image, and what the `0xA6 'Z'` / state-7 hand-off actually does. All addresses are ZCP ROM/flash offsets

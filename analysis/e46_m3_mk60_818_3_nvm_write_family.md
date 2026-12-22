@@ -13,8 +13,9 @@ Confidence: **[C]** read in the image/listing, **[I]** inferred, **[open]** not 
 
 There is **no internal code-flash program or erase primitive anywhere in this image** — no on-chip flash
 controller command sequence, no WREN/erase/program state machine against on-chip flash. [C] Re-flashing
-the ECU firmware is therefore external-only (bench programmer / boot path); it is not something the running
-application can do to itself. The only persistent store the running firmware writes is an **external
+the ECU firmware is therefore not something the running stock application does to itself (in-car / bench
+flashing is done externally via the SRAM SBL / Recovery Bootloader in `docs/mk60-bootloader-design.md`).
+The only persistent store the running firmware writes is an **external
 SPI serial EEPROM of the 25LC040 family, on QSPI channel 2** (the valve/pump ASIC is on channel 5). [C]
 
 The EEPROM access family:
@@ -97,6 +98,7 @@ not a resolved internal address.
 ## 6. DIGIO strap (0xEFFF06 bit2)
 
 `strap_probe_bit2` (`0x15504`) reads the DIGIO strap at **`0xEFFF06` bit2** (it is a sibling of the
-reset-time sampler at `0x14EF0`); the strap gates clearing bit7 of the `0xEFFA00`/`0xEFFB00` configuration
-registers — a boot-time peripheral-configuration choice, not a data path. [C] `digio_strap_read_elevated`
+reset-time sampler at `0x14EF0`); the strap gates clearing bit 7 (`STOP`) of the `0xEFFA00`/`0xEFFB00`
+CMFR flash module control registers (`CMFRMCR` main/parity) — a boot-time peripheral-configuration choice,
+not a data path. [C] `digio_strap_read_elevated`
 (`0x3C730`) is a trap-gated elevated read used by the strap-probe path. [C]

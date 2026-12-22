@@ -1,5 +1,7 @@
 # E46 MK60 K-line access and flash
 
+> **Historical Note (Dec 2026):** Sections 1–4 accurately describe the stock application's lack of a built-in bootloader and its K-line OEM manufacturing protocol (`0xA4`/`0xA5`/`0xA6`). The **flash-controller, memory-map, and flashing sections below are superseded**: the E46/R50 MK60 uses Motorola **CMFR** (`0x00EFFA00`/`0x00EFFA20` main + `0x00EFFB00`/`0x00EFFB20` parity, 32 KB erase blocks, 64 B page buffers, 256 KB or 512 KB total, explicit parity-first programming, `EPEE` hardware gate) — **not** SGFM at `0x00D00000` — and full live dumping/flashing over both Gauge.S and K+DCAN via the Layer 1 SRAM SBL & Layer 2 Recovery Bootloader is documented in [`docs/mk60-bootloader-design.md`](../docs/mk60-bootloader-design.md).
+
 Hand-written note (2026-11-20; updated 2026-11-25). Companion to `e46_m3_non_zcp_mk60_image.md`, `nonm_mk60_image.md`, `zcp_mfg_exec_path.md`, `e46_m3_mk60_image_check_word.md` and `e46_m3_mk60_can_map.md` (no `0x7xx` diagnostic identifiers on either CAN bus; workshop access remains K-line). Addresses are from the 818.3 non-ZCP image unless a twin is named.
 
 This is a description of what the application image contains — and what it does not. It is not a finished flash-programming procedure. The manufacturer K-line path can write and execute **RAM**; it does not, by itself, program flash. The on-chip flash controller (SGFM at `0x00D00000`) and the remaining supervisor-elevate path are documented below; no live program or erase has been demonstrated yet.

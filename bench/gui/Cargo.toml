@@ -3,8 +3,8 @@ name = "e46-mk60-tool-gui"
 version = "0.1.0"
 edition = "2021"
 
-# Desktop UI for the bench tool: a thin egui front end over e46-mk60-tool-core — the same
-# bridge / ops / ccp / kwp the CLI uses. Each action runs on a worker thread and streams
+# Desktop UI for the E46 MK60 Tool: a thin egui front end over e46-mk60-tool-core — the same
+# bridge / ops / rbl / kwp the CLI uses. Each action runs on a worker thread and streams
 # progress/log/CAN events back to the UI over a channel. No simulated logic.
 
 # Release builds are distributed, so strip symbol/debug tables. The absolute source paths rustc bakes into

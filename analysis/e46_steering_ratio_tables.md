@@ -64,6 +64,6 @@ about 5.5 % more `r_ref`. In the mid-speed sweeper band that is on the order of 
 ## Open
 
 - [x] The E46 path that applies these tables to the yaw model has been traced: `r_ref` at `0x29606` uses the filtered steer from this map (see `e46_m3_dataset10_vs_zcp.md`).
-- [ ] The coding field that selects the set has not been traced in the listing; the NCS wert mapping above is from the daten file.
+- [x] The coding field that selects the set has been traced in the listing: `coding_steer_set` (`0x401014` = coding record byte 13 & 7), consumed by `steer_ratio_convert` (`0x25062`; see `e46_m3_mk60_818_3_dsc_walkthrough.md`).
 - [ ] Confirm the E46 angle scale (log SZL angle against road-wheel angle on turn plates).
 - [ ] Identify set 3 (wert_03) and set 6.

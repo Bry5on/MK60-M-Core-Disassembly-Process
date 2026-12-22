@@ -129,7 +129,9 @@ The other sites were not re-derived. They are not counted as M-track effects.
 
 The `_is_mdm` sites above write RAM that other functions read. Those consumers were followed in the Ghidra recovery.
 
-### Widened oversteer bar → filtered correction `0x400474` → actuator commands
+### Widened oversteer bar → `yaw_ref_dynamic` (`0x400474`) → actuator commands
+
+*(Update: `e46_m3_mk60_818_3_dsc_walkthrough.md` later confirmed `0xD98C` is `yaw_ref_dynamic_model` and `0x400474` is `yaw_ref_dynamic`.)*
 
 `FUN_0000d98c` (and a near-twin `FUN_0000e070`, both reached from `FUN_0000d2e4`) compares the live yaw term `0x400922` against the oversteer bar `0x40042A`, with a second term `0x400934` tested against `0x96`. When the (now wider) bar is exceeded it sets bit 2 of `0x40034B` and updates a first-order filter whose output is **`0x400474`**; otherwise it clears bit 2 and uses a smaller gain. [C]
 

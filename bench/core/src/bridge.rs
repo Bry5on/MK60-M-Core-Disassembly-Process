@@ -60,9 +60,6 @@ pub struct Bridge {
     kind: LinkKind,
     dec: Decoder,
     trace: bool,
-    /// Last CAN bus state the dongle reported via EVT_CAN_STATE (FW >= 0x000D): Some(0)=running,
-    /// Some(1)=bus-off/recovering, None=never reported. Updated inside `poll()`.
-    can_state: Option<u8>,
     /// An unconsumed EVT_CAN_STATE transition, for a CAN loop to log once. Drained by `take_can_state_event`.
     can_state_evt: Option<u8>,
     /// An unconsumed EVT_RELAY_TRIP (FW >= 0x0014): the firmware auto-dropped the relay because the 12 V
@@ -154,12 +151,6 @@ fn assert_cdc_ready(port: &mut dyn SerialPort, kind: LinkKind) {
 }
 
 impl Bridge {
-    /// Open the Gauge.S dongle (framed USB-CDC link). Back-compat entry point; equivalent to
-    /// `open_kind(path, baud, LinkKind::GaugeS)`.
-    pub fn open(path: Option<&str>, baud: u32) -> Result<Self> {
-        Self::open_kind(path, baud, LinkKind::GaugeS)
-    }
-
     /// Open a link of the given kind. For `GaugeS` the serial `baud` is the USB-CDC framing rate (921600).
     /// For `KDcan` the serial baud IS the K-line baud, so we ignore the passed value and open at 10400 (a
     /// safe default that `kline_open*` overrides); the cable has no auto-detect by USB id yet, so pass an
@@ -182,7 +173,6 @@ impl Bridge {
             kind,
             dec: Decoder::new(),
             trace: false,
-            can_state: None,
             can_state_evt: None,
             relay_trip: None,
             fw: None,
@@ -335,13 +325,6 @@ impl Bridge {
         self.send(proto::CMD_KLINE_RESET, &[])
     }
 
-    /// Generate an ISO-14230 fast-init wake-up on the K-line (dongle drives LOW 25 ms / HIGH 25 ms, then
-    /// hands the pin back to the UART). Fire-and-forget; follow immediately with a StartCommunication TX.
-    pub fn kline_fastinit(&mut self) -> Result<()> {
-        self.require_gauges("K-line fast-init")?;
-        self.send(proto::CMD_KLINE_FASTINIT, &[])
-    }
-
     pub fn send(&mut self, cmd: u8, payload: &[u8]) -> Result<()> {
         if self.trace {
             eprintln!("TX  cmd=0x{cmd:02X} [{}]", hexs(payload));
@@ -395,7 +378,6 @@ impl Bridge {
                     // Bus-off auto-recovery state (FW >= 0x000D). Record it and skip - no frame-matching
                     // loop needs to see it; a CAN loop can log the transition via take_can_state_event().
                     let s = f.payload.first().copied().unwrap_or(0);
-                    self.can_state = Some(s);
                     self.can_state_evt = Some(s);
                     if self.trace {
                         eprintln!("[dongle] CAN {}", if s == 0 { "bus recovered" } else { "bus-off, recovering" });
@@ -475,23 +457,6 @@ impl Bridge {
         Ok(None)
     }
 
-    /// Collect every CAN_RX frame seen within `window`. Used by the probe + sniffer.
-    pub fn collect_can(&mut self, window: Duration) -> Result<Vec<(u16, Vec<u8>)>> {
-        let deadline = Instant::now() + window;
-        let mut out = Vec::new();
-        while Instant::now() < deadline {
-            if let Some(f) = self.poll()? {
-                if f.cmd == proto::EVT_CAN_RX && f.payload.len() >= 3 {
-                    let id = (f.payload[0] as u16) | ((f.payload[1] as u16) << 8);
-                    let dlc = f.payload[2] as usize;
-                    let data = f.payload[3..(3 + dlc).min(f.payload.len())].to_vec();
-                    out.push((id, data));
-                }
-            }
-        }
-        Ok(out)
-    }
-
     // ---- convenience wrappers ----
     pub fn can_open(&mut self, listen: bool) -> Result<()> {
         self.require_gauges("CAN")?;
@@ -535,10 +500,6 @@ impl Bridge {
     /// opportunistically (whenever a poll reads the port), so it is best-effort, not guaranteed delivery.
     pub fn take_relay_trip(&mut self) -> Option<u16> {
         self.relay_trip.take()
-    }
-    /// True if the dongle last reported the CAN bus as off/recovering (FW >= 0x000D).
-    pub fn can_bus_off(&self) -> bool {
-        self.can_state == Some(1)
     }
     pub fn kline_open(&mut self, baud: u32) -> Result<()> {
         // Default wire format 8E1 (confirmed E46 KWP framing). Payload is baud only, which older firmware
@@ -593,29 +554,6 @@ impl Bridge {
         self.send(proto::CMD_KLINE_CLOSE, &[])
     }
 
-    // ---- raw SPI master (25LC040 config-EEPROM) ----
-    /// Initialize the dongle's bit-bang SPI master (CMD_SPI_OPEN, FW >= 0x000C). `half_us` is the
-    /// microseconds per half clock (0 = firmware default, ~500 kHz). Mode 0, MSB-first, CS idle-high.
-    pub fn spi_open(&mut self, half_us: u8) -> Result<()> {
-        self.require_gauges("SPI")?;
-        self.send(proto::CMD_SPI_OPEN, &[half_us])
-    }
-    /// Run one full CS-framed SPI transaction: clock `tx` out on MOSI while sampling MISO, and return the
-    /// received bytes (same length as `tx`). The caller builds the whole 25LC040 command in `tx`.
-    pub fn spi_xfer(&mut self, tx: &[u8]) -> Result<Vec<u8>> {
-        self.require_gauges("SPI")?;
-        self.send(proto::CMD_SPI_XFER, tx)?;
-        match self.wait_for(proto::EVT_SPI_RX, Duration::from_millis(1000))? {
-            Some(f) if f.payload.len() == tx.len() => Ok(f.payload),
-            Some(f) => Err(anyhow!(
-                "SPI xfer returned {} bytes, expected {} (dongle/firmware mismatch?)",
-                f.payload.len(),
-                tx.len()
-            )),
-            None => Err(anyhow!("no EVT_SPI_RX reply - is the SPI firmware (FW >= 0x000C) loaded?")),
-        }
-    }
-
     // ---- relay driver (EE MOSFET) + ignition feedback (A5 ADC), FW >= 0x0012 ----
     /// Drive the EE relay MOSFET: `on` = relay ON (the MOSFET sinks the relay IN low). No reply.
     pub fn relay_set(&mut self, on: bool) -> Result<()> {
@@ -665,12 +603,6 @@ impl Bridge {
             cd: p.read_carrier_detect().unwrap_or(false),
             ri: p.read_ring_indicator().unwrap_or(false),
         })
-    }
-
-    /// Best-effort "is the ignition on?" over a K+DCAN cable: true if any modem status line is asserted.
-    /// Returns `Ok(None)` if the cable exposes no usable line. Tune against `modem_lines` for a given cable.
-    pub fn ignition_high(&mut self) -> Result<Option<bool>> {
-        Ok(Some(self.modem_lines()?.ignition()))
     }
 }
 

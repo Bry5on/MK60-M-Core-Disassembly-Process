@@ -11,9 +11,12 @@ projects/
 *.rep/
 *.lock
 *.lock~
+*.ulock
 work/
 
-# OS / editor cruft
+# Python / OS / editor cruft
+__pycache__/
+*.pyc
 .DS_Store
 *.swp
 .agents/

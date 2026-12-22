@@ -2,8 +2,7 @@
 
 The CLI (`e46-mk60-tool.exe`) and GUI (`e46-mk60-tool-gui.exe`) cross-compile from macOS to the Windows
 MSVC targets with `cargo-xwin`, which downloads the MSVC CRT + Windows SDK (cached after the
-first run). The vendored libusb (C) compiles under clang, so no system libusb or Windows
-toolchain is needed. Two architectures are built:
+first run). Pure-Rust Windows builds need no system libusb or Windows toolchain. Two architectures are built:
 
 - `x86_64-pc-windows-msvc` - 64-bit Intel/AMD (runs on ARM Windows via x64 emulation).
 - `aarch64-pc-windows-msvc` - 64-bit ARM (native on Snapdragon/Surface ARM machines).
@@ -35,7 +34,7 @@ curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --no-mod
 `.exe`s, from the same source and the same freshly-embedded firmware, so they never drift. It
 drops them next to each other in `gui/`:
 
-- `gui/E46 MK60 Tool.app` (macOS)
+- `gui/E46 MK60 Tool.app` + `gui/E46 MK60 Tool.zip` (macOS)
 - `gui/E46 MK60 Tool x64.exe` (Windows, 64-bit Intel/AMD, static CRT)
 - `gui/E46 MK60 Tool arm64.exe` (Windows, 64-bit ARM, static CRT)
 
@@ -54,7 +53,7 @@ keeps the build machine's paths (incl. `~/.cargo/registry/...`, which contains t
 shipped binary - always build release with it. Swap the triple for `aarch64-pc-windows-msvc` to build ARM64.
 
 ```bash
-# CLI (workspace: core + host)
+# CLI (workspace: core + flash + host)
 cd bench && PATH="$HOME/.cargo/bin:$PATH" RUSTFLAGS="-C target-feature=+crt-static --remap-path-prefix=$HOME=~" cargo xwin build --release --target x86_64-pc-windows-msvc
 ```
 
@@ -71,18 +70,14 @@ Artifacts (drop `--release` for debug; swap the triple for the ARM64 path):
 ## Windows runtime notes
 
 The core Gauge.S flow (flashing, relay, CAN, serial dumps) and the cable K-line all go over a
-COM port via `serialport` and work once the port is selected. Two things need Windows-specific
+COM port via `serialport` and work once the port is selected. One thing needs Windows-specific
 attention:
 
-- FTDI latency timer. The macOS EP0 latency trick does not apply on Windows. The cable knock
+- FTDI latency timer. The macOS EP0 latency trick does not apply on Windows. The cable OEM mfg knock
   needs the FTDI VCP latency timer at 1 ms (driver default is 16 ms, too slow for the module's
   ~130 ms window). Set it in Device Manager: Ports (COM & LPT) -> COMx -> Properties ->
   Port Settings -> Advanced -> Latency Timer -> 1, then replug. The tool reads this value from
   the registry on cable entry and warns if it is not set.
-
-- Direct-USB paths (`ch341-dump`, `ftdi-latency-test`) use libusb, which on Windows only sees a
-  device bound to WinUSB (via Zadig). The FTDI cable is normally bound to the VCP driver for its
-  COM port, so those two commands need a driver swap and are not needed for the main bench flow.
 
 The `.exe`s link a static CRT, so they run with no Visual C++ redistributable. The release GUI
 uses `#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]`, so no console window

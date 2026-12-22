@@ -154,9 +154,7 @@ flavours:
   persistent home for the byte — a free slot or an extension of coding record `0xA3` — written through the
   module's existing NVM write path.
 
-Both are gated on a flash-write capability (the mfg `0xA5`-write → RAM-exec → flash-program chain documented
-in `zcp_mfg_exec_path.md`, or BDM/chip-off). This makes M track persistence a good *first* real mod: tiny,
-self-contained, and reversible from the stock dump.
+*(Update Dec 2026: Full in-car / bench flashing via the Layer 1 SRAM SBL & Layer 2 Recovery Bootloader is now live — see `docs/mk60-bootloader-design.md` — and custom 817.3 M-Track persistence is implemented and verified on-car via `e46-mk60-tool custom-mode`.)*
 
 Two caveats before patching: (1) the mode-4 edges and the `0x400870[0] = 4` mapping are inferred from the
 tables and the sync routine, "not observed on a car" (see below) — confirm first by entering mfg and

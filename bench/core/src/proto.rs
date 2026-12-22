@@ -15,14 +15,9 @@ pub const CMD_CAN_RESET: u8 = 0x14; // on-demand TWAI re-init
 pub const CMD_KLINE_OPEN: u8 = 0x20; // [baud u32][fmt u8 optional: 0=8E1 default, 1=8N1, 2=8O1]
 pub const CMD_KLINE_CLOSE: u8 = 0x21;
 pub const CMD_KLINE_TX: u8 = 0x22;
-#[allow(dead_code)] // reserved: K-line inter-byte / P-timing config (fw stub)
-pub const CMD_KLINE_CFG: u8 = 0x23;
 pub const CMD_KLINE_RESET: u8 = 0x24; // hard re-init of the K-line UART (clears an RX desync)
-pub const CMD_KLINE_FASTINIT: u8 = 0x25; // ISO-14230 fast-init wake-up on K-line
 pub const CMD_KLINE_KNOCK: u8 = 0x26; // [sel u8][gap_ms u8 opt=18][sel_reps u8 opt=1] do the mfg knock
                                       // @ 01 02 <sel> with precise on-device timing (FW >= 0x0015)
-pub const CMD_SPI_OPEN: u8 = 0x30; // init bit-bang SPI master (25LC040), payload [half_us u8 optional]
-pub const CMD_SPI_XFER: u8 = 0x31; // one CS-framed SPI transaction, payload = raw bytes to clock out
 pub const CMD_RELAY_SET: u8 = 0x40; // [state u8] drive EE MOSFET: 1=relay ON (sink IN), 0=OFF (FW >= 0x0012)
 pub const CMD_ADC_READ: u8 = 0x41; // read A5 ignition feedback -> EVT_ADC [mv u16] (FW >= 0x0012)
 pub const CMD_12_V_IN_READ: u8 = 0x42; // read the main-connector 12V input (ANALOG_0) -> EVT_12_V_IN [mv u16] (FW >= 0x0013)
@@ -32,7 +27,6 @@ pub const EVT_INFO: u8 = 0x81;
 pub const EVT_CAN_RX: u8 = 0x90;
 pub const EVT_CAN_STATE: u8 = 0x91; // [state u8] 0x00=running/recovered, 0x01=bus-off/recovering (FW 0x000D)
 pub const EVT_KLINE_RX: u8 = 0xA0;
-pub const EVT_SPI_RX: u8 = 0xB0; // MISO bytes from one CMD_SPI_XFER (same count as sent)
 pub const EVT_ADC: u8 = 0xC0; // [mv u16] actual LINE millivolts at A5 (divider applied on-device since FW 0x0014)
 pub const EVT_12_V_IN: u8 = 0xC1; // [mv u16] actual LINE millivolts at the main 12V input (ANALOG_0, on-device divider since 0x0014)
 pub const EVT_RELAY_TRIP: u8 = 0xC2; // [mv u16] firmware auto-dropped the relay: 12V fell to this (line mV) while ON (FW >= 0x0014)

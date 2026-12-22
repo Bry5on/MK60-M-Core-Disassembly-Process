@@ -94,10 +94,12 @@ The **boot-time reader is in the factory flash loader**, which lives below `0x40
 
 ## The E46: what differs, and what has been tried
 
+> **Historical Note (Dec 2026):** Written on 2026-11-13 before E46 MK60 flash reading/writing was solved. Full E46/R50 dumping and flashing was subsequently solved via OEM mfg `0xA4`/`0xA5`/`0xA6` + SS4 elevation + CMFR Layer 1/2 bootloaders (`docs/mk60-bootloader-design.md`), and the experimental `scan-all` / `prog-request` bench CLI commands referenced below have since been removed.
+
 The base (non-M) E46 MK60 is a stripped variant of the same family and **cannot drive this flow**:
 
 - `10 85` -> `7F 10 12` (no programming session);
-- routine `31 0A` -> absent (confirmed by `scan-all`); no in-application reader of the record;
+- routine `31 0A` -> absent; no in-application reader of the record;
 - `0x11` ECUReset -> `7F 11 11` (no commanded reset service either).
 
 `$3D` WriteMemoryByAddress does work and **persists to the physical chip** across a power-cycle (tested), so the record can be written from outside — but `$3D` writes logical NVM, not MCU registers, so the software reset (`0xFB0000` bit 7) **cannot be produced**.
@@ -132,9 +134,9 @@ Outcomes:
 
 Practical notes: the E5 is DCAN-diagnostic, so `$3D`/`$23` and `prog-request` would need a CAN ISO-TP path (the reads are transport-aware; the NVM write path is still K-line only). `$3D` needs the level-`0x7F` unlock. And if the test succeeds, clearing the record back out means talking to the loader, not the app's `$3D`, so snapshot first and keep a chip-off/CH341A restore as a backstop.
 
-## Tooling
+## Tooling (historical)
 
-`prog-request` (bench tool) writes `AA <tester> 8C` at a candidate offset, snapshots first, waits for the operator to power-cycle, then classifies app-vs-loader via `prog_session_open` (`10 85` -> `0x50`) and an app-silence + boot-knock fallback, restoring the window afterward. It now runs over **both transports**: K-line (E46, default `~0x0DF` estimate) and **CAN ISO-TP** (E5, `prog-request --can --lo 0x333 --hi 0x335`, the known block-24 +0x11 offset). The CAN `$3D`/`$23` path and a `unlock_7f_can` exist for the E5 test; the `0x7F` unlock reuses the E46 key algorithm and is unvalidated on E5 hardware (a rejection would mean the E5's `0x7F` key differs, not a wiring fault).
+The experimental `prog-request` CLI command used for this probe has since been removed from `e46-mk60-tool` now that E46 dumping and flashing run via OEM mfg and the Recovery Bootloader (`docs/mk60-bootloader-design.md`).
 
 ## Method and provenance
 

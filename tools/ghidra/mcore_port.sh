@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# STEP 4 of the M·CORE image-recovery pipeline: port function names from a NAMED reference
+# STEP 3 of the M·CORE image-recovery pipeline: port function names from a NAMED reference
 # image (usually the M3 DSCM90) onto a freshly-recovered target, by signature match.
 # CLOSE THE GHIDRA GUI first (the ApplyPortedNames step writes back to the target).
 #

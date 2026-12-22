@@ -50,36 +50,10 @@ pub fn nrc_name(nrc: u8) -> &'static str {
 // ---- SecurityAccess key (FUN_000b1468): key = bitrev16(seed) ^ ror16(seed, subfn+1) ----
 pub fn bitrev16(x: u16) -> u16 { x.reverse_bits() }
 pub fn ror16(x: u16, n: u32) -> u16 { x.rotate_right(n % 16) }
-/// Level 4 (sendKey subfn 0x08 -> rotate by 9). This is the one the CCP arm needs.
+/// Level 4 (sendKey subfn 0x08 -> rotate by 9).
 pub fn key_level4(seed: u16) -> u16 { bitrev16(seed) ^ ror16(seed, 9) }
-/// Level 2 (sendKey subfn 0x04 -> rotate by 5). The documented token-3/level-2 setter.
-pub fn key_level2(seed: u16) -> u16 { bitrev16(seed) ^ ror16(seed, 5) }
 
 fn bit(v: u16, n: u32) -> u16 { (v >> n) & 1 }
-
-/// Level 0x7E key (`diag_key_calc_7e`, the "afb9e" fold) XOR the per-image constant `c` (from the
-/// `1A 94` ident appendix). From security-access.md. `acc_iters` is the accumulator loop count -
-/// the doc's `for i in 0..12` is ambiguous (12 vs 13); by the 0x7F result the doc's `0..N` is
-/// inclusive, so 13 is the likely value (0x7E is absent on the E46 units, so this fold is unexercised there).
-pub fn key_calc_7e(seed: u16, c: u16, acc_iters: u32) -> u16 {
-    let s = seed;
-    let ns = !seed;
-    let mut res: u16 = 0;
-    for base in [0u32, 4, 8, 12] {
-        res |= bit(s, base) << (base + 2);
-        res |= bit(s, base + 2) << base;
-        res |= bit(ns, base + 1) << (base + 1);
-        res |= bit(ns, base + 3) << (base + 3);
-    }
-    res ^= ror16(s, 5);
-    let res32 = res as u32;
-    let mut acc: u32 = 0;
-    for i in 0..acc_iters {
-        acc ^= (res32 & (0xF << i)) << ((res32 >> i) & 0xF);
-    }
-    acc ^= acc >> 16;
-    ((res32 ^ acc ^ c as u32) & 0xFFFF) as u16
-}
 
 /// Level 0x7F key (`diag_key_calc_7f`, the "afb10" fold) XOR the per-image constant `c` (from the
 /// `1A 94` ident appendix). From security-access.md. `iters` is the fold's loop count - the doc's
@@ -134,16 +108,8 @@ pub fn decode_1a94(resp: &[u8]) -> Option<(String, u16, u16)> {
 }
 
 // ---- request builders ----
-/// Diagnostic session for the CCP-enable chain. SecurityAccess (and thus the `31 31 01`
-/// CCP-mode routine) is gated behind a non-default session by the KWP dispatcher's
-/// per-service permission table - a cold `27 07` returns `7F 27 22` (conditionsNotCorrect).
-///
-/// 0x87 is the session the MK60 accepts and in which `0x27` unlocks. NOT 0x85/ECUProgrammingMode:
-/// the 0x10 handler routes 0x85 to a path that requires security **level 5** (RAM 0x409545 == 5),
-/// and no `0x27` sub-function grants above ~level 4 - so 0x85 is unreachable and returns
-/// `7F 10 12`/`7F 10 22`. (From bench notes on the real E46 module.)
+/// Extended diagnostic session (`0x87`) accepted by the MK60 for SecurityAccess (`0x27`) and NVM reads/writes.
 pub const SESSION_CCP: u8 = 0x87;
-pub const SESSION_PROGRAMMING: u8 = 0x85;
 
 /// StartDiagnosticSession (service 0x10): enter diagnostic `session`. Positive reply = 0x50.
 pub fn start_session(session: u8) -> Vec<u8> { req(&[0x10, session]) }
@@ -151,62 +117,21 @@ pub fn request_seed_l4() -> Vec<u8> { req(&[0x27, 0x07]) }
 pub fn send_key_l4(key: u16) -> Vec<u8> {
     req(&[0x27, 0x08, (key >> 8) as u8, (key & 0xFF) as u8])
 }
-/// SecurityAccess requestSeed for an arbitrary (odd) sub-function. Reply `67 <subfn> <seedHi> <seedLo>`.
-pub fn request_seed(subfn: u8) -> Vec<u8> { req(&[0x27, subfn]) }
-/// SecurityAccess sendKey for an arbitrary (even) sub-function.
-pub fn send_key(subfn: u8, key: u16) -> Vec<u8> {
-    req(&[0x27, subfn, (key >> 8) as u8, (key & 0xFF) as u8])
-}
-/// The seed->key transform family (FUN_000b1468): `key = bitrev16(seed) ^ ror16(seed, subfn+1)`,
-/// generalised over the sendKey sub-function. subfn 0x04 -> ror5 (level 2), 0x08 -> ror9 (level 4).
-/// Higher levels, if the E46 has them, plausibly follow the same rule - worth trying first.
-pub fn key_level(seed: u16, send_subfn: u8) -> u16 {
-    bitrev16(seed) ^ ror16(seed, send_subfn as u32 + 1)
-}
-/// `31 23 01` activates the end-of-line / band test (`Bandendetest`) on the E46 MK60 - it sets the
-/// test MODE (lights the ABS/DSC lamp, logs fault 5E00), it is NOT a CCP enable. `31 23 00` deactivates.
-pub fn band_test(enable: bool) -> Vec<u8> { req(&[0x31, 0x23, enable as u8]) }
-/// ClearDiagnosticInformation (service 0x14), all groups (`14 FF 00`). Positive reply = 0x54.
-pub fn clear_dtc() -> Vec<u8> { req(&[0x14, 0xFF, 0x00]) }
 /// ReadDiagnosticTroubleCodesByStatus (service 0x18): `18 02 FF FF` = all DTCs, status mask `0x02`
 /// (both 862.3 `0x01948C` and 817.3 `0x0324A2` strictly require `18 02 FF FF`; `18 00 FF 00` returns
 /// `7F 18 12 subFunctionNotSupported`). Positive reply = `0x58 <count> <DTC records...>`.
 pub fn read_dtc() -> Vec<u8> { req(&[0x18, 0x02, 0xFF, 0xFF]) }
 /// ReadDataByLocalIdentifier (service 0x21): read the data record stored under `lid`.
-/// Read-only - no SecurityAccess needed. On the MK60, LID 0x06 = brake pressure.
+/// Read-only - no SecurityAccess needed. On the MK60, LID 0x06 = brake pressure, LID 0x46 = custom FW ID.
 pub fn read_by_lid(lid: u8) -> Vec<u8> { req(&[0x21, lid]) }
 
-/// ReadDataByCommonIdentifier (service 0x22): `22 <didHi> <didLo>`. Read-only; no SecurityAccess.
-/// Positive reply = 0x62 <didHi> <didLo> <data...>. On the E5, DID 0x3000 = coding.
-pub fn read_by_common_id(did: u16) -> Vec<u8> {
-    req(&[0x22, (did >> 8) as u8, (did & 0xFF) as u8])
-}
-
-/// WriteDataByCommonIdentifier (service 0x2E): `2E <didHi> <didLo> <data...>`. Positive reply = 0x6E.
-/// On the MK60 the write side accepts only the coding DIDs (0x1000/0x1001/0x3000/0x3001/0x3FFF); any
-/// other DID is rejected 7F 2E 12. This writes PERSISTENT config - supply exactly the bytes intended.
-pub fn write_by_common_id(did: u16, data: &[u8]) -> Vec<u8> {
-    let mut v = vec![0x2E, (did >> 8) as u8, (did & 0xFF) as u8];
-    v.extend_from_slice(data);
-    req(&v)
-}
-/// ReadECUIdentification (service 0x1A): read the identification record `id`. Read-only.
-/// The per-unit level-5 auth constants live in one of these records. Positive reply = 0x5A.
-pub fn read_ecu_ident(id: u8) -> Vec<u8> { req(&[0x1A, id]) }
-
-/// NVM-walk service (`$09`): `09 <sub>`. The raw EEPROM job engine, gated at SecurityAccess level 4.
-/// Subs 0x7F/0x8F toggle the walk flag; 0x01/0x02 query. Positive reply = 0x49. (0x9F is the E1/Z4
-/// ECU-reset sub - never send it as a read probe.)
-pub fn nvm_walk(sub: u8) -> Vec<u8> { req(&[0x09, sub]) }
-
 /// ReadMemoryByAddress (service 0x23), BMW logical-NVM form: `23 00 <addrHi> <addrLo> 03 <len>`
-/// (format 3 = logical EEPROM, len <= 4). Reads the EEPROM where coding + the CCP-enable bit live.
-/// Positive reply = 0x63 <data...>.
+/// (format 3 = logical EEPROM, len <= 4). Positive reply = `0x63 <data...>`.
 pub fn read_memory(addr: u16, len: u8) -> Vec<u8> {
     req(&[0x23, 0x00, (addr >> 8) as u8, (addr & 0xFF) as u8, 0x03, len])
 }
 
-/// TesterPresent (service 0x3E), to keep a diagnostic session alive during a long sweep.
+/// TesterPresent (service 0x3E), to keep a diagnostic session alive.
 pub fn tester_present() -> Vec<u8> { req(&[0x3E, 0x01]) }
 
 /// WriteMemoryByAddress (service 0x3D), one logical-NVM byte: `3D 00 <addrHi> <addrLo> 03 01 <data>`
@@ -214,40 +139,6 @@ pub fn tester_present() -> Vec<u8> { req(&[0x3E, 0x01]) }
 pub fn write_memory(addr: u16, data: u8) -> Vec<u8> {
     req(&[0x3D, 0x00, (addr >> 8) as u8, (addr & 0xFF) as u8, 0x03, 0x01, data])
 }
-
-// ---- level-5 Authentisierung (RoutineControl 0x31 routines 07/08) ----
-/// 31 07 03 <uid>: RequestForAuthentication. Reply `71 07 <8-byte random>`.
-pub fn auth_request_random(uid: &[u8]) -> Vec<u8> {
-    let mut d = vec![0x31, 0x07, 0x03];
-    d.extend_from_slice(uid);
-    req(&d)
-}
-/// 31 08 <resp16>: ReleaseAuthentication. Reply `71 08 00` on success (hardware-verified).
-pub fn auth_send_response(resp: &[u8]) -> Vec<u8> {
-    let mut d = vec![0x31, 0x08];
-    d.extend_from_slice(resp);
-    req(&d)
-}
-
-/// Level-5 auth response = MD5(key || uid || w564 || zufall || key) (standard MD5, 16-byte output).
-pub fn auth_response(key: &[u8], uid: &[u8], w564: &[u8], zufall: &[u8]) -> [u8; 16] {
-    use md5::{Digest, Md5};
-    let mut h = Md5::new();
-    h.update(key);
-    h.update(uid);
-    h.update(w564);
-    h.update(zufall);
-    h.update(key);
-    h.finalize().into()
-}
-
-/// The E5 level-5 auth constants (shared across M3/1M/335i; flash 0xF56C8). Per-variant on others.
-pub const AUTH_KEY_E5: [u8; 16] = [
-    0xF1, 0xCE, 0x23, 0xC6, 0xCD, 0x24, 0xC8, 0xB7, 0xB8, 0xB3, 0xC6, 0x53, 0xD9, 0x70, 0x7B, 0xAC,
-];
-pub const AUTH_UID: [u8; 4] = [0, 0, 0, 0]; // tester-chosen; matches the hardware-verified example
-pub const AUTH_W564: [u8; 4] = [0xD1, 0xBB, 0xCD, 0x33]; // PER-UNIT (0x409564) - this is the verified
-                                                         // example's value; real units differ, must be read
 
 /// Find a BMW-FAST *response* frame (B8 F1 29 <len> <data...> <cksum>) in a K-line byte stream
 /// (which also contains the echo of our own request). Returns the response data bytes.
@@ -319,23 +210,5 @@ mod tests {
     fn read_dtc_payload() {
         // MK60 0x18 handler (862.3 & 817.3) strictly requires `18 02 FF FF`.
         assert_eq!(read_dtc(), req(&[0x18, 0x02, 0xFF, 0xFF]));
-    }
-    #[test]
-    fn auth_vector() {
-        // FACTS.md hardware-verified live example: uid=00000000, w564=D1BBCD33,
-        // zufall=1d76ead8f2276b03 -> resp=9c1a3704d2686c63625a69e8e76ee175.
-        let resp = auth_response(
-            &AUTH_KEY_E5,
-            &[0x00, 0x00, 0x00, 0x00],
-            &[0xD1, 0xBB, 0xCD, 0x33],
-            &[0x1d, 0x76, 0xea, 0xd8, 0xf2, 0x27, 0x6b, 0x03],
-        );
-        assert_eq!(
-            resp,
-            [
-                0x9c, 0x1a, 0x37, 0x04, 0xd2, 0x68, 0x6c, 0x63, 0x62, 0x5a, 0x69, 0xe8, 0xe7, 0x6e,
-                0xe1, 0x75
-            ]
-        );
     }
 }

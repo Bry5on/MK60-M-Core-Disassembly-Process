@@ -16,7 +16,7 @@ position). So:
   * where the prologue density per bucket COLLAPSES to ~0 marks the end of the code;
   * the highest prologue overall is the last function's ENTRY — its body + pool run a
     few KB higher, so the exact `dataLO` is pinned on the Ghidra side afterward
-    (FindBoundary.java), but this gives the recovery ceiling and the data-section top;
+    (`DataSectionClean.java auto`), but this gives the recovery ceiling and the data-section top;
   * if there are very few prologues at all, the image is probably NOT M·CORE — warn,
     don't proceed as if it were (an ARM/PPC/SH image fed in by mistake wastes hours).
 

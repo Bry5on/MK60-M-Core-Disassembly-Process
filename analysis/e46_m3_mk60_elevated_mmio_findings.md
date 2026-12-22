@@ -141,6 +141,8 @@ on this path.
 The remaining practical lever for a full live map is OnCE/BDM on a spare. Naming it is the
 extent of this note.
 
+> **Update (Dec 2026):** The raw bench readback tables and `0xEF8304`–`0xEF830A` hang warning remain valid, but the conclusion below ("OnCE/BDM is the remaining lever; no live flash program/erase") is **superseded**: the real flash controller is Motorola **CMFR** at `0x00EFFA00`/`0x00EFFA20` (main) and `0x00EFFB00`/`0x00EFFB20` (parity), which sat inside the unswept `0xEFxxxx` region. Full live flashing is documented in [`docs/mk60-bootloader-design.md`](../docs/mk60-bootloader-design.md).
+
 ## What this bench does not show
 
 - No live flash program or erase.

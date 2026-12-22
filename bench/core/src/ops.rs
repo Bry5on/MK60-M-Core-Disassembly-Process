@@ -1,9 +1,9 @@
 //! High-level bench operations - the single orchestration path shared by the CLI and GUI.
 //!
 //! Each long-running op takes an event [`Sink`] so the caller can render progress live:
-//! the CLI prints the events, the GUI forwards them to its UI thread over a channel. All the
-//! actual protocol work lives in [`crate::ccp`] / [`crate::kwp`] / [`crate::probe`]; this layer
-//! only sequences it and reports what happened.
+//! the CLI prints the events, the GUI forwards them to its UI thread over a channel. Protocol
+//! primitives live in [`crate::kwp`], [`crate::mk60can`], [`crate::sbl`], and [`crate::rbl`];
+//! this layer sequences them and reports what happened.
 
 use crate::bridge::Bridge;
 use crate::{kwp, mk60can, proto};
@@ -240,25 +240,6 @@ pub fn keep_session_alive() -> bool {
     KEEP_SESSION_ALIVE.load(Ordering::Relaxed)
 }
 
-/// When reusing a kept-alive session, whether `mfg_try_reuse` must run the full K/L/K/O exec-capability
-/// probe (the expensive descriptor-exec re-arm check). Default ON: every exec-based op NEEDS a session whose
-/// descriptor-exec genuinely re-armed, so it must pay for that probe each reuse. A plain 0xA4 read (fast
-/// mmio-sweep) only needs a LIVE LEVEL-3 session, never descriptor-exec, so it turns this OFF - reuse then
-/// costs just the one-frame level-3 'f' ack instead of a whole exec sequence per address. That is the real
-/// speedup of fast mode. Correctness is preserved: if the level-3 ack lies (half-dead session), the 0xA4 read
-/// simply returns no-reply, fast mode advances, and the next address's reuse probe fails its ack and re-knocks.
-static REUSE_EXEC_PROBE: AtomicBool = AtomicBool::new(true);
-
-/// Turn the reuse-time exec-capability probe on or off (see [`REUSE_EXEC_PROBE`]).
-pub fn set_reuse_exec_probe(on: bool) {
-    REUSE_EXEC_PROBE.store(on, Ordering::Relaxed);
-}
-
-/// True when session reuse must prove descriptor-exec re-armed (the default; off = level-3 ack is enough).
-pub fn reuse_exec_probe() -> bool {
-    REUSE_EXEC_PROBE.load(Ordering::Relaxed)
-}
-
 /// Send an arbitrary KWP2000/UDS service request over K-line (BMW-FAST framing + XOR checksum) and
 /// log the decoded reply. You supply the raw service bytes (e.g. `10 87`, `21 06`, `1A 94`, `27 FC <key>`).
 /// Returns the response bytes (positive = request-SID + 0x40; `7F <sid> <nrc>` = negative; empty = no reply).
@@ -492,23 +473,13 @@ fn kline_settle_before_tx(br: &mut Bridge) {
 
 
 
-/// Enumerate the full RoutineControl surface: send `31 <id> <param>` across `lo..=hi` WITHOUT
-/// stopping, after a level-4 unlock. `7F 31 12` = absent (quiet); `71 ...` = the routine RAN; any
-/// other `7F ...` = exists but a precondition rejected it. This maps the ids the earlier sweep never
-/// reached (it stopped at the first that ran, 0x23). CAUTION: a routine that RUNS may be an
-/// actuator/self-test - low-risk on a bench module with no hydraulics, but not strictly read-only.
-/// Read the level-0x7F key constant from the 1A 94 ident appendix (block 0x14/0x15, after 90 00 0E).
+/// Read the level-0x7F key constant from the 1A 94 ident appendix (after `90 00 0E`).
 fn read_7f_constant(br: &mut Bridge) -> Result<u16> {
     let idr = kwp_tx(br, &[0x1A, 0x94]);
     ensure!(idr.first() == Some(&0x5A), "1A 94 read failed: {idr:02X?}.");
-    let block = &idr[2..];
-    let app = block
-        .windows(3)
-        .position(|w| w == [0x90, 0x00, 0x0E])
-        .map(|p| p + 3)
-        .ok_or_else(|| anyhow!("no 90 00 0E appendix in 1A 94."))?;
-    ensure!(app + 5 < block.len(), "1A 94 appendix too short for the 0x7F constant.");
-    Ok(((block[app + 4] as u16) << 8) | block[app + 5] as u16)
+    let (_, _, c7f) = kwp::decode_1a94(&idr)
+        .ok_or_else(|| anyhow!("no 90 00 0E appendix (or short 0x7F constant) in 1A 94."))?;
+    Ok(c7f)
 }
 
 /// Unlock level 0x7F: 27 FD seed -> afb10 key (8-iter, constant direct - validated on hardware) ->
@@ -623,10 +594,10 @@ pub fn relay_on_checked(br: &mut Bridge, sink: Sink) -> Result<bool> {
     Ok(true)
 }
 
-/// Read the A5 ignition-feedback pin once (FW >= 0x0012).
+/// Read the A5 ignition-feedback pin once (FW >= 0x0012; line mV since FW 0x0014).
 pub fn adc_read(br: &mut Bridge, sink: Sink) -> Result<()> {
     let mv = br.adc_read()?;
-    sink(Event::Log(format!("A5 = {mv} mV (line ~= {:.1} V via the 10k/2.2k divider).", a5_volts(mv))));
+    sink(Event::Log(format!("A5 = {mv} mV ({:.1} V).", a5_volts(mv))));
     Ok(())
 }
 
@@ -781,7 +752,7 @@ pub fn restore_nvm(br: &mut Bridge, path: &str, base: u16, sink: Sink) -> Result
         Ok(())
     } else {
         Err(anyhow!(
-            "Restore wrote {written} byte(s) but verification found {mismatches} mismatch(es) in 0x{base:03X}..0x{end:03X} - re-run or check with 'eeprom-read'."
+            "Restore wrote {written} byte(s) but verification found {mismatches} mismatch(es) in 0x{base:03X}..0x{end:03X} - re-run or inspect with 'dump-nvm'."
         ))
     }
 }
@@ -1053,8 +1024,7 @@ pub fn parse_hex_bytes(s: &str) -> Result<Vec<u8>, String> {
 /// manifest dir so the printed path is clean and the same from the CLI, `cargo run`, or the bundled `.app`).
 /// A release/distributed binary must NOT bake the build machine's manifest path (that leaks the username and
 /// wouldn't exist on another machine), so it uses `~/.e46-mk60-tool/dumps` instead - alongside the backups dir.
-/// Created if missing. Every dump writer (`dump_nvm`, the sweep's full snapshot, `nvm_walk_raw`,
-/// `verify_record_write`) goes through it.
+/// Created if missing. Every NVM dump writer (`dump_nvm`) goes through it.
 pub fn dumps_dir() -> String {
     #[cfg(debug_assertions)]
     let dir = {
@@ -1497,16 +1467,6 @@ fn exec_frames(stub: &[u8]) -> (Vec<u8>, Vec<Vec<u8>>, Vec<u8>, Vec<u8>) {
     (k_init, l_frames, k_final, o_exec)
 }
 
-/// Build a `0xA5 'T'` frame. NOTE: per the mfg_test_cycle analysis, `0xA5 'T'` writes into the data-item
-/// DIRECTORY entry, NOT to an arbitrary RAM address - so this does not poke `addr`. Kept only for the few
-/// places that genuinely want the directory path; for a RAM write use [`exec_write_word`] (`0xA5 'R'`).
-fn exec_write_frame(addr: u32, bytes: &[u8]) -> Vec<u8> {
-    let mut p = vec![0xA5u8, b'T'];
-    p.extend_from_slice(format!("{addr:08X}").as_bytes());
-    p.extend_from_slice(bytes);
-    mfg_build_frame(&p)
-}
-
 /// Build a `0xA5 'R'` write-to-RAM frame: address as 8 hex chars, then the 32-bit value as 8 hex chars -
 /// the write counterpart of the `0xA4 'U'` read (which is `[0xA4,'U', addr8hex, len8hex]`). `0xA5 'R'`
 /// writes the value to ANY address (needs level 2). This is the command the dump uses to put LO/HI/START/
@@ -1804,176 +1764,6 @@ fn mcore_build_u32(reg: u8, tmp: u8, addr: u32) -> Vec<u8> {
     w.iter().flat_map(|x| [(x >> 8) as u8, *x as u8]).collect()
 }
 
-/// Single-address MMIO read probe. Builds `addr` into r4, reads it at `width` (1=byte, 2=halfword,
-/// 4=word), stores the value to scratch +4, with a sentinel before (ran) and after (read survived). One
-/// address per run so a faulting/hanging probe is isolated. The non-M peripheral registers are 16-bit,
-/// so a WORD read is the wrong width and FAULTS - halfword (2) is the right default. r2 untouched.
-///   r5 = 0x401400 ; sentinel 0x55 -> +0 ; ZERO +1..+8 ; build addr in r4 ; ld.X r3,(r4,0) ; st.X r3 -> +4 ;
-///   sentinel 0x66 -> +8 ; jmp r15
-/// The stub zeroes +1..+8 itself so the whole 9-byte result block is STUB-determined, not reliant on the
-/// caller's scratch pre-clear - which does not reliably land on a REUSED (keep-alive) session, leaving
-/// frame-fragment garbage in the don't-care bytes. With this, a fault reads a clean `55 00..00` and a mapped
-/// read `55 00 00 00 <value> .. 66`, identical fresh or reused.
-#[cfg(test)]
-fn mmio_probe_stub(addr: u32, width: u8) -> Vec<u8> {
-    mmio_probe_stub_at(addr, width, REG_SCRATCH)
-}
-
-fn mmio_probe_stub_at(addr: u32, width: u8, scratch: u32) -> Vec<u8> {
-    let mut s: Vec<u8> = if scratch == REG_SCRATCH {
-        vec![0x33, 0x65, 0x61, 0x46, 0x3C, 0x86, 0x1E, 0x65] // exact 8-byte r5 = 0x401400
-    } else {
-        mcore_build_u32(5, 6, scratch)
-    };
-    s.extend_from_slice(&[
-        0x65, 0x53, 0xB3, 0x05, // sentinel 0x55 -> +0
-        // zero +1..+8 (r3=0): st.b +1/+2/+3, st.w +4..+7, st.b +8. The value/0x66 below overwrite what they
-        // use; on a fault the ld traps and these zeros remain, giving a clean 55 00..00.
-        0x60, 0x03, // movi r3, 0
-        0xB3, 0x15, // st.b r3,(r5,1)
-        0xB3, 0x25, // st.b r3,(r5,2)
-        0xB3, 0x35, // st.b r3,(r5,3)
-        0x93, 0x15, // st.w r3,(r5,1) -> zeros +4..+7
-        0xB3, 0x85, // st.b r3,(r5,8)
-    ]);
-    s.extend_from_slice(&mcore_build_u32(4, 6, addr)); // r4 = addr (scratch r6)
-    match width {
-        4 => s.extend_from_slice(&[0x83, 0x04, 0x93, 0x15]), // ld.w r3,(r4,0) ; st.w r3,(r5,1)   -> +4 (word)
-        1 => s.extend_from_slice(&[0xA3, 0x04, 0xB3, 0x45]), // ld.b r3,(r4,0) ; st.b r3,(r5,4)   -> +4 (byte)
-        _ => s.extend_from_slice(&[0xC3, 0x04, 0xD3, 0x25]), // ld.h r3,(r4,0) ; st.h r3,(r5,2hw) -> +4 (halfword)
-    }
-    s.extend_from_slice(&[0x66, 0x63, 0xB3, 0x85]); // movi r3,0x66 ; st.b r3,(r5,8) -> +8 read-survived sentinel
-    s.extend_from_slice(&[0x00, 0xCF]); // jmp r15
-    s
-}
-
-/// Single-address MMIO read probe. Enters, raises to level 3, pre-clears scratch, runs the K/L/K/O exec
-/// with a stub that reads `addr` (word unless `byte`), then reads back the value + sentinels. One address
-/// per run so a faulting/hanging probe is isolated - hold the full dump; a hang needs a KL30 power cycle.
-/// Use to hunt the non-M flash-controller registers (not in the app image) and to sanity-check known
-/// peripherals (0xFF8032 reads 0x00D8). Read-only.
-#[allow(clippy::too_many_arguments)]
-pub fn mfg_mmio_read(
-    br: &mut Bridge,
-    off_ms: u64,
-    threshold_mv: u16,
-    first_delay: u64,
-    attempts: u64,
-    sel: u8,
-    baud: u32,
-    fmt: u8,
-    auto_ign: bool,
-    addr: u32,
-    width: u8,
-    sink: Sink,
-) -> Result<()> {
-    let width = if matches!(width, 1 | 2 | 4) { width } else { 2 };
-    let wname = match width {
-        1 => "byte",
-        4 => "word",
-        _ => "halfword",
-    };
-    sink(Event::Log(format!(
-        "mfg mmio-read 0x{addr:08X} ({wname}): read-only, one address isolated. A hang needs a KL30 power cycle."
-    )));
-    if mfg_enter(br, off_ms, threshold_mv, first_delay, attempts, sel, baud, fmt, auto_ign, sink)?.is_none() {
-        br.relay_set(false).ok();
-        sink(Event::Log("mfg mmio-read: could not enter the session.".into()));
-        return Ok(());
-    }
-    std::thread::sleep(Duration::from_millis(200));
-
-    let raise3 = mfg_build_frame(&[0xA3u8, b'3', 0x00, 0x00, b'1', b'6']);
-    let rr = mfg_tx_one(br, &raise3, sink);
-    match mfg_parse_reply(&rr, &raise3) {
-        Some((0x66, p)) => sink(Event::Log(format!("  level raise: level {}", p.iter().map(|&b| b as char).collect::<String>()))),
-        Some((t, _)) => sink(Event::Log(format!("  level raise: tag 0x{t:02X} (expected 'f'); level-3 may have been refused."))),
-        None => sink(Event::Log("  level raise: no parseable reply; level-3 may have been refused.".into())),
-    }
-
-    let layout = detect_sram_layout(br, Some(sink));
-    let scratch = layout.reg_scratch;
-    let stub = mmio_probe_stub_at(addr, width, scratch);
-    let (k_init, l_frames, k_final, o_exec) = exec_frames(&stub);
-    sink(Event::Log(format!(
-        "mfg mmio-read 0x{addr:08X} ({wname}): stub {} (P1=0x{:08X}, scratch 0x{scratch:08X}).",
-        hexs(&stub),
-        exec_finalize_p1(&stub)
-    )));
-
-    // pre-clear scratch so stale data can't masquerade as a register value / sentinel
-    let _ = mfg_tx_one(br, &exec_write_frame(scratch, &[0u8; 12]), sink);
-
-    sink(Event::Log("  K-init / L-append / K-finalize:".into()));
-    log_frame_reply(br, &k_init, sink);
-    for lf in &l_frames {
-        log_frame_reply(br, lf, sink);
-    }
-    log_frame_reply(br, &k_final, sink);
-    if layout.is_6k {
-        if let Some((0x72, got)) = mfg_read_reply(br, EXEC_CTRL, 1) {
-            sink(Event::Log(format!("  control byte @0x{EXEC_CTRL:08X}: {} ({})", hexs(&got), if got.first() == Some(&0x80) { "0x80 exec-ready" } else { "NOT 0x80" })));
-        }
-    }
-
-    sink(Event::Log("  O-exec (trigger jsr):".into()));
-    let _ = mfg_tx_one(br, &o_exec, sink);
-    std::thread::sleep(Duration::from_millis(100));
-    let regs = mfg_read_reply(br, scratch, 9);
-
-    mfg_session_teardown(br, sink);
-
-    match &regs {
-        Some((0x72, b)) if b.len() >= 9 => {
-            sink(Event::Log(format!("  scratch 0x{scratch:08X} x9: {}", hexs(b))));
-            let (ran, read_ok) = (b[0] == 0x55, b[8] == 0x66);
-            if !ran {
-                sink(Event::Log("  STUB DID NOT RUN: sentinel 0x55 absent at +0.".into()));
-                return Ok(());
-            }
-            sink(Event::Log("  stub ran (0x55 @+0).".into()));
-            if read_ok {
-                let shown = match width {
-                    1 => format!("0x{:02X} (byte)", b[4]),
-                    4 => format!("0x{:08X} (word)", ((b[4] as u32) << 24) | ((b[5] as u32) << 16) | ((b[6] as u32) << 8) | b[7] as u32),
-                    _ => format!("0x{:04X} (halfword)", ((b[4] as u16) << 8) | b[5] as u16),
-                };
-                sink(Event::Log(format!("  0x{addr:08X} = {shown}  [read OK - 0x66 @+8]. Address is MAPPED and readable.")));
-            } else {
-                sink(Event::Log(format!("  0x{addr:08X}: READ FAULTED ({wname}; 0x55 ran, no 0x66 @+8) - unmapped, OR the wrong width (non-M peripherals are 16-bit; a WORD read faults - retry as halfword/byte). Session survived (trapped, not hung).")));
-            }
-        }
-        Some((0x72, b)) => sink(Event::Log(format!("  scratch read-back short ({} bytes): {}", b.len(), hexs(b)))),
-        Some((t, b)) => sink(Event::Log(format!("  scratch read-back tag 0x{t:02X}: {}", hexs(b)))),
-        None => sink(Event::Log(format!("  0x{addr:08X}: no scratch reply - the session dropped (a bad MMIO read can fault/HANG; if the module is wedged, power-cycle KL30 to recover).", ))),
-    }
-    Ok(())
-}
-
-/// Upload and run an ARBITRARY M-CORE routine via the proven 0xA6 K/L/K/O exec path, then read back a
-/// block of scratch RAM. Generalises [`mfg_mmio_read`]: identical session / level-3 / K-L-K-O machinery,
-/// but the caller supplies the code (`routine`, raw big-endian M-CORE machine code) and the read-back
-/// window (`read_addr` + `read_len`). NO preamble is injected - the bytes run VERBATIM. Entry contract:
-/// the routine runs at desc+6 (0x4011B0) with r2 = desc+2, r15 = return link, and r0 = stack pointer; the
-/// 'O' handler saves/restores r13-r15 and post-checks r2 != 0. So the routine MUST keep r0, r2 and r15
-/// intact (r1 and r3-r14 are free scratch), MUST end in `jmp r15` (00 CF), and must write any results to
-/// absolute scratch ABOVE the staged code
-/// (0x401400 is the proven M1 scratch - inside the level-3 buffer window 0x4011A4..0x401700 but ~0x250 above
-/// desc+6, so it can't self-corrupt). The read-back is dumped raw - the stubs here write 0x55 @+0 as a "ran"
-/// marker (the mmio stub also puts 0x66 @+8), but layout beyond that is routine-specific.
-/// CAUTION: this runs arbitrary code on the live module at the 'O' handler's privilege level - NOT confirmed
-/// supervisor (a privileged insn like `mfcr` traps if the exec is user-mode; MMIO/RAM access works either way
-/// since it isn't privilege-gated - which is why the no-`mfcr` mmio stubs "work" without proving supervisor).
-/// A routine that faults, loops, or never returns can HANG it (KL30 power cycle to recover). Keep routines
-/// read/compute-only unless you know exactly what a write will do.
-/// Run a single routine via the 0xA6 K/L/K/O exec path. With mailbox setup (default), the host first
-/// discovers the per-session descriptor, writes the derived data-buffer bounds (START/END) into the mailbox,
-/// prepends `r5 = MBOX` to the routine, execs, and reads the mailbox out (STATUS/COUNT/PSR header + COUNT
-/// bytes of payload from START). With `no_mailbox_setup`, the routine runs verbatim with no setup and no
-/// read-back - the caller inspects memory itself. The mailbox args (arg0..arg3 at MBOX+0x00..0x0F) are the
-/// general input array from `args`; the routine derives its own data buffer. CAUTION: arbitrary code at the
-/// 'O' handler's privilege; a routine that faults/loops wedges the
-/// module (KL30 to recover).
 /// Run a single routine on an ALREADY-OPEN OEM manufacturing session (no ignition cycle, no
 /// teardown — leaves K-line open and session live for subsequent runs).
 #[allow(clippy::too_many_arguments)]
@@ -2156,6 +1946,12 @@ pub fn mfg_exec_routine_on_live_session(
     Ok(())
 }
 
+/// Run a single routine via the 0xA6 K/L/K/O exec path. With mailbox setup (default), the host first
+/// discovers the per-session descriptor, writes the derived data-buffer bounds (START/END) into the mailbox,
+/// prepends `r5 = MBOX` to the routine, execs, and reads the mailbox out (STATUS/COUNT/PSR header + COUNT
+/// bytes of payload from START). With `no_mailbox_setup`, the routine runs verbatim with no setup and no
+/// read-back. CAUTION: arbitrary code at the 'O' handler's privilege; a routine that faults/loops wedges
+/// the module (KL30 to recover).
 #[allow(clippy::too_many_arguments)]
 pub fn mfg_exec_routine(
     br: &mut Bridge,
@@ -5302,234 +5098,6 @@ pub fn mfg_raw(
     Ok(())
 }
 
-/// Result of one quiet MMIO exec-read on an already-entered, live session.
-enum MmioOutcome {
-    Mapped(u32), // value, masked to width
-    Faulted,     // stub ran (0x55) but no 0x66 - unmapped or supervisor-only or wrong width; session survived
-    NoRun,       // 0x55 absent / odd reply - stub did not run (bad stage or session glitch)
-    NoReply,     // no scratch reply at all - session dropped / possible HANG (needs KL30)
-}
-
-/// Stage + exec + read ONE MMIO probe on an open, level-3 session, SILENTLY (no per-frame logging). Pre-
-/// clears scratch, runs the K/L/K/O exec with the width-specific read stub, reads back the 9-byte scratch,
-/// and classifies it. Does not enter or tear down the session - the caller owns that. Used by the sweep.
-fn mmio_probe_once(br: &mut Bridge, addr: u32, width: u8, scratch: u32) -> MmioOutcome {
-    let stub = mmio_probe_stub_at(addr, width, scratch);
-    let (k_init, l_frames, k_final, o_exec) = exec_frames(&stub);
-    let _ = mfg_tx_one_quiet(br, &exec_write_frame(scratch, &[0u8; 12])); // pre-clear scratch
-    let _ = mfg_tx_one_quiet(br, &k_init);
-    for lf in &l_frames {
-        let _ = mfg_tx_one_quiet(br, lf);
-    }
-    let _ = mfg_tx_one_quiet(br, &k_final);
-    let _ = mfg_tx_one_quiet(br, &o_exec);
-    std::thread::sleep(Duration::from_millis(100));
-    match mfg_read_reply(br, scratch, 9) {
-        Some((0x72, b)) if b.len() >= 9 => {
-            if b[0] != 0x55 {
-                MmioOutcome::NoRun
-            } else if b[8] != 0x66 {
-                MmioOutcome::Faulted
-            } else {
-                let v = match width {
-                    1 => b[4] as u32,
-                    4 => ((b[4] as u32) << 24) | ((b[5] as u32) << 16) | ((b[6] as u32) << 8) | b[7] as u32,
-                    _ => ((b[4] as u32) << 8) | b[5] as u32,
-                };
-                MmioOutcome::Mapped(v)
-            }
-        }
-        Some((0x72, _)) => MmioOutcome::NoRun,
-        Some(_) => MmioOutcome::NoRun,
-        None => MmioOutcome::NoReply,
-    }
-}
-
-/// FAST byte probe: a single `0xA4 'U'` len-1 read on an open, live session - no exec stub, so it skips the
-/// whole K/L/K/O descriptor dance and runs far faster than `mmio_probe_once` (the exec path's cost is that
-/// dance, not the read). BYTE WIDTH ONLY: `0xA4` reads raw bytes, so halfword/word-restricted registers that
-/// only answer a native-width access still need the exec path. Recovery mirrors `mfg_find_data_top`: on a
-/// miss, dongle-side flush + one retry. Classification: tag 'r' with data = Mapped; any other tag = the
-/// session is alive but the address is not readable (Faulted); no reply at all after the retry = NoReply (a
-/// width-restricted hole, or a dropped/hung session - the sweep treats a run of these as a soft hang warning
-/// rather than a hard stop, since for `0xA4` an unreadable address is normal, not a session death).
-fn mmio_probe_once_a4(br: &mut Bridge, addr: u32) -> MmioOutcome {
-    let reply = mfg_read_reply(br, addr, 1).or_else(|| {
-        br.kline_reset().ok();
-        std::thread::sleep(Duration::from_millis(10));
-        mfg_read_reply(br, addr, 1)
-    });
-    match reply {
-        Some((0x72, b)) if !b.is_empty() => MmioOutcome::Mapped(b[0] as u32),
-        Some(_) => MmioOutcome::Faulted,
-        None => MmioOutcome::NoReply,
-    }
-}
-
-/// A mapped register is "notable" when it is neither all-zero nor all-ones for its width - i.e. it carries
-/// some set bits that aren't just a fully-erased/empty reg. A flash MCR idle value (DONE set, PGM/ERS clear)
-/// is notable; so are lock/status regs. This is only a hint to flag candidates in a sweep, not a claim.
-fn mmio_notable(v: u32, width: u8) -> bool {
-    let full: u32 = match width {
-        1 => 0xFF,
-        4 => 0xFFFF_FFFF,
-        _ => 0xFFFF,
-    };
-    v != 0 && v != full
-}
-
-/// Sweep a RANGE of MMIO addresses as width-`width` reads, ONE exec per address, reusing a single live
-/// session (keep-alive) so the whole range costs one ignition knock instead of one per address. Logs a
-/// compact line per address and a summary of the MAPPED ones (flagging notable, non-0/non-FF values) at the
-/// end. Stops on a HANG (no scratch reply) - that needs a KL30 power cycle - so a sweep is resumed from the
-/// next address. Read-only: it only reads registers. Hunts the non-M flash-controller block the app never
-/// touches. `step` is the address stride (defaults to the width); `end` is inclusive.
-#[allow(clippy::too_many_arguments)]
-pub fn mfg_mmio_sweep(
-    br: &mut Bridge,
-    off_ms: u64,
-    threshold_mv: u16,
-    first_delay: u64,
-    attempts: u64,
-    sel: u8,
-    baud: u32,
-    fmt: u8,
-    auto_ign: bool,
-    start: u32,
-    end: u32,
-    step: u32,
-    width: u8,
-    fast: bool,
-    sink: Sink,
-) -> Result<()> {
-    // Fast mode is a single 0xA4 'U' byte read per address (no exec stub): far quicker, but byte-width only.
-    let width = if fast { 1 } else if matches!(width, 1 | 2 | 4) { width } else { 2 };
-    let step = if step == 0 { width as u32 } else { step };
-    let wname = match width {
-        1 => "byte",
-        4 => "word",
-        _ => "halfword",
-    };
-    let fmt_val = |v: u32| match width {
-        1 => format!("0x{v:02X}"),
-        4 => format!("0x{v:08X}"),
-        _ => format!("0x{v:04X}"),
-    };
-    // Soft hang warning after this many consecutive no-replies in fast mode (a real hang vs a big unmapped gap).
-    const FAST_HANG_WARN: u32 = 32;
-    let mut consec_noreply: u32 = 0;
-    // Force keep-alive for the sweep so address N>1 reuses the session; restore the prior setting after.
-    let prev_keep = keep_session_alive();
-    set_keep_session_alive(true);
-    // Skip the per-address reuse exec-probe for BOTH modes - it is the real cost and it is redundant here.
-    // Fast reads with 0xA4 (no exec at all). Non-fast runs its own exec stub whose result block is fully
-    // stub-written (0x55 sentinel + self-zeroed bytes), so a stale reused session surfaces as NoRun from the
-    // op itself; we re-knock on that below instead of paying a whole second exec sequence to pre-check. The
-    // probe stays ON for every other (single-shot) exec op via the global default. Restore after the sweep.
-    let prev_exec_probe = reuse_exec_probe();
-    set_reuse_exec_probe(false);
-    sink(Event::Log(format!(
-        "mfg mmio-sweep: 0x{start:08X}..=0x{end:08X} step 0x{step:X} ({wname}{}). One knock, session reused per address. {}",
-        if fast { ", fast 0xA4 read" } else { "" },
-        if fast {
-            "An unreadable address just advances; cancel + KL30 if the module hangs (e.g. 0xEF8xxx)."
-        } else {
-            "A HANG stops the sweep (KL30 to recover, resume from the next address)."
-        }
-    )));
-    let raise3 = mfg_build_frame(&[0xA3u8, b'3', 0x00, 0x00, b'1', b'6']);
-    let mut mapped: Vec<(u32, u32)> = Vec::new();
-    let mut hung_at: Option<u32> = None;
-    let mut addr = start;
-    // Per-address: true once we've already dropped+re-knocked this address after a NoRun, so a second NoRun
-    // is a real glitch (skip) rather than another re-knock loop. Reset when we advance to a new address.
-    let mut norun_reknocked = false;
-    let mut cached_scratch: Option<u32> = None;
-    loop {
-        if cancel_requested() {
-            sink(Event::Log("mfg mmio-sweep: cancelled.".into()));
-            break;
-        }
-        if mfg_enter(br, off_ms, threshold_mv, first_delay, attempts, sel, baud, fmt, auto_ign, sink)?.is_none() {
-            sink(Event::Log(format!("  0x{addr:08X}: could not enter/reuse the session - stopping.")));
-            break;
-        }
-        let _ = mfg_tx_one_quiet(br, &raise3); // ensure level 3 (idempotent; reuse already raised it)
-        let outcome = if fast {
-            mmio_probe_once_a4(br, addr)
-        } else {
-            let scratch = *cached_scratch.get_or_insert_with(|| detect_sram_layout(br, Some(sink)).reg_scratch);
-            mmio_probe_once(br, addr, width, scratch)
-        };
-        match outcome {
-            MmioOutcome::Mapped(v) => {
-                consec_noreply = 0;
-                let notable = mmio_notable(v, width);
-                sink(Event::Log(format!(
-                    "  0x{addr:08X} = {}  MAPPED{}",
-                    fmt_val(v),
-                    if notable { "  <- notable (non-0/non-FF)" } else { "" }
-                )));
-                mapped.push((addr, v));
-            }
-            MmioOutcome::Faulted => {
-                consec_noreply = 0;
-                sink(Event::Log(format!("  0x{addr:08X}  fault (unmapped or supervisor-only)")));
-            }
-            MmioOutcome::NoRun if !norun_reknocked => {
-                // Stub did not run: on a REUSED session this means descriptor-exec went stale (the case the
-                // old per-address exec-probe used to pre-catch). Drop the session so the next mfg_enter does a
-                // full knock - the KL15 reboot re-arms exec cleanly - and retry THIS address once before
-                // giving up on it. Without this a stale reuse would NoRun every address until the 14 s timeout.
-                consec_noreply = 0;
-                sink(Event::Log(format!("  0x{addr:08X}  stub did not run - dropping session to re-knock, retrying this address")));
-                mfg_end_session(br, sink).ok();
-                norun_reknocked = true;
-                continue; // retry the same address (do not advance)
-            }
-            MmioOutcome::NoRun => {
-                consec_noreply = 0;
-                sink(Event::Log(format!("  0x{addr:08X}  stub did not run after a fresh knock (genuine glitch) - skipping")));
-            }
-            MmioOutcome::NoReply if fast => {
-                // In fast (0xA4) mode an unreadable address is normal, not a session death, so keep going;
-                // only warn once if a long run suggests the module actually hung.
-                consec_noreply += 1;
-                sink(Event::Log(format!("  0x{addr:08X}  no-reply (unreadable / width-restricted hole)")));
-                if consec_noreply == FAST_HANG_WARN {
-                    sink(Event::Log(format!(
-                        "  (note: {FAST_HANG_WARN}+ consecutive no-replies - if the module has HUNG (e.g. 0xEF8xxx) cancel and KL30; otherwise this is just an unmapped stretch)"
-                    )));
-                }
-            }
-            MmioOutcome::NoReply => {
-                sink(Event::Log(format!("  0x{addr:08X}  NO REPLY - possible HANG. Stopping. KL30 power-cycle, then resume from 0x{:08X}.", addr.wrapping_add(step))));
-                hung_at = Some(addr);
-                break;
-            }
-        }
-        if addr >= end || end - addr < step {
-            break; // reached the (inclusive) end, or the next step would pass it
-        }
-        norun_reknocked = false; // new address: allow one re-knock retry again
-        addr += step;
-    }
-    // Power the module down on a clean finish; on a hang leave it as-is for the operator's KL30 cycle.
-    if hung_at.is_none() {
-        mfg_end_session(br, sink).ok();
-    }
-    set_keep_session_alive(prev_keep);
-    set_reuse_exec_probe(prev_exec_probe);
-    sink(Event::Log(format!("mfg mmio-sweep: done. {} mapped address(es) in range:", mapped.len())));
-    for (a, v) in &mapped {
-        sink(Event::Log(format!("    0x{a:08X} = {}{}", fmt_val(*v), if mmio_notable(*v, width) { "  (notable)" } else { "" })));
-    }
-    if let Some(a) = hung_at {
-        sink(Event::Log(format!("  NOTE: stopped on a hang at 0x{a:08X}. KL30 power-cycle; resume with --start 0x{:08X}.", a.wrapping_add(step))));
-    }
-    Ok(())
-}
-
 /// Stage the K/L/K/O frames and trigger the exec. With `verbose`, logs the full per-frame transcript
 /// (each frame + parsed reply) for debugging a stage failure; otherwise stages quietly and logs one
 /// summary line (L-frame count + whether the control byte latched exec-ready). Either way the caller's
@@ -5620,20 +5188,6 @@ fn mfg_read_reply_raw_with_timeout(
 }
 
 
-/// Enter the mfg session over a K+DCAN cable, which can neither switch nor (usually) sense the ignition.
-///
-/// Opens the K-line at 4800 8N1 and streams the knock `@ 01 02 <sel>` paced ~18 ms/byte (one byte per
-/// mailbox tick), CONTINUOUSLY. Per the E46 recipe (nonm_mk60_image.md): the driver has no first-byte
-/// deadline, only the ~130 ms window, and a wrong-position byte merely zeroes the match count - so a
-/// continuous stream catches whichever window the operator opens by cycling the key. We never pause to
-/// "listen": the reply ('j' 0x6A accepted / 'i' 0x69 banner) is caught in the next sequence's inter-byte
-/// captures via a bounded rolling RX buffer. `0x64` is the knock-ack (close, not acceptance).
-///
-/// With `auto_ign` and a cable that wires OBD pin 1 to a modem line, we wait for the KL15 rising edge (the
-/// window re-arms via a software re-boot ~1 tick after it) then burst-stream for ~0.8 s to cover the
-/// window-open jitter, rather than firing once. The ignition state is primed from the current line so an
-/// already-on key isn't read as a fresh edge. Returns the entry reply with the K-line left OPEN on success,
-/// None on cancel. Cancellation is the global `cancel_requested()`.
 /// Best-effort FTDI latency-timer check/tuning for K+DCAN cable OEM mfg knocks (must be called
 /// AFTER `kline_open_fmt`, since macOS VCP resets/holds latency on port config).
 #[allow(unused_variables)]
@@ -5680,6 +5234,8 @@ pub(crate) fn mfg_tune_cable_latency(br: &Bridge, sink: Sink) {
     }
 }
 
+/// Enter the mfg session over a K+DCAN cable: opens 4800 8N1, tunes FTDI latency, and streams
+/// `@ 01 02 <sel>` paced ~18 ms/byte (on-edge burst with `auto_ign`, continuous stream otherwise).
 fn mfg_enter_cable(br: &mut Bridge, _first_delay: u64, sel: u8, auto_ign: bool, sink: Sink) -> Result<Option<Vec<u8>>> {
     br.kline_open_fmt(4800, 1)?; // 4800 8N1
     mfg_tune_cable_latency(br, sink);
@@ -6100,14 +5656,6 @@ fn mfg_try_reuse(br: &mut Bridge, baud: u32, fmt: u8, sink: Sink) -> Option<Vec<
         }
     }
     let raw = matched_raw?;
-    // (1b) READ-ONLY FAST PATH. A plain 0xA4 read needs only a live level-3 session, not descriptor-exec, so
-    //      skip the whole exec-capability probe below. This is what makes fast mmio-sweep fast: reuse costs
-    //      the one level-3 ack above, not a full K/L/K/O exec sequence per address. A half-dead session that
-    //      lied with its 'f' ack just yields a no-reply on the read (caller advances, next reuse re-knocks).
-    if !reuse_exec_probe() {
-        sink(Event::Log("mfg entry: reuse OK - live level-3 session (exec probe skipped; read-only fast path), no ignition cycle.".into()));
-        return Some(raw);
-    }
     // (2) EXEC CAPABILITY PROBE - the one that actually gates reuse. The exec ops need the K/L/K/O DESCRIPTOR
     //     code-exec. A plain 0xA5 write DOES execute on a warm (reused) session, but the descriptor-exec may
     //     NOT re-arm without the module reboot that the knock's KL15 cycle triggers - so a plain-write probe
@@ -6515,20 +6063,6 @@ pub fn mfg_dump_fw(
     mfg_dump(br, off_ms, threshold_mv, first_delay, attempts, 0, fw_top, auto_ign, true, cancel, sink)
 }
 
-
-
-
-
-
-
-// ---- CAN ISO-TP NVM primitives (for the E5 prog-request test; the E46 path stays on K-line above) ----
-
-
-
-
-
-
-
 /// Listen-only CAN sniff for `dur`: emits a [`Event::Can`] per frame and returns the sorted,
 /// de-duplicated set of ids seen.
 pub fn sniff(br: &mut Bridge, dur: Duration, sink: Sink) -> Result<Vec<u16>> {
@@ -6855,9 +6389,8 @@ fn kline_response_timeout(br: &mut Bridge, ms: u64) -> Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::{
-        exec_finalize_p1, exec_frames, exec_stub, exec_write_frame, mcore_build_u32,
-        mfg_build_frame, mfg_parse_reply, mmio_probe_stub, parse_hex_bytes, EXEC_CTRL, EXEC_MARK,
-        REG_SCRATCH,
+        exec_finalize_p1, exec_frames, exec_stub, exec_write_word, mcore_build_u32,
+        mfg_build_frame, mfg_parse_reply, parse_hex_bytes, EXEC_CTRL, EXEC_MARK,
     };
 
     // Real bench capture (dump of 0x1BC36): echo of our 0xA4 'U' frame, then an 0xE5-marked 'r' reply that
@@ -6906,35 +6439,18 @@ mod tests {
     }
 
     #[test]
-    fn mmio_probe_build_and_stub() {
-        // General 32-bit address builder: 0xFF8032 (the known-good UART reg).
+    fn mcore_build_u32_encoding() {
+        // General 32-bit address builder: 0xFF8032 (timer status reg).
         // bytes FF 80 32: load FF (movi 0x7F, bseti 7); lsli 8; load 80 (movi 0, bseti 7), or; lsli 8; or 0x32.
         let a = mcore_build_u32(4, 6, 0x00FF_8032);
-        // movi r4,0x7F=0x67F4 ; bseti r4,7=0x3474 ; lsli r4,8=0x3C84 ; movi r6,0=0x6006 ; bseti r6,7=0x3476 ;
-        // or r4,r6=0x1E64 ; lsli r4,8=0x3C84 ; movi r6,0x32=0x6326 ; or r4,r6=0x1E64
         assert_eq!(a, vec![0x67, 0xF4, 0x34, 0x74, 0x3C, 0x84, 0x60, 0x06, 0x34, 0x76, 0x1E, 0x64, 0x3C, 0x84, 0x63, 0x26, 0x1E, 0x64]);
         // a simple address exercising the no-high-bit path: 0x00401400.
         let b = mcore_build_u32(4, 6, 0x0040_1400);
-        // bytes 40 14 00: movi r4,0x40 (0x6404) ; lsli r4,8 ; movi r6,0x14 ; or r4,r6 ; lsli r4,8
         assert_eq!(b, vec![0x64, 0x04, 0x3C, 0x84, 0x61, 0x46, 0x1E, 0x64, 0x3C, 0x84]);
-
-        // The probe stub: scratch build, sentinel 0x55, zero +1..+8, address build, ld/st, sentinel 0x66, jmp.
-        // halfword (default, 2) -> ld.h r3,(r4,0) ; st.h r3,(r5,2hw=+4).
-        let stub = mmio_probe_stub(0x00FF_8032, 2);
-        assert_eq!(REG_SCRATCH, 0x0040_1400);
-        assert_eq!(&stub[..12], &[0x33, 0x65, 0x61, 0x46, 0x3C, 0x86, 0x1E, 0x65, 0x65, 0x53, 0xB3, 0x05]);
-        // the 12-byte zeroing block: movi r3,0 ; st.b +1/+2/+3 ; st.w +4..+7 ; st.b +8.
-        assert_eq!(&stub[12..24], &[0x60, 0x03, 0xB3, 0x15, 0xB3, 0x25, 0xB3, 0x35, 0x93, 0x15, 0xB3, 0x85]);
-        // after the 18-byte address build (24 + 18 = 42): ld.h ; st.h.
-        assert_eq!(&stub[42..46], &[0xC3, 0x04, 0xD3, 0x25]);
-        assert_eq!(&stub[46..52], &[0x66, 0x63, 0xB3, 0x85, 0x00, 0xCF]);
-        // word (4) -> ld.w/st.w ; byte (1) -> ld.b/st.b.
-        assert_eq!(&mmio_probe_stub(0x00FF_8032, 4)[42..46], &[0x83, 0x04, 0x93, 0x15]);
-        assert_eq!(&mmio_probe_stub(0x00FF_8032, 1)[42..46], &[0xA3, 0x04, 0xB3, 0x45]);
     }
 
-    // The RAM code-exec path (exec_stub + exec_frames) that the kept mmio-read/sweep stubs reuse: lock down
-    // the stub bytes, the K/L/K/O descriptor framing, and the pre-clear write so a drift in either is caught.
+    // The RAM code-exec path (exec_stub + exec_frames): lock down the stub bytes, the K/L/K/O
+    // descriptor framing, and the pre-clear write so a drift in either is caught.
     #[test]
     fn mfg_exec_layout() {
         // descriptor base: control byte sits at descriptor-3 (EXEC_CTRL). Scoped to the test since only the
@@ -6977,9 +6493,9 @@ mod tests {
             let sum = f[1..=len].iter().fold(len as u8, |a, &b| a.wrapping_add(b));
             assert_eq!(*f.last().unwrap(), sum);
         }
-        // the pre-clear write is a 0xA5 'T' to absolute scratch, inside SRAM.
-        let w = exec_write_frame(EXEC_MARK, &[0x00]);
-        assert_eq!(w, mfg_build_frame(b"\xA5T00401400\x00"));
+        // the pre-clear / mailbox write is a 0xA5 'R' 32-bit word write to absolute scratch, inside SRAM.
+        let w = exec_write_word(EXEC_MARK, 0);
+        assert_eq!(w, mfg_build_frame(b"\xA5R0040140000000000\x04"));
     }
 
     #[test]

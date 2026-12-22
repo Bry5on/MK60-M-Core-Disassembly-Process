@@ -153,11 +153,6 @@ Decision table for this probe:
 Note: the descriptor control byte reads `FF` (never `0x80`-armed) on every run - a red herring. The 0x55/0x66
 sentinels prove the stub executes regardless.
 
-## Open items
-- Confirm elevation persists long enough, and across the KL/L-append framing, for a full program sequence.
-- The part reads UNSECURED (security word 0xFFFFFFFF), so no backdoor/mass-erase is needed once we can
-  drive the controller.
-- Elevated halfword reads of the MMC2114-family candidate bases (`0xD0001C` and the other `0xD00000`
-  offsets tried; a single probe of `0x00F60000`) faulted after this elevate on the 818.3 spare
-  (2026-11-26). Not a live flash-controller map from elevated mfg A6 exec. See
-  `e46_m3_mk60_elevated_mmio_findings.md`.
+## Resolution (Dec 2026)
+- **Elevation persistence:** Confirmed — SS4 supervisor elevation (`mfcr r1, ss4` → `PSR.S = 1`) is used in production by the Layer 1 SRAM SBL and Layer 2 Recovery Bootloader (`docs/mk60-bootloader-design.md`).
+- **Flash controller:** The E46/R50 MK60 does **not** use SGFM (`0x00D00000` / `0x00F60000`) or an AN2286 security word at `0x200` (`"LOCK"` is an unreferenced ATE header). The real flash controller is Motorola **CMFR** at `0x00EFFA00`/`0x00EFFA20` (main) and `0x00EFFB00`/`0x00EFFB20` (parity), gated in hardware by `CMFRCTL.EPEE`.

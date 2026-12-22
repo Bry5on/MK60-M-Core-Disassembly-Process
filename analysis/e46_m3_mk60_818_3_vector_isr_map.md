@@ -35,7 +35,8 @@ Distinct targets, counted from the raw image:
 | 60 | `0x17BDC` | `isr_sched_8phase_vec60` | §3 |
 
 The interrupt-vector targets in `32`–`63` all have bit 0 set (handler address OR 1); the exception
-vectors do not. The reason for the odd target is **[open]**; the catalog names use the even address.
+vectors do not. Bit 0 is the M·CORE **alternate-register-file** flag (switches the CPU to the alternate
+register bank on ISR entry; see `PROCESS.md`), and the catalog names use the even address. [C]
 `fault_log_stub` (`0x154A0`) starts with `jmp r15`, so the logging call in the fatal handlers returns
 immediately in this build. [C] Which interrupt-controller source feeds which vector, and where that
 controller is enabled, was not pinned from the image. [open]
@@ -47,13 +48,12 @@ controller is enabled, was not pinned from the image. [open]
 `0x00EFFB00`, `0x00EFFF06`, `0x00EFFF18`, `0x00EFFF1A` and `0x00EFFF40`, and `0x15070` / `0x15074` to the
 RAM clear bounds `0x00400000` / `0x00401800`. [C]
 
-It zeroes the GPRs, sets the stack, clears `SS0`..`SS4`, runs the EFFFxx configuration and handshake
-sequence already described in `e46_m3_mk60_efffxx_elevated_idle_probe.md` (fixed in-image config words, no
-caller input, no target address) and then zeroes RAM `0x400000`..`0x401800`. That sequence runs in place
-from flash once per boot: a boot-time controller configuration step. No code-flash programming path was
-found in this image, and nothing here changes that finding. The sibling names `efff_driver_blob_invoke`
+It zeroes the GPRs, sets the stack, clears `SS0`..`SS4`, runs the `0x00EFFFxx` SIM/FMPLL/GPIO
+boot-time configuration (`0xEFFF02` `SYPCR`, `0xEFFF18`/`1A` FMPLL `SYNCR`/`SYNSR` 14 MHz → 28 MHz,
+`0xEFFB00` CMFR parity MCR) and then zeroes RAM `0x400000`..`0x401800`. No code-flash programming path was
+found in this stock image. The sibling names `efff_driver_blob_invoke`
 (`0x167A2`, computed call into the supervisor MMIO blob `0x3C674`) and the pointer-word labels are in the
-CSV. [C] for the addresses and values, **[open]** for what the EFFFxx registers do beyond that.
+CSV. [C] (See `docs/mk60-bootloader-design.md` for the verified SIM/FMPLL/CMFR register roles.)
 
 The catalog keeps `0x0` as `reset` (that is the vector word), and `0x14E60` as `reset_handler`.
 
@@ -107,9 +107,9 @@ no-on-chip-ADC reading in `mmio_map.md`). Register addresses from the pool words
 
 `asic_qspi_xfer` (`0x3C11C`) resets `0xFFFA1F` / `0xFFFA1C`, writes the command byte to `0xFFFB40` and the
 16-bit data to `0xFFFB20`, asserts the chip select, sets `0xFFFA1A` bit 15, polls `0xFFFA1F` bit 7, clears
-start and reads the response from `0xFFFB00`. [C] Four siblings (`0x3C1B4`, `0x3C21C`, `0x3C284`,
-`0x3C31C`) start with the same `st.b 0 -> 0xFFFA1F`, `st.h 0 -> 0xFFFA1C` pair and run their own frames;
-their individual commands are **[open]** (names are `asic_qspi_xfer_b` ... `_e`, [I]). The generic
+start and reads the response from `0xFFFB00`. [C] Four siblings (`0x3C1AC` `asic_qspi_cmd_xfer_elevated`,
+`0x3C21C`, `0x3C284`, `0x3C31C`) run their own frames (`0x3C1B4` was mid-function after `trap #3`; corrected
+to `0x3C1AC` in `e46_m3_mk60_818_3_names.csv`). The generic
 `qspi_xfer` (`0x3C3F4`) in `e46_mk60_clock_touscan_nvm.md` uses the same registers. Primitives:
 `qspi_tx_byte` `0x3BF90`, `qspi_rx_byte` `0x3BFC8`, `qspi_pin_status_read` `0x3BFE0`. [C]
 
@@ -145,9 +145,9 @@ Labels: `EF8100_CFG`, `ptr_EF8100_cfg`, `ptr_FFFF38`, `ptr_EF8000_cfg`, `ptr_EF8
 
 Bench reading on an 818.3 spare, same elevated A6 method as `e46_m3_mk60_elevated_mmio_findings.md`
 (`0x10A1`, then a read-only load): a halfword sweep found a live block `0xEF8104`..`0xEF8122`
-(fault below `0xEF8104` and from `0xEF8124` up). Every cell read `0x0000` except `0xEF8120 = 0xFFFF`.
-`0xEF811C` read `0x0000`, i.e. not the `0xC0` idle value the family manual gives for SGFMUSTAT, so this
-block is not identified as a flash status register. Reads at `0xEF8000`, `0xEF8004` and `0xEF8100`
+(fault below `0xEF8104` and from `0xEF8124` up). Every cell read `0x0000` except `0xEF8120 = 0xFFFF`;
+this block is not a flash controller (the real flash controller is Motorola **CMFR** at `0x00EFFA00`/`0x00EFFB00`;
+see `docs/mk60-bootloader-design.md`). Reads at `0xEF8000`, `0xEF8004` and `0xEF8100`
 faulted at halfword width and at word width (the `0xEF8000`..`0xEF80FE` word sweep mapped nothing). The
 firmware therefore targets those bases, but the elevated read stub could not see them. [C] for the reads;
 what the bits control is **[open]**. This block is not the `0xEF8200`..`0xEF8503` watchdog / clock-enable /

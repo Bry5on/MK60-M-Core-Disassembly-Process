@@ -132,33 +132,12 @@ control byte at `0x0040113F`. This matches the independently-derived 818.3 descr
 
 ### Reconciliation with the bench tool's `EXEC_CTRL` constant **[C]**
 
-`bench/core/src/ops.rs:1121` defines `EXEC_CTRL = 0x0040_11A7` (and the test-only
-`EXEC_DESC = 0x0040_11AA`, ops.rs:2738). These are **not** the descriptor the handler
-uses. They are referenced only by:
-
-- a diagnostic log read `mfg_read_reply(br, EXEC_CTRL, 1)` (ops.rs:1352-1353), and
-- test assertions (ops.rs:2749-2750).
-
-The O-exec frame is sent **unconditionally** right after that log line (ops.rs:1356-1357);
-the log does not gate anything. During the live run this read printed
-`control byte @0x004011A7: FF (NOT 0x80)` **yet exec still succeeded**, because:
-
-- The real control byte is at `desc-3 = 0x0040113F` (descriptor `0x401142`), and the
-  handler's K-finalize set **that** byte to `0x80` — the handler gates on the real
-  descriptor it computes itself, never on the tool's constant.
-- The stub's marker landed at `0x00401400` because that address is **absolute, baked
-  into the stub bytes** (`EXEC_MARK`/`REG_SCRATCH = 0x401400`), independent of the
-  descriptor.
-- Planting is **handler-driven**: the tool sends only A6 `K`/`L`/`O` opcodes + data;
-  the handler places the descriptor and stub at its own computed location. The tool
-  never writes to `0x4011A7`/`0x4011AA`.
-
-So `EXEC_CTRL`/`EXEC_DESC` are **wrong for 818.3 (M3) but harmless** — they only make
-one diagnostic log line misleading ("NOT 0x80" even on a successful exec). Proposed
-tool fix (doc note; not applied here): make the control-byte log read `desc-3` of the
-real descriptor (`0x0040113F` for the level-3 case the tool targets), or drop the
-constants, since they are purely informational. **[open]** for Bryson to approve the
-code change; the handler behaviour itself is fully resolved.
+`bench/core/src/ops.rs` defines `EXEC_CTRL = 0x0040_11A7` (and `EXEC_DESC = 0x0040_11AA` in unit tests).
+These are **not** the per-variant descriptor the handler uses on 818.3 (`0x0040113F` / `0x00401142`) — the
+bench tool now dynamically discovers the live descriptor per session via zero-overflow mailbox discovery
+(`ops.rs` `mfg_discover_mailbox`), while keeping `EXEC_CTRL` only as a legacy diagnostic reference.
+Planting is **handler-driven**: the tool sends only A6 `K`/`L`/`O` opcodes + data; the handler places the
+descriptor and stub at its own computed location.
 
 ## Flash / EFFFxx: no native program/erase sub-command **[C]**
 

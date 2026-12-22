@@ -17,7 +17,7 @@ Addresses below are 818.3 unless a ZCP twin is named. Confidence: **[C]** confir
 
 The vehicle controller is a Motorola TouCAN (MCR / ESTAT / IMASK / IFLAG, and TIMER at base+`0x0A` read after a mailbox access to unlock the buffer), not a generic FlexCAN block. Its register block is `0xFFFC80`..`0xFFFCA7` and its 16 mailboxes are `0xFFFD00`..`0xFFFDFF` **[C]** (`e46_mk60_clock_touscan_nvm.md` §1).
 
-The sensor instance is programmed from its own header (`0x3F7CD`) and its own sample point (71.4 %, vehicle bus 64.3 %; see bit timing below). `can_controller_init` (`0x158B4`) takes a bus index and selects the base, with a per-bus state byte at `0x401134` / `0x401136`. Whether `0x7FFC80` is a true second controller or an alias of the first is still **[?]** (the same open item as in `zcp_can_frames.md`).
+The sensor instance is programmed from its own header (`0x3F7CD`) and its own sample point (71.4 %, vehicle bus 64.3 %; see bit timing below). `can_controller_init` (`0x158B4`) takes a bus index and selects the base, with a per-bus state byte at `0x401134` / `0x401136`. Live hardware bringup later confirmed `0x7FFC80` is a true independent **TouCAN B** controller (sensor bus on dual-CAN E46, primary bus on single-CAN R50 `862.3`; see `docs/mk60-bootloader-design.md`) **[C]**.
 
 The 10 ms body runs the vehicle-bus task and a separate sensor-bus task. A tick is that 10 ms body **[C]** as the design assumption used everywhere in this map; the hardware timer was not re-traced for this note.
 
@@ -268,7 +268,6 @@ Layouts, identifiers, periods, timeouts and the (field−1) bit-timing recipe ma
 
 ## Open questions
 
-- Whether `0x7FFC80` is a true second controller or an alias. The sensor instance has its own header and sample point; the alias question stays **[?]**.
 - Message-record bytes 8..9, and flag bits other than `0x08`.
 - Which interrupt-controller source enables vector 40. `isr_can_vec40` is the vehicle TouCAN ISR; pack and unpack stay on the 10 ms poll.
 - Which RX frames own the `0xA0010` slots (`fault_a0010_set_748` / `fault_a0010_latch_748`) and the extra `0xA0008` thunk `fault_report_thunk_1dd14`. The `0x316` / `0x329` posters of `0xA0008` are already named.
