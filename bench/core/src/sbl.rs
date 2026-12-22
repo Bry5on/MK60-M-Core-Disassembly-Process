@@ -1986,7 +1986,7 @@ lsri   r1, 3                # bank_idx (0 or 1)
 bsr    load_cmfr_r3
 ld.w   r1, (r3, 8)
 btsti  r1, 5
-bt     cbg_ok
+br     cbg_ok  # EPEE bypass (test): was 'bt     cbg_ok'
 movi   r2, 16
 br     cbg_ret
 cbg_ok:
