@@ -1358,14 +1358,17 @@ impl App {
             let green = egui::Color32::from_rgb(70, 220, 130);
             let green_fill = egui::Color32::from_rgb(42, 160, 92);
 
-            let (status_txt, status_col) = match prompt {
-                ops::IgnPrompt::TurnOff => ("action needed", amber),
-                ops::IgnPrompt::Countdown { .. } => ("waiting...", amber),
-                ops::IgnPrompt::TurnOn => ("ready!", green),
-                ops::IgnPrompt::Clear => ("idle", egui::Color32::from_rgb(130, 130, 130)),
+            let (hdr_title, status_txt, status_col) = match prompt {
+                ops::IgnPrompt::TurnOff => ("IGNITION CYCLE  —  BOOTLOADER", "action needed", amber),
+                ops::IgnPrompt::Countdown { .. } => ("IGNITION CYCLE  —  BOOTLOADER", "waiting...", amber),
+                ops::IgnPrompt::TurnOn => ("IGNITION CYCLE  —  BOOTLOADER", "ready!", green),
+                ops::IgnPrompt::MfgTurnOff => ("IGNITION CYCLE  —  OEM MFG", "action needed", amber),
+                ops::IgnPrompt::MfgTurnOn => ("IGNITION CYCLE  —  OEM MFG", "ready!", green),
+                ops::IgnPrompt::MfgCycle => ("IGNITION CYCLE  —  OEM MFG", "action needed", amber),
+                ops::IgnPrompt::Clear => ("IGNITION CYCLE", "idle", egui::Color32::from_rgb(130, 130, 130)),
             };
             ui.horizontal(|ui| {
-                ui.label(egui::RichText::new("IGNITION CYCLE").weak().small());
+                ui.label(egui::RichText::new(hdr_title).weak().small());
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.label(egui::RichText::new(status_txt).small().color(status_col));
                 });
@@ -1422,6 +1425,46 @@ impl App {
                         "MK60 powered down".to_string(),
                         "turn ON".to_string(),
                         "Ready — turn ignition ON now to enter the Recovery Bootloader.".to_string(),
+                    )
+                }
+                ops::IgnPrompt::MfgTurnOff => {
+                    p.rect_filled(rect, rounding, amber);
+                    p.rect_filled(
+                        rect.shrink(1.5),
+                        egui::Rounding::same(4.5),
+                        egui::Color32::from_rgb(44, 34, 16),
+                    );
+                    (
+                        "TURN IGNITION OFF".to_string(),
+                        amber,
+                        "ignition ON".to_string(),
+                        "turn OFF (no wait)".to_string(),
+                        "Entering OEM manufacturing mode — turn ignition OFF, then back ON as soon as this turns green (no 10 s wait needed). Cancel with the top-bar X.".to_string(),
+                    )
+                }
+                ops::IgnPrompt::MfgTurnOn => {
+                    p.rect_filled(rect, rounding, green_fill);
+                    (
+                        "TURN IGNITION ON NOW".to_string(),
+                        vis.strong_text_color(),
+                        "OEM mfg armed".to_string(),
+                        "turn ON".to_string(),
+                        "Ready — turn ignition ON now to enter OEM manufacturing mode.".to_string(),
+                    )
+                }
+                ops::IgnPrompt::MfgCycle => {
+                    p.rect_filled(rect, rounding, amber);
+                    p.rect_filled(
+                        rect.shrink(1.5),
+                        egui::Rounding::same(4.5),
+                        egui::Color32::from_rgb(44, 34, 16),
+                    );
+                    (
+                        "CYCLE IGNITION OFF -> ON".to_string(),
+                        amber,
+                        "streaming knock".to_string(),
+                        "repeat until entry".to_string(),
+                        "Manual cable mode — cycle ignition OFF then ON (no wait needed) until OEM manufacturing mode connects. Cancel with the top-bar X.".to_string(),
                     )
                 }
                 ops::IgnPrompt::Clear => (
@@ -3094,7 +3137,7 @@ impl eframe::App for App {
                 .stick_to_bottom(true)
                 .show(ui, |ui| {
                     ui.add(
-                        egui::Label::new(egui::RichText::new(self.log.join("\n")).monospace())
+                        egui::Label::new(egui::RichText::new(self.log.join("\n")).monospace().weak())
                             .selectable(true),
                     );
                 });

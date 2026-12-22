@@ -11,16 +11,22 @@ use anyhow::{anyhow, ensure, Result};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-/// Live on-car ignition-cycle guidance emitted while waiting for a cold-boot knock.
+/// Live on-car ignition-cycle guidance emitted while waiting for a bootloader or OEM mfg knock.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum IgnPrompt {
-    /// Ignition is currently ON — prompt the user to turn it OFF so the MK60 can power down.
+    /// Bootloader cold-boot: ignition is currently ON — turn it OFF so the MK60 can power down.
     TurnOff,
-    /// Ignition is OFF and counting down (`remaining_secs` = `total_secs..=1`).
+    /// Bootloader cold-boot: ignition is OFF and counting down (`remaining_secs` = `total_secs..=1`).
     Countdown { remaining_secs: u8, total_secs: u8 },
-    /// Countdown finished (or ignition was already OFF on entry) — prompt the user to turn ON now.
+    /// Bootloader cold-boot: ready — turn ignition ON now.
     TurnOn,
-    /// Dismiss the popup (rising edge sensed, cancelled, or operation finished).
+    /// OEM mfg entry (no 10 s wait): ignition is ON — turn it OFF, then immediately back ON.
+    MfgTurnOff,
+    /// OEM mfg entry (no 10 s wait): ignition is OFF — turn it ON now.
+    MfgTurnOn,
+    /// OEM mfg manual cable stream (no ignition sense): cycle ignition OFF then ON repeatedly.
+    MfgCycle,
+    /// Dismiss the inline banner (rising edge sensed, cancelled, or operation finished).
     Clear,
 }
 
@@ -5244,6 +5250,11 @@ fn mfg_enter_cable(br: &mut Bridge, _first_delay: u64, sel: u8, auto_ign: bool, 
     if auto_ign {
         // Prime from the current line so an already-on key isn't read as a fresh edge.
         let mut last_high = br.modem_lines().map(|l| l.ignition()).unwrap_or(false);
+        sink(Event::IgnPrompt(if last_high {
+            IgnPrompt::MfgTurnOff
+        } else {
+            IgnPrompt::MfgTurnOn
+        }));
         sink(Event::Log(if last_high {
             "mfg cable entry: auto-ignition on, but the ignition is ALREADY ON. Cycle it now (OFF, then ON) to arm the knock. Watching modem lines (CTS/DSR/CD/RI)...".into()
         } else {
@@ -5268,6 +5279,7 @@ fn mfg_enter_cable(br: &mut Bridge, _first_delay: u64, sel: u8, auto_ign: bool, 
         let mut lead_i = 0usize;
         loop {
             if cancel_requested() {
+                sink(Event::IgnPrompt(IgnPrompt::Clear));
                 return Ok(None);
             }
             let lines = br.modem_lines().unwrap_or_default();
@@ -5280,12 +5292,16 @@ fn mfg_enter_cable(br: &mut Bridge, _first_delay: u64, sel: u8, auto_ign: bool, 
                 )));
                 last_line_log = Instant::now();
             }
+            if !high && last_high {
+                sink(Event::IgnPrompt(IgnPrompt::MfgTurnOn));
+            }
             let rising = high && !last_high;
             last_high = high;
             if !rising {
                 std::thread::sleep(Duration::from_millis(4));
                 continue;
             }
+            sink(Event::IgnPrompt(IgnPrompt::Clear));
             let from_sticky = lead_i == 0 && sticky != u64::MAX;
             let lead = order[lead_i % order.len()];
             lead_i += 1;
@@ -5297,6 +5313,7 @@ fn mfg_enter_cable(br: &mut Bridge, _first_delay: u64, sel: u8, auto_ign: bool, 
             let deadline = Instant::now() + Duration::from_millis(300);
             while Instant::now() < deadline {
                 if cancel_requested() {
+                    sink(Event::IgnPrompt(IgnPrompt::Clear));
                     return Ok(None);
                 }
                 let seq = cable_stream_knock(br, sel, GAP);
@@ -5315,8 +5332,10 @@ fn mfg_enter_cable(br: &mut Bridge, _first_delay: u64, sel: u8, auto_ign: bool, 
                 }
             }
             sink(Event::Log(format!("  no acceptance at +{lead} ms; cycle the ignition again (sweep continues).")));
+            sink(Event::IgnPrompt(IgnPrompt::MfgTurnOff));
         }
     } else {
+        sink(Event::IgnPrompt(IgnPrompt::MfgCycle));
         sink(Event::Log(
             "mfg cable entry: streaming the knock at 4800 8N1 - cycle the ignition OFF then ON (repeatedly) and leave this running; on the knock-ack it STOPS and listens quietly for the accept.".into(),
         ));
@@ -5324,12 +5343,14 @@ fn mfg_enter_cable(br: &mut Bridge, _first_delay: u64, sel: u8, auto_ign: bool, 
         let mut acks: u64 = 0;
         loop {
             if cancel_requested() {
+                sink(Event::IgnPrompt(IgnPrompt::Clear));
                 return Ok(None);
             }
             let seq = cable_stream_knock(br, sel, GAP);
             seqs += 1;
             if seq.iter().any(|&b| b == 0x6A || b == 0x69) {
                 // Caught inside the knock itself (rare) - the accept arrived before we could settle.
+                sink(Event::IgnPrompt(IgnPrompt::Clear));
                 sink(Event::Log(format!("mfg cable entry: ACCEPTED after {seqs} sequence(s). Session live.")));
                 return Ok(Some(seq));
             }
@@ -5341,6 +5362,7 @@ fn mfg_enter_cable(br: &mut Bridge, _first_delay: u64, sel: u8, auto_ign: bool, 
                     sink(Event::Log("  knock-ack 0x64 seen - selection already sent; going quiet to catch the accept (no more knock bytes).".into()));
                 }
                 if let Some(win) = cable_resolve_ack(br, &seq, sink) {
+                    sink(Event::IgnPrompt(IgnPrompt::Clear));
                     sink(Event::Log(format!("mfg cable entry: ACCEPTED after {seqs} sequence(s), {acks} ack(s). Session live.")));
                     return Ok(Some(win));
                 }
@@ -5477,9 +5499,15 @@ fn mfg_enter_oncar(
     } else {
         Some(Instant::now() - Duration::from_secs(1))
     };
+    let mut prompted_on = !last_high;
     let mut adc_errs: u32 = 0;
     const MIN_OFF_DEBOUNCE: Duration = Duration::from_millis(100);
     const MAX_ADC_ERRS: u32 = 4;
+    sink(Event::IgnPrompt(if last_high {
+        IgnPrompt::MfgTurnOff
+    } else {
+        IgnPrompt::MfgTurnOn
+    }));
     sink(Event::Log(if last_high {
         "mfg on-car entry: ignition is ALREADY ON - cycle it (OFF, then ON) to arm the knock. Watching A5...".into()
     } else {
@@ -5498,6 +5526,7 @@ fn mfg_enter_oncar(
     let mut last_log = Instant::now() - Duration::from_secs(10);
     loop {
         if cancel_requested() {
+            sink(Event::IgnPrompt(IgnPrompt::Clear));
             br.kline_close().ok();
             return Ok(None);
         }
@@ -5509,6 +5538,7 @@ fn mfg_enter_oncar(
             Err(e) => {
                 adc_errs += 1;
                 if adc_errs >= MAX_ADC_ERRS {
+                    sink(Event::IgnPrompt(IgnPrompt::Clear));
                     anyhow::bail!(
                         "Gauge.S A5 ADC read failed {adc_errs} times in a row ({e}) — dongle stalled or disconnected."
                     );
@@ -5524,7 +5554,11 @@ fn mfg_enter_oncar(
             last_log = Instant::now();
         }
         if !high {
-            low_since.get_or_insert_with(Instant::now);
+            let since = *low_since.get_or_insert_with(Instant::now);
+            if !prompted_on && since.elapsed() >= MIN_OFF_DEBOUNCE {
+                sink(Event::IgnPrompt(IgnPrompt::MfgTurnOn));
+                prompted_on = true;
+            }
             last_high = false;
             std::thread::sleep(Duration::from_millis(5));
             continue;
@@ -5539,6 +5573,8 @@ fn mfg_enter_oncar(
             std::thread::sleep(Duration::from_millis(5));
             continue;
         }
+        sink(Event::IgnPrompt(IgnPrompt::Clear));
+        prompted_on = false;
         let lead = order[lead_i % order.len()];
         lead_i += 1;
         // Quiet settle FIRST, then stream. The module software-reboots on the KL15 edge and needs ~1 tick +
@@ -5559,6 +5595,7 @@ fn mfg_enter_oncar(
         let deadline = Instant::now() + Duration::from_millis(200);
         while Instant::now() < deadline {
             if cancel_requested() {
+                sink(Event::IgnPrompt(IgnPrompt::Clear));
                 br.kline_close().ok();
                 return Ok(None);
             }
@@ -5579,6 +5616,7 @@ fn mfg_enter_oncar(
         }
         br.kline_close().ok(); // keep K-line closed again while waiting for the next ignition cycle
         sink(Event::Log(format!("  no acceptance at +{lead} ms; cycle the ignition again (next: +{} ms).", order[lead_i % order.len()])));
+        sink(Event::IgnPrompt(IgnPrompt::MfgTurnOff));
     }
 }
 
