@@ -1,9 +1,8 @@
 # E46 MK60 — 95040 config EEPROM layout
 
-Hand-written note (2026-11-23). Companion to `e46_m3_mk60_kline_access_and_flash.md` (NVM job layer
-and the factory `0xA5 'X'` single-byte EEPROM write), `kwp_dispatch.md` / `kwp_sid22.md` (the KWP
-`0x1A`/`0x3B`/`0x23`/`0x3D` paths that reach the EEPROM) and `program_request_record.md` (which notes
-the E46 block directory lives in flash). This maps the **serial 95040 config EEPROM** of an E46 MK60
+Hand-written note (2026-11-23). Companion to `kwp_dispatch.md` / `kwp_sid22.md` (the KWP
+`0x1A`/`0x3B`/`0x23`/`0x3D` paths that reach the EEPROM) and `e46_mk60_clock_touscan_nvm.md` (SPI
+EEPROM driver). This maps the **serial 95040 config EEPROM** of an E46 MK60
 (VIN, coding, counters) — the separate SPI part, not the on-chip program flash.
 
 Unlike most notes here, the offsets below were read from **four live 512-byte 95040 dumps of a bench
@@ -17,7 +16,7 @@ Confidence: **[C]** confirmed against the dumps and/or the 820.3 listing, **[I]*
 
 Every data byte in the 95040 is stored **bitwise inverted**: logical value = `raw XOR 0xFF`. A raw
 read (CH341A etc.) must be XORed with `0xFF` before any field below reads correctly; an erased cell
-(raw `0xFF`) is logical `0x00`. This matches the NVM driver in `e46_m3_mk60_kline_access_and_flash.md`
+(raw `0xFF`) is logical `0x00`. This matches the SPI EEPROM driver in `e46_mk60_clock_touscan_nvm.md`
 (reads return `~rx`), and is confirmed on hardware: the VIN at 0x150 only reads as ASCII after
 inversion. **All offsets/values below are logical (post-inversion).** [C]
 

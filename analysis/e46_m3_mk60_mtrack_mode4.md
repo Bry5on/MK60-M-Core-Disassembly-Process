@@ -2,7 +2,7 @@
 
 2026-11-20. Read-only analysis of the 818.3 (non-ZCP E46 M3) Continental Teves MK60 image. This is a map of what live M-track mode changes in the firmware, not a procedure for writing a BIN or a car.
 
-Companion documents: `zcp_m_track_mode.md` (ZCP / non-M twins of the same consumers), `e46_m3_non_zcp_mk60_image.md` (how this image sits between those two), `e46_m3_dataset10_vs_zcp.md` (dataset-10 `r_ref` and the numeric mode-1 / mode-4 oversteer bars), `e46_m3_mk60_can_map.md` (both CAN buses; `0x615` does not write the mode), `e46_m3_mk60_traction_control.md` (TCS slip chain and the `0x153` torque request), `e46_m3_mk60_gauge_s_validation.md` (Gauge.S predictor check), `e46_m3_mk60_tooling_status.md` (M·CORE tooling and coverage of the Ghidra recovery), `e46_m3_mk60_818_3_function_names.md` (named functions and RAM / table labels on this recovery, with `e46_m3_mk60_818_3_names.csv`).
+Companion documents: `zcp_m_track_mode.md` (ZCP / non-M twins of the same consumers), `e46_m3_non_zcp_mk60_image.md` (how this image sits between those two), `e46_m3_dataset10_vs_zcp.md` (dataset-10 `r_ref` and the numeric mode-1 / mode-4 oversteer bars), `e46_m3_mk60_can_map.md` (both CAN buses; `0x615` does not write the mode), `e46_m3_mk60_traction_control.md` (TCS slip chain and the `0x153` torque request), `e46_m3_mk60_818_3_function_names.md` (named functions and RAM / table labels on this recovery, with `e46_m3_mk60_818_3_names.csv`).
 
 ## What M-track is on this image
 

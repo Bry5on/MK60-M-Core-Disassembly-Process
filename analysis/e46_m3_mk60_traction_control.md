@@ -2,7 +2,7 @@
 
 2026-11-20. Read-only analysis of the 818.3 (non-ZCP E46 M3) Continental Teves MK60 image. This is a map of the ASC / TCS slip chain, how M-track changes the slip targets, and how a torque request is packed onto CAN `0x153`. It is not a procedure for writing a BIN or a car.
 
-Companion documents: `e46_m3_mk60_can_map.md` (both buses, every RX/TX, the `0x153` byte layout, and the finding that `0x615` never drives the mode), `e46_m3_mk60_mtrack_mode4.md` (the wider bars and the GPIO button that actually sets mode 4), `e46_m3_mk60_gauge_s_validation.md` (how those `0x153` / wheel-speed signals check against a Gauge.S predictor), `e46_m3_dataset10_vs_zcp.md` (dataset-10 `r_ref` and the numeric mode-1 / mode-4 oversteer bars), `e46_m3_mk60_818_3_function_names.md` (named functions and RAM, with `e46_m3_mk60_818_3_names.csv`), `zcp_can_frames.md` / `zcp_m_track_mode.md` (ZCP twins; several RAM addresses are shifted).
+Companion documents: `e46_m3_mk60_can_map.md` (both buses, every RX/TX, the `0x153` byte layout, and the finding that `0x615` never drives the mode), `e46_m3_mk60_mtrack_mode4.md` (the wider bars and the GPIO button that actually sets mode 4), `e46_m3_dataset10_vs_zcp.md` (dataset-10 `r_ref` and the numeric mode-1 / mode-4 oversteer bars), `e46_m3_mk60_818_3_function_names.md` (named functions and RAM, with `e46_m3_mk60_818_3_names.csv`), `zcp_can_frames.md` / `zcp_m_track_mode.md` (ZCP twins; several RAM addresses are shifted).
 
 Addresses below are 818.3 unless a ZCP twin is named. Confidence: **[C]** confirmed in this image’s tables or decompiled text; **[I]** inferred from a clear data-flow or a twin in the public ZCP write-up, with 818.3 RAM confirmed; **[?]** still open.
 

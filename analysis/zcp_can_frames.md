@@ -91,52 +91,15 @@ extra signal is in the bytes/bits their signal lists leave unassigned. Mapping e
   i.e. **two whole free bytes plus ~9 scattered bits (~25 free bits)**, all already transmitted (as zero/stale,
   since no getter writes them).
 
-**Fitting brake pressure.** Brake pressure comes out over KWP (`21 06`) as two bytes per circuit, two circuits.
-Placement options in the existing transmit set:
+**Brake-pressure source (traced).** Brake pressure is not transmitted on CAN in stock ZCP firmware; it comes
+out over KWP (`21 06`, SID 0x21 local-id 6, dispatcher `0x321BC` → handler `0x322CA`) as two 16-bit signed
+words in RAM:
 
-- **8-bit per circuit — fits with no new frame.** Put circuit 1 in **0x1F3 byte 2** and circuit 2 in
-  **0x1F3 byte 6**: the two fully-free bytes, one per circuit, no bit-packing. Costs resolution (one byte per
-  circuit instead of two).
-- **~12-bit per circuit — also fits in 0x1F3.** ~24 bits (2 × 12) can be packed across byte 2, byte 6 and the
-  scattered free bits (byte 4 bits 3..5, byte 7 bits 1,2,4,5,6).
-- **Full 16-bit per circuit (as KWP reports it) — does not fit the existing frames.** Two 16-bit fields need
-  32 bits; the total free space across all three transmit frames is only ~27 bits (0x1F3 ~25 + 0x153 2), and
-  there are no four *contiguous* free bytes anywhere (0x1F3 offers two, non-adjacent). So both full values do
-  not fit even bit-packed. A full-resolution pair would need a new transmitted message record in the
-  table-driven layer (new identifier, DLC 4, transmit flag 0x08, period in record byte 6, a signal list, and
-  signal-table getter entries), with the transmit scheduler 0x1C470's record range widened past 0..2.
-
-**Brake-pressure source (traced).** A CAN getter for a new signal reads a RAM word; the brake-pressure words are
-the ones the KWP `21 06` read returns. `21 06` is the SID-0x21 (readDataByLocalIdentifier) local-id-6 branch:
-the SID-0x21 dispatcher `0x321BC` reads the requested local id at `*0x323FC` and jumps to `0x322CA` for id 6.
-That handler returns four 16-bit RAM words — `0x400984`, `0x400988`, `0x40099E`, `0x40098C` (response bytes
-0xA..0xB, 0xC..0xD, 0xE..0xF, 0x10..0x11) — plus four high-bytes from getter `0x1708E(0,1,2,0x13)` (bytes
-6..9) and the byte `0x400906` (byte 0x12).
-
-Of the four words, **`0x400984` and `0x400988` are the two brake-circuit pressures**. In the acquisition
-`FUN_0x24D26` they are a matched pair: each is read, scaled in place by the same routine `0x24FB0`, and written
-back (`0x24D32`/`0x24D3C` for `0x400984`, `0x24D54`/`0x24D5A` for `0x400988`), and `FUN_0x24D9C` immediately
-after is a divergence/fault monitor over them — the signature of two instances of one measured quantity, one
-per circuit, which is what "two bytes per circuit, four total" describes. The other response pair
-(`0x40098C`/`0x40099E`) is scaled by a different routine `0x24FB8` and is a different quantity. So a `0x1F3`
-getter would read **`0x400984` (front) and `0x400988` (rear), 16-bit signed each**; the 8-bit-per-circuit
-option takes the high byte of each. Confirmed against a working Gauge.S `21 06` decode: front at response data
-offset 6, rear at offset 8 (the handler's data payload starts 4 bytes into the buffer, so offset 6 →
-buffer 0xA = `0x400984`, offset 8 → buffer 0xC = `0x400988`), value `signed(x,2) / 100` → bar, i.e. `0x24FB0`
-scales to centibar (0.01 bar/count).
-
-**Preferred full-resolution route: port the AWD variant's 0x1F8 frame.** The AWD non-M E46 MK60 reportedly
-already transmits brake pressure on its own vehicle-bus frame **0x1F8** (unverified; to be confirmed by dumping
-that module). `0x1F8` is not transmitted or received by the ZCP, so it is a free identifier here, and it sits in
-the DSC cluster's id block (0x1F0/0x1F3/0x1F5). Because the CAN layer is table-driven and the record/list/signal
-tables are byte-for-byte identical across these MK60 builds, that frame is portable: add its 12-byte message
-record, its signal list, and its signal-table getter entries to the ZCP tables, point the getters at the ZCP's
-brake-pressure words (`0x400984` front / `0x400988` rear), and widen the transmit scheduler `0x1C470`'s record
-range past 0..2. This yields a dedicated 8-byte frame carrying both circuits at full 16-bit with the factory
-getter/scaling and a standard identifier, rather than squeezing reduced-resolution fields into 0x1F3's spare
-bits. It needs the AWD module dumped (to read its 0x1F8 record, list and getters) and is otherwise the same
-table-addition. If factory-standard decoding is not required and only the data is wanted, the 0x1F3 spare-bit
-options above still work without a second module.
+- **`0x400984`** (front circuit) and **`0x400988`** (rear circuit), scaled in `FUN_0x24D26` by `0x24FB0` to
+  centibar (`0.01 bar/count`, with `FUN_0x24D9C` running the circuit divergence monitor). Confirmed against a
+  working `21 06` decode: response bytes `0xA..0xB` = `0x400984` (front) and `0xC..0xD` = `0x400988` (rear),
+  value `signed(x, 2) / 100` → bar. The other two words in `21 06` (`0x40098C` / `0x40099E`) are scaled by
+  `0x24FB8` and represent a different quantity.
 
 ## Received frames on the vehicle bus
 

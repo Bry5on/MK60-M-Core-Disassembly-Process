@@ -1,6 +1,6 @@
 # ZCP MK60 — mfg protocol write + code-execution path
 
-> **Update (Dec 2026):** Sections 1–3 remain the canonical trace of the ZCP `0xA5`/`0xA6` write/exec path. The flash-controller & open-milestone notes in §§4–5 (SGFM `0x00D00000`, OnCE/BDM, open CAN dump, open watchdog) are **resolved & superseded**: the flash controller is **CMFR** (`0x00EFFA00`/`0x00EFFB00`), CAN dumping (`mfg-can-dump`, `dump-binary --can`) and full Layer 1/2 flashing are implemented and verified, and the watchdog is the external Safety ASIC QSPI dual-LFSR (`~7.0 ms` kick). See [`docs/mk60-bootloader-design.md`](../docs/mk60-bootloader-design.md).
+> **Update (Dec 2026):** Sections 1–3 are the canonical trace of the ZCP `0xA5`/`0xA6` RAM write & exec path. Full live flashing (Motorola **CMFR** at `0x00EFFA00`/`0x00EFFB00`), 500 kbps TouCAN dumping, Safety ASIC QSPI keep-alive, and the Layer 1 SRAM SBL / Layer 2 Recovery Bootloader are documented in [`docs/mk60-bootloader-design.md`](../docs/mk60-bootloader-design.md).
 
 Hand-written trace (2026-11-17; updated 2026-11-25), companion to `zcp_mk60_image.md`. Not pipeline output. Covers the
 manufacturing (mfg_test_cycle) protocol's **memory-write** and **code-execution** primitives on the E46 M3
@@ -34,8 +34,8 @@ writes (`0xA5`) at **access level 1** [doc]. Live E46 818.3 probing required acc
 SRAM writes (level 2 is free on that unit: `0xA3` with param 32 raised the level and replied `f`/`2`). A5
 RAM writes are proven — see §4.
 
-Note on flash: `0xA5` writes are plain stores. M·CORE flash needs the SGFM program/erase sequence
-(see §4), and the app image has **no flash-writing code** (`zcp_mk60_image.md`). So `0xA5` into a flash
+Note on flash: `0xA5` writes are plain stores. M·CORE CMFR flash requires the supervisor-only CMFR program/erase
+sequence (`docs/mk60-bootloader-design.md`), and the app image has **no flash-writing code** (`zcp_mk60_image.md`). So `0xA5` into a flash
 address (0x0..0x3FFFF) will not program flash — but `0xA5` into **RAM (0x400000+) works**, which is the basis
 for everything below.
 
@@ -99,9 +99,8 @@ long-frame `K`/`L`/`Q` commands that build that buffer). It is reached by **`0xA
 
 Gating before the `jsr` (not fully pinned) [dis]: a flag byte **0x4006ED** (bit 7) and a control byte at
 **descriptor-3**, checked against r13 (0x80/0x81/0x82). The 0x82 path branches to 0x1BE1E (not the jsr); the
-jsr is in the bit7-clear / 0x80-0x81 path. The `jsr` itself needs access level **≥ 3** (818.3 image; see
-`e46_m3_mk60_kline_access_and_flash.md`). That matches the bench sequence in §4, which raises to level 3
-with `0xA3` before execute.
+jsr is in the bit7-clear / 0x80-0x81 path. The `jsr` itself needs access level **≥ 3**, matching the
+bench sequence in §4, which raises to level 3 with `0xA3` before execute.
 
 ### The 0xA6 long-frame commands (descriptor builders) [doc]
 - `M` — set the active request descriptor's header byte (0x1BBB2 non-M / 0x1BDCA-family ZCP).
@@ -121,10 +120,8 @@ executes it via this path**. A hidden bootloader is not required to get code run
 that lets outside code in. (The parent docs' "reprogramming must come from outside" is about the app image
 having no resident loader — which is still true.)
 
-The RAM write and the `jsr` have been demonstrated on hardware. The SGFM controller, privilege rule,
-and command-buffer sequence are identified from the [*MMC2114*](../docs/references/MMC2114D_Rev1_Apr2002.pdf) manual (below). A live program or erase
-has **not** been demonstrated. This path writes and executes **SRAM only** until a supervisor stub
-drives SGFM.
+The RAM write and the `jsr` are proven on hardware and serve as the SRAM bootstrap path for the flasher
+(`docs/mk60-bootloader-design.md`).
 
 ### Bench-proven sequence (Heinz, NAM3 forum post #147, 20 Nov 2026)
 
@@ -141,96 +138,26 @@ Source: [NA M3 Forums — Flashing the MK60 with ZCP software](https://nam3forum
 them:
 
 - ZCP usual `'O'` descriptor: **`0x401060`** (or `0x40116C`; see §3). Jump = descriptor + halfword[0] + 6.
-- 818.3 usual level-3 `'O'` descriptor: **`0x401142`**. Same jump rule. See
-  `e46_m3_mk60_kline_access_and_flash.md`.
+- 818.3 usual level-3 `'O'` descriptor: **`0x401142`**. Same jump rule.
 
 ### Access levels (image + live E46 818.3)
 
 - `0xA5` SRAM writes need access level **≥ 2**. On E46, level 2 is free: `0xA3` with param 32 raised the
   level and replied `f`/`2`.
-- `0xA6` `jsr` into RAM needs access level **≥ 3** (already documented from the 818.3 image; matches Heinz
-  raising to level 3 with `0xA3` before exec).
+- `0xA6` `jsr` into RAM needs access level **≥ 3** (matches raising to level 3 with `0xA3` before exec).
 
 ### Framing and session (live 818.3)
 
-Working `0xA4` reads used **8 ASCII hex digits** for the address (e.g. `A4 55` + `00400000`…), not raw
-binary address bytes. `0xA5` writes should use the same ASCII-hex address encoding. The tool adds length
-and checksum; paste class + sub + params only.
+Working `0xA4` reads use **8 ASCII hex digits** for the address (e.g. `A4 55` + `00400000`…), not raw
+binary address bytes; `0xA5` writes use the same ASCII-hex address encoding. A single persistent session
+is required across `A3` → `A5` → `A4`/`A6` (implemented in `bench/` for both Gauge.S and K+DCAN cables).
 
-Same-session constraint: over K+DCAN with MK60 Tool, every Send re-issues the knock, which reboots the
-module and wipes SRAM and the access level, so `A3` → `A5` → `A4`/`A6` cannot complete in one session.
-**Gauge.S** does the knock dongle-side and keeps one session alive across those frames — required for the
-write+exec sequence.
+### Downstream use (flash & CAN)
 
-### Milestones
-
-1. **Prove the RAM write.** `0xA5`-write a scratch RAM word and read it back with `0xA4`. **Demonstrated by
-   Heinz (#147)** on an 818.3-class unit (`0xA5` to `0x00401400`).
-2. **Prove code execution.** Stage a routine that writes a marker to a scratch RAM word, trigger it
-   (`0xA6` **K / L / K / O**), and read the word. **Demonstrated by Heinz (#147)**: marker `0x5A` at
-   `0x00401400`. Nothing written to flash.
-3. **Read-only CAN firmware dump (self-validating).** Stage a memory-read loop that walks flash, packs it into
-   8-byte CAN payloads, and pushes them through the controller's transmit mailbox (registers `0xFFFC80`;
-   model on the mailbox setup `0x157DC` and transmit `0x157B0`/`0x157BC` in `zcp_can_frames.md`); the Gauge.S
-   CAN side captures and reassembles. This replaces the slow K-line `0xA4` read (~114 B/s, ~38 min for 256 KB)
-   with a CAN transfer of the whole image in under a minute, and is checked **byte-for-byte against the
-   existing K-line dump** — so it exercises the full write+exec chain read-only, with a perfect ground-truth
-   comparison and nothing written to flash. The staged routine drives the CAN controller directly (init a
-   mailbox, push, wait for complete), since the mfg session runs independently of the application's CAN task.
-   **Still open.**
-4. **SS4 elevate + SGFM program/erase stub.** `mfcr r1, SS4` (`0x10A1`) elevate is proven on the
-   818.3 spare (2026-11-26). The elevated halfword read of SGFMUSTAT at `0xD0001C` faulted; see
-   `e46_m3_mk60_elevated_mmio_findings.md`. No live program or erase has been demonstrated. A5/A6
-   themselves do not program flash.
-
----
-
-
-### Flash write path (SGFM)
-
-This is still **not a finished flash-programming procedure**. No live program or erase has been
-demonstrated.
-
-The flash-controller register base is the M·CORE family constant **`0x00D00000`**: CMFR on the
-MMC2107, SGFM on the MMC2114 / MMC2113 / MMC2112. The SC5500xx firmware names SGFM. Source:
-[*MMC2114 Advance Information Manual* (MMC2114/D Rev. 1, April 2002)](../docs/references/MMC2114D_Rev1_Apr2002.pdf)
-(also covering MMC2113 and MMC2112), system memory map and Section 10, Table 10-2.
-The manual is in this repo at `docs/references/MMC2114D_Rev1_Apr2002.pdf`.
-
-Bench probes of `0xD00000` from a user-mode RAM stub faulted. The manual states that user-mode
-accesses to supervisor-only addresses have no effect and result in a cycle-termination transfer
-error. Elevated bench, 2026-11-26: after `0x10A1` set supervisor, halfword reads of the
-MMC2114-family candidate bases still faulted. See `e46_m3_mk60_elevated_mmio_findings.md`.
-
-| Address | Register | Notes |
-|---|---|---|
-| `0xD0001C` | **SGFMUSTAT** | idle / reset ≈ `0xC0` (CBEIF command-buffer-empty + CCIF command-complete) |
-| `0xD00020` | **SGFMCMD** | PGM `$20`, page-erase `$40`, mass-erase `$41`, erase-verify `$05` |
-
-Launch sequence (command-buffer based, not MPC5554 DONE/EHV): write the data word to the flash array
-address → write the command to SGFMCMD → write 1 to CBEIF → poll CCIF. No intermediate SGFM writes
-are permitted between those three steps ([*MMC2114*](../docs/references/MMC2114D_Rev1_Apr2002.pdf) §10.8.3.2).
-
-The stub must run supervisor. Path under test: `mfcr r1, SS4` (encoding **`0x10A1`**) elevates; then
-a halfword-read of USTAT. Delivery is the proven manufacturer K-line path: A5 upload into RAM, then
-A6 **K / L / K / O** (or `'O'`). On 818.3, the usual level-3 `'O'` descriptor is `0x401142`.
-
-Evidence so far: (a) the datasheet and family map identify SGFM; (b) bench user-mode faults match
-the supervisor-only rule in that manual; (c) A5/A6 RAM exec is proven (Heinz #147); (d) `0x10A1`
-elevate is proven on the 818.3 spare (2026-11-26), and elevated reads of the family candidate
-bases faulted. No live program or erase. See `e46_m3_mk60_elevated_mmio_findings.md`.
-
-## 5. Open items / caveats / next steps
-
-- **Gating:** the `jsr` is reached at access level 3 via `0xA6` **K / L / K / O** (Heinz #147). A longer
-  walk of the exact control-byte / `0x4006ED` tests is still useful; see also
-  `e46_m3_mk60_kline_access_and_flash.md`.
-- **Watchdog:** whether a watchdog would reset a long `jsr` (interrupts masked) remains **open**.
-- **Brick risk:** everything here writes a live module. We hold the full dump to restore, and BDM/chip-off is
-  the backstop. The proven path touches SRAM only; flash is unchanged by A5/A6 themselves.
-- **Flash routine:** the family cite is SGFM at `0x00D00000` (see §4). `0x10A1` elevate is proven;
-  elevated reads of that candidate base faulted (2026-11-26,
-  `e46_m3_mk60_elevated_mmio_findings.md`). No program or erase has been demonstrated.
+This `0xA5`/`0xA6` RAM-exec primitive — paired with SS4 supervisor elevation (`analysis/supervisor-escape-ss4.md`) —
+is the bootstrap entry point for the Layer 1 SRAM SBL, high-speed TouCAN dump (`mfg-can-dump`), and Layer 2
+Recovery Bootloader flashing CMFR at `0x00EFFA00`/`0x00EFFB00` (with Safety ASIC QSPI keep-alive). See
+[`docs/mk60-bootloader-design.md`](../docs/mk60-bootloader-design.md).
 
 ## Address quick-reference (ZCP)
 
@@ -249,8 +176,7 @@ bases faulted. No live program or erase. See `e46_m3_mk60_elevated_mmio_findings
 | `mfg_cmd_dispatch` / command table | 0x1C028 / 0x3E130 | [dis]/[doc] |
 | `mfg_memcpy` | 0x1BAF0 | [doc] |
 | memory handler (0xA4 read / 0xA5 write) | 0x1B622 | [doc] |
-| 818.3 usual level-3 `'O'` descriptor (not ZCP) | RAM 0x401142 | see 818.3 k-line note |
+| 818.3 usual level-3 `'O'` descriptor (not ZCP) | RAM 0x401142 | [dis] |
 | Heinz #147 scratch / upload target | RAM 0x401400 | NAM3 #147 |
 
-Companion: `zcp_mk60_image.md`, `nonm_mk60_image.md`, `mfg_test_cycle.md` (E9x M3), `program_request_record.md`,
-`e46_m3_mk60_kline_access_and_flash.md`.
+Companion: `zcp_mk60_image.md`, `nonm_mk60_image.md`, `mfg_test_cycle.md` (E9x M3), `supervisor-escape-ss4.md`, `docs/mk60-bootloader-design.md`.

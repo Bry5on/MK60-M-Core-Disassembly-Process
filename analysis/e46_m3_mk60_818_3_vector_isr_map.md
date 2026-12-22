@@ -1,8 +1,8 @@
 # E46 MK60 818.3 (M3) — vector table, ISR to peripheral map, wheel-speed capture, ASIC over QSPI, EF8000/EF8100 config bits
 
 Hand-written note (2026-11-28). Companion to `e46_m3_mk60_818_3_function_names.md` (the names are in
-`e46_m3_mk60_818_3_names.csv`), `mmio_map.md`, `e46_m3_mk60_elevated_mmio_findings.md`,
-`e46_mk60_clock_touscan_nvm.md` and `e46_m3_mk60_efffxx_elevated_idle_probe.md`. Everything here is from
+`e46_m3_mk60_818_3_names.csv`), `mmio_map.md`, `supervisor-escape-ss4.md`, and
+`e46_mk60_clock_touscan_nvm.md`. Everything here is from
 the **E46 MK60 818.3 (M3)** image (`818.3.bin`, 262144 bytes, md5 `7febd4b26eab79154411efc96c035b11`,
 `MCORE:BE:32`, base `0x0`) except the one bench paragraph in §6, which says so. This describes what the
 image contains; it is not a procedure for writing a module or a car, and no firmware image is included.
@@ -13,7 +13,7 @@ Confidence: **[C]** read in the image/listing, **[I]** inferred, **[open]** not 
 
 The 128-entry table sits at `0x0`–`0x1FF` as big-endian handler addresses. Vector 0 (`0x14E60`) is the
 reset entry and vector 5 (`0x14D70`) is the privilege-violation handler that accepts `mfcr r1,ss4`
-(`e46_m3_mk60_elevated_mmio_findings.md`); no write to VBR was found in the listing, and the table is consistent with
+(`supervisor-escape-ss4.md`); no write to VBR was found in the listing, and the table is consistent with
 VBR = 0. [I]
 
 Distinct targets, counted from the raw image:
@@ -143,7 +143,7 @@ No code references `0xEF8104`..`0xEF8122`, so the cells below are live but never
 Labels: `EF8100_CFG`, `ptr_EF8100_cfg`, `ptr_FFFF38`, `ptr_EF8000_cfg`, `ptr_EF8004_cfg`,
 `call_ef8100_cfg_bits_rmw`.
 
-Bench reading on an 818.3 spare, same elevated A6 method as `e46_m3_mk60_elevated_mmio_findings.md`
+Bench reading on an 818.3 spare, using the elevated A6 RAM-stub method (`supervisor-escape-ss4.md`,
 (`0x10A1`, then a read-only load): a halfword sweep found a live block `0xEF8104`..`0xEF8122`
 (fault below `0xEF8104` and from `0xEF8124` up). Every cell read `0x0000` except `0xEF8120 = 0xFFFF`;
 this block is not a flash controller (the real flash controller is Motorola **CMFR** at `0x00EFFA00`/`0x00EFFB00`;

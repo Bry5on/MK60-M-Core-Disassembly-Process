@@ -1,9 +1,8 @@
 # E46 MK60 818.3 (M3) — mfg `A4/A5 'X'` EEPROM read/write primitive
 
-Image-analysis note (2026-11-26). Companion to `e46_m3_mk60_kline_access_and_flash.md` (NVM job
-layer and the factory `0xA5 'X'` single-byte EEPROM write), `mfg_test_cycle.md` (the manufacturing
+Image-analysis note (2026-11-26). Companion to `mfg_test_cycle.md` (the manufacturing
 protocol state machine and its access levels), `zcp_mfg_exec_path.md` (the `A3/A5/A6` descriptor/exec
-path) and `e46_mk60_eeprom_layout.md` (the 95040 contents, including the write-log ring at 0x044).
+path), `e46_mk60_clock_touscan_nvm.md` (95040 SPI driver), and `e46_mk60_eeprom_layout.md` (the 95040 contents, including the write-log ring at 0x044).
 
 This describes **how the manufacturing protocol encodes a single-byte EEPROM read and write** on the
 **E46 MK60 818.3 (M3)** image, from disassembly. It is a description of a protocol and a driver; it is

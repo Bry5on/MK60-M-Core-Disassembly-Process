@@ -1,6 +1,6 @@
 # E46 M3 non-ZCP MK60: what holds the 0x153 "DSC Active" bit on
 
-2026-11-20. This traces the `0x153` byte 0 bit 3 that Gauge.S logs as "DSC Active" (the 818.3 image) back to its writer, its thresholds and its timers, then checks it against a 100 Hz Gauge.S drive log with five brake-only DSC events. Companion documents: `e46_m3_mk60_can_map.md`, `e46_m3_mk60_gauge_s_validation.md`, `e46_m3_dataset10_vs_zcp.md`, `e46_m3_mk60_mtrack_mode4.md`, `e46_m3_mk60_818_3_function_names.md`. This is not a procedure for writing a BIN, a car, or a bus.
+2026-11-20. This traces the `0x153` byte 0 bit 3 that Gauge.S logs as "DSC Active" (the 818.3 image) back to its writer, its thresholds and its timers, then checks it against a 100 Hz Gauge.S drive log with five brake-only DSC events. Companion documents: `e46_m3_mk60_can_map.md`, `e46_m3_dataset10_vs_zcp.md`, `e46_m3_mk60_mtrack_mode4.md`, `e46_m3_mk60_818_3_function_names.md`. This is not a procedure for writing a BIN, a car, or a bus.
 
 Confidence: **[C]** confirmed in the 818.3 listing; **[I]** inferred; **[?]** open. Times assume the 10 ms control tick used throughout this map **[I]**. The 100 Hz log fits that tick (see the validation below).
 

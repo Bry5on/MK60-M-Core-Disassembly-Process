@@ -1,9 +1,8 @@
 # E46 MK60 — system clock, TouCAN controller, and the EEPROM SPI driver
 
-Hand-written note (2026-11-23). Corrects and extends `mmio_map.md` (the CAN block and the clock),
-`e46_m3_mk60_can_map.md` (bit timing, mailbox CODE values, the bus-off counter) and
-`e46_m3_mk60_kline_access_and_flash.md` (the NVM job layer sits above the SPI driver documented
-here). Addresses are from the 818.3 non-ZCP image unless noted; the four E46 images (811.3, 817.3,
+Hand-written note (2026-11-23). Corrects and extends `mmio_map.md` (the CAN block and the clock) and
+`e46_m3_mk60_can_map.md` (bit timing, mailbox CODE values, the bus-off counter), and documents the
+95040 SPI driver beneath the NVM job layer. Addresses are from the 818.3 non-ZCP image unless noted; the four E46 images (811.3, 817.3,
 818.3, 820.3) share the timing bytes and the driver. This describes what the images contain; it is
 not a procedure for writing a module or a car.
 
@@ -75,8 +74,7 @@ Previously open in `e46_m3_mk60_can_map.md`. The counter is RAM **0x400E8C**:
 
 ## 4. The serial-EEPROM (95040) SPI driver
 
-`e46_m3_mk60_kline_access_and_flash.md` documents the NVM job layer (request, queue) but not the SPI
-driver under it. It is (818.3):
+The SPI driver beneath the NVM job layer (request/queue) is (818.3):
 
 | Address | Function | SPI sequence |
 |---|---|---|

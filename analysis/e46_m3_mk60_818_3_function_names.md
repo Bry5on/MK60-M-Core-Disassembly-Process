@@ -2,7 +2,7 @@
 
 2026-11-20. Read-only analysis of the 818.3 (non-ZCP E46 M3) Continental Teves MK60 image. This is a map of names assigned on a Ghidra recovery of that image, not a procedure for writing a BIN or a car.
 
-Companion documents: `e46_m3_mk60_mtrack_mode4.md` (what live M-track mode changes), `e46_m3_mk60_can_map.md` (both CAN buses and every RX/TX), `e46_m3_mk60_traction_control.md` (TCS slip chain and the `0x153` torque request), `e46_m3_mk60_gauge_s_validation.md` (Gauge.S predictor and channel check), `e46_m3_dataset10_vs_zcp.md` (dataset-10 `r_ref` and the numeric mode-1 / mode-4 oversteer bars), `e46_m3_mk60_image_check_word.md` (the main-range check word), `e46_m3_mk60_818_3_vector_isr_map.md` (vector table, ISR to peripheral map, QSPI / ASIC, EF8000 / EF8100 config bits), `e46_m3_mk60_818_3_orphan_resolution.md` (inbound edges for previously zero-static-inbound functions: 54 resolved, 3 DEAD, 0 unexplained), `e46_m3_mk60_818_3_dsc_walkthrough.md` (DSC vehicle-model catalog corrections: six function renames and RAM-label updates), `e46_m3_mk60_818_3_zcp_dataset10_edit_list.md` (dataset-10 ZC5-to-ZCP comparison; check word CCE4DB57 is valid only for all 30 cells on ZC5). The full name table is `e46_m3_mk60_818_3_names.csv`.
+Companion documents: `e46_m3_mk60_mtrack_mode4.md` (what live M-track mode changes), `e46_m3_mk60_can_map.md` (both CAN buses and every RX/TX), `e46_m3_mk60_traction_control.md` (TCS slip chain and the `0x153` torque request), `e46_m3_dataset10_vs_zcp.md` (dataset-10 `r_ref` and the numeric mode-1 / mode-4 oversteer bars), `e46_m3_mk60_image_check_word.md` (the main-range check word), `e46_m3_mk60_818_3_vector_isr_map.md` (vector table, ISR to peripheral map, QSPI / ASIC, EF8000 / EF8100 config bits), `e46_m3_mk60_818_3_dsc_walkthrough.md` (DSC vehicle-model catalog corrections: six function renames and RAM-label updates), `e46_m3_mk60_818_3_zcp_dataset10_edit_list.md` (dataset-10 ZC5-to-ZCP comparison; check word CCE4DB57 is valid only for all 30 cells on ZC5). The full name table is `e46_m3_mk60_818_3_names.csv`.
 
 ## Counts
 
@@ -69,7 +69,7 @@ the QSPI / CAN boundary are in `e46_m3_mk60_818_3_vector_isr_map.md`.
   `vec_misaligned_access` (`0x14D70`) keeps its name.
 - **Interrupt handlers and peripherals:** `isr_can_vec40`, `isr_timer_a_tick_vec52`, `isr_timer_b_chan_vec49`,
   `isr_sched_8phase_vec60`, `isr_wheel_ref_capture_vec44`, four wheel-speed capture ISRs (vectors 56–59),
-  three QSPI primitives, the `asic_qspi_xfer` family (variant B's named entry was later corrected from mid-function `0x03C1B4` to `asic_qspi_cmd_xfer_elevated` at `0x03C1AC`; see `e46_m3_mk60_818_3_high_yield_batch2.md`), and labels for the two timer modules, the QSPI
+  three QSPI primitives, the `asic_qspi_xfer` family (variant B's named entry was later corrected from mid-function `0x03C1B4` to `asic_qspi_cmd_xfer_elevated` at `0x03C1AC`), and labels for the two timer modules, the QSPI
   block and its RX / TX / CMD RAM, the TouCAN base / IMASK / IFLAG, the `0xEFFF21` chip-select byte and
   `0xEF8304`.
 - **Reset-path and mfg support names:** the EFFFxx pointer-word labels read by `reset_handler`,
@@ -85,7 +85,7 @@ code-flash programming path.
 
 ## High-yield getters, CAN directory, privilege and fault latches
 
-A later pass named 50 still-unnamed functions from the 818.3 listing and corrected one existing QSPI entry. Details are in `e46_m3_mk60_818_3_high_yield_batch2.md`. Highlights:
+A later pass named 50 still-unnamed functions from the 818.3 listing and corrected one existing QSPI entry. Highlights:
 
 - `fault_report_latch` (`0x32AD8`) [C] is the most-called still-unnamed body in the first catalog (60 inbound). It gates on ECU mode, bounds the code, latches into the fault tables, and tail-calls `fcan_fault_report` (`0x329A4`).
 - Privilege primitives `priv_raise_trap3` (`0x3C918`) and `priv_drop_trap2` (`0x3C91C`) [C] are the one-instruction `trap #3` / `trap #2` helpers.
@@ -107,7 +107,7 @@ Function bounds are from the Ghidra recovery of this image (1585 functions, veri
 
 ## Decode batches 3–7 (2026-11-29)
 
-A further listing pass (`e46_m3_mk60_818_3_decode_batches_3_7.md`) named 237 still-unnamed function bodies. Highlights:
+A further listing pass named 237 still-unnamed function bodies. Highlights:
 
 - Top-level schedulers: `task_dispatch_main` `0x020B60`, `task_dispatch_alt` `0x020ED4`.
 - Valve tree: `valve_control_main` `0x01E400` → `valve_subdispatch` `0x01F25C`.
@@ -122,7 +122,7 @@ Eight previously undefined entries were created as functions when the names were
 
 ## Decode batch 8 (2026-11-29)
 
-A further listing pass (`e46_m3_mk60_818_3_decode_batch8.md`) named 39 still-unnamed function bodies. Highlights:
+A further listing pass named 39 still-unnamed function bodies. Highlights:
 
 - Large masters: `channel_master_compute` `0x02EA98` (the `0x2F2D4` range is a jump/pointer table to `0x2F9F8`, not ~130 leaf functions), `dsc_main_compute` `0x0107AC`, `drvmode_main_compute` `0x022F76`, `diag_main_build` `0x013EBA`.
 - Line-decoded timer configurators, replacing earlier tentatives: `timer_channel_config_cb88` `0x03CB88` (live vs shadow TPU/timer bank selector) and `timer_channel_config_shadow_c920` `0x03C920` (shadow-bank sibling).
@@ -133,7 +133,7 @@ A further listing pass (`e46_m3_mk60_818_3_decode_batch8.md`) named 39 still-unn
 
 ## Decode batches 9–12 (2026-11-29)
 
-A further listing pass (`e46_m3_mk60_818_3_decode_batches_9_12.md`) named 174 still-unnamed function bodies. Highlights:
+A further listing pass named 174 still-unnamed function bodies. Highlights:
 
 - Driver-mode tyre/field cluster, including `drvmode_select_dispatch_239ac` `0x0239AC` and `drvmode_eeprom_calc_23b9c` `0x023B9C`.
 - Channel block/filter/dispatch family (`channel_b_block_compute_d162` `0x02D162`, `channel_dispatch_*`, `channel_calc_dispatch_*`).
@@ -147,7 +147,7 @@ Ten previously undefined entries were created as functions when the names were a
 
 ## Decode batch 13 (2026-11-29)
 
-A further listing pass (`e46_m3_mk60_818_3_decode_batch13.md`) named 98 still-unnamed function bodies of 0x40 bytes or larger — the last of that size class. Highlights:
+A further listing pass named 98 still-unnamed function bodies of 0x40 bytes or larger — the last of that size class. Highlights:
 
 - Masters and dispatchers: `diag_master_1e378` `0x01E378`, `fault_diag_dispatch_328ee` `0x0328EE`, `coding_output_master_35010` `0x035010`, `nvm_dispatch_314c8` `0x0314C8`, `yaw_dispatch_25a08` `0x025A08`, `tcs_dispatch_29a50` `0x029A50`, `asic_sensor_dispatch_18ff8` `0x018FF8` / `asic_sensor_dispatch_1906c` `0x01906C`, and `channel_master_handler_2f9f8` `0x02F9F8` (target of `channel_master_compute`'s jump table at `0x2F2D4`).
 - Twelve new orphan-class bodies with no static inbound (NVM/EEPROM commit, KWP/MFG, ASIC, DIGIO, coding-output, and init), including `init_dispatch_14dfe` `0x014DFE`.
@@ -159,7 +159,7 @@ Fifteen previously undefined entries were created as functions when the names we
 
 ## Decode batch 14 (2026-11-29)
 
-A further listing pass (`e46_m3_mk60_818_3_decode_batch14.md`) named 214 still-unnamed function bodies: the remaining tiny stubs under 0x40 B, plus five line-decoded A5xx–A8xx per-channel output-struct field calculators. Highlights:
+A further listing pass named 214 still-unnamed function bodies: the remaining tiny stubs under 0x40 B, plus five line-decoded A5xx–A8xx per-channel output-struct field calculators. Highlights:
 
 - After this pass every prologue-detected / call-target function body in `0x0–0x3FFFF` has a catalog name.
 - A5xx–A8xx corrections (held out of batches 10/11, added as new rows): `channel_field_calc_a568` `0x00A568`, `channel_field_calc_a5c0` `0x00A5C0`, `channel_field_calc_a62c` `0x00A62C`, `channel_field_calc_a720` `0x00A720`, `channel_field_calc_a822` `0x00A822`.
@@ -171,7 +171,7 @@ Twenty previously undefined entries were created as functions when the names wer
 
 ## Orphan resolution (2026-11-29)
 
-A reachability pass (`e46_m3_mk60_818_3_orphan_resolution.md`) documented a static inbound on every previously zero-inbound function, or marked it DEAD after exhaustive search. 54 resolved, 3 dead, 0 unexplained. Highlights:
+A reachability pass documented a static inbound on every previously zero-inbound function, or marked it DEAD after exhaustive search. 54 resolved, 3 dead, 0 unexplained. Highlights:
 
 - `init_dispatch_14dfe` `0x014DFE` was a +2 detector split of VBR vec[3] and is merged into the existing `exc_vec3_recoverable` `0x014DFC`. The established `exc_vecN_*` / `vec_misaligned_access` / `reset_handler` scheme is kept.
 - Ten 2-byte alt-entry stubs are documented as fall-through entries into the following body; existing functions were not deleted.

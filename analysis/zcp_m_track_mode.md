@@ -130,36 +130,16 @@ So on the ZCP, M track mode is to the traction-control and estimator functions e
 
 ## Persistence across boot cycles
 
-The mode selection is **not remembered across power cycles, and there is no existing memory for it.** The mode
-lives only in RAM `0x400870[ch]`, the init `0x21AA2` hardcodes ch0 = 1 (DSC on) every boot, and (per the
-EEPROM paragraph above) no NVM descriptor points into the mode block `0x400864..0x4008CF`. The only persistent
-input is the coding record (EEPROM `0xA3` → word `0x40105A`), which gates *whether the feature exists* (bit 6
-of coding byte 3 = two-position toggle vs. three-position cycle with mode 4) — it does not store the current
-selection, and no coding bit changes the hardcoded startup mode.
+In stock firmware, the mode selection is **not remembered across power cycles, and there is no existing memory
+for it.** The mode lives only in RAM `0x400870[ch]`, the init `0x21AA2` hardcodes ch0 = 1 (DSC on) every boot,
+and (per the EEPROM paragraph above) no NVM descriptor points into the mode block `0x400864..0x4008CF`. The
+only persistent input is the coding record (EEPROM `0xA3` → word `0x40105A`), which gates *whether the feature
+exists* (bit 6 of coding byte 3 = two-position toggle vs. three-position cycle with mode 4) — it does not store
+the current selection, and no coding bit changes the hardcoded startup mode.
 
-Note that an RAM write via the mfg protocol (the `0xA5` family) cannot be used to make it stick: the only exit
-from the mfg session is an ignition cycle, which is a software reboot that re-zeros `0x400300..0x401800` and
-re-runs init, so any value written to `0x400870` in mfg is gone before the application runs normally.
-
-Making the selection persist therefore requires a **firmware modification (flash write)**, in one of two
-flavours:
-
-- **A1 — boot into M track mode by default (minimal).** Change the constant the init `0x21AA2` writes into
-  `0x400870[0]` from `1` to `4`. Essentially a one-value flash edit; no EEPROM, no hooks. It does not remember
-  the last choice — it just makes mode 4 the power-on default (short-press still cycles as normal). For a
-  dedicated track setup this is often the desired behaviour and is near the minimum possible flash change.
-- **A2 — remember the last selection (the literal goal).** (1) hook a mode writer (`driver_mode_publish`
-  `0x21E80`, or the sync `0x21FE0`) to write ch0's new mode to a persistent byte; (2) patch `0x21AA2` to read
-  that byte into `0x400870[0]` instead of the constant, clamped to a safe value with fallback to 1; (3) a
-  persistent home for the byte — a free slot or an extension of coding record `0xA3` — written through the
-  module's existing NVM write path.
-
-*(Update Dec 2026: Full in-car / bench flashing via the Layer 1 SRAM SBL & Layer 2 Recovery Bootloader is now live — see `docs/mk60-bootloader-design.md` — and custom 817.3 M-Track persistence is implemented and verified on-car via `e46-mk60-tool custom-mode`.)*
-
-Two caveats before patching: (1) the mode-4 edges and the `0x400870[0] = 4` mapping are inferred from the
-tables and the sync routine, "not observed on a car" (see below) — confirm first by entering mfg and
-`0xA4`-reading `0x00400870` with M track selected vs. not; (2) A1/A2 change the deliberate "DSC on at every
-start" safety default.
+An OEM mfg RAM write (`0xA5`) cannot make it stick either: exiting mfg runs a reboot that re-zeros
+`0x400300..0x401800` and re-runs init. Making the selection persist therefore requires a firmware patch
+(custom 817.3 firmware persistence is now implemented and verified on-car via `e46-mk60-tool custom-mode`).
 
 ## What is not pinned
 
