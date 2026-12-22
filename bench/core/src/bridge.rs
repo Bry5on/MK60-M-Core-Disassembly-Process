@@ -27,7 +27,7 @@ impl LinkKind {
     pub fn label(self) -> &'static str {
         match self {
             LinkKind::GaugeS => "Gauge.S",
-            LinkKind::KDcan => "K+DCAN cable",
+            LinkKind::KDcan => "K+DCAN Cable",
         }
     }
 }

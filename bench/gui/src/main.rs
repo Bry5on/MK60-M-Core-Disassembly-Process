@@ -108,35 +108,35 @@ jmp    r15";
 
 const ASM_EXAMPLES: &[AsmExample] = &[
     AsmExample {
-        label: "Flash discriminators (EPEE + CIR)",
+        label: "Flash Discriminators (EPEE + CIR)",
         loop_mode: false,
         sink: LoopSink::SaveBin,
         args: "",
         source: include_str!("../../examples/asm/flash_discriminators.asm"),
     },
     AsmExample {
-        label: "Flash size probe (256 / 384 / 512 KB)",
+        label: "Flash Size Probe (256 / 384 / 512 KB)",
         loop_mode: false,
         sink: LoopSink::SaveBin,
         args: "",
         source: include_str!("../../examples/asm/flash_size_probe.asm"),
     },
     AsmExample {
-        label: "Dump range (loop, save .bin)",
+        label: "Dump Range (Loop, Save .bin)",
         loop_mode: true,
         sink: LoopSink::SaveBin,
         args: "0x00000000, 0x000000FF",
         source: include_str!("../../examples/asm/dump_range.asm"),
     },
     AsmExample {
-        label: "Memory sweep (loop, addr = val)",
+        label: "Memory Sweep (Loop, Addr = Val)",
         loop_mode: true,
         sink: LoopSink::Sweep,
         args: "0x00EFFA00, 0x00EFFA1E, 0x2, 0x0",
         source: include_str!("../../examples/asm/sweep.asm"),
     },
     AsmExample {
-        label: "Blank scaffold (custom)",
+        label: "Blank Scaffold (Custom)",
         loop_mode: false,
         sink: LoopSink::SaveBin,
         args: "",
@@ -1344,10 +1344,7 @@ impl App {
         }
     }
 
-    /// Right-pane flash-dump progress diagram for the left-pane "Dump Binary" (MfgDump) flow: a custom
-    /// address bar from 0x0 to the auto-detected data top, with the live fill, a position tick, percent,
-    /// and a B/s + ETA readout. The end label tracks the real dump size (live while running, the last dump's
-    /// size when idle, a sane default before the first dump). Idle when no dump is running.
+    /// Bottom-anchored flash-dump / transfer progress bar (or inline on-car ignition-cycle guidance).
     fn dump_diagram(&self, ui: &mut egui::Ui) {
         // When an on-car ignition cycle is in progress, take over the progress bar in-place
         // (same height & visual language, zero layout jump, no separate popup style).
@@ -1359,13 +1356,13 @@ impl App {
             let green_fill = egui::Color32::from_rgb(42, 160, 92);
 
             let (hdr_title, status_txt, status_col) = match prompt {
-                ops::IgnPrompt::TurnOff => ("IGNITION CYCLE  —  BOOTLOADER", "action needed", amber),
-                ops::IgnPrompt::Countdown { .. } => ("IGNITION CYCLE  —  BOOTLOADER", "waiting...", amber),
-                ops::IgnPrompt::TurnOn => ("IGNITION CYCLE  —  BOOTLOADER", "ready!", green),
-                ops::IgnPrompt::MfgTurnOff => ("IGNITION CYCLE  —  OEM MFG", "action needed", amber),
-                ops::IgnPrompt::MfgTurnOn => ("IGNITION CYCLE  —  OEM MFG", "ready!", green),
-                ops::IgnPrompt::MfgCycle => ("IGNITION CYCLE  —  OEM MFG", "action needed", amber),
-                ops::IgnPrompt::Clear => ("IGNITION CYCLE", "idle", egui::Color32::from_rgb(130, 130, 130)),
+                ops::IgnPrompt::TurnOff => ("IGNITION CYCLE  —  BOOTLOADER", "Action Needed", amber),
+                ops::IgnPrompt::Countdown { .. } => ("IGNITION CYCLE  —  BOOTLOADER", "Waiting...", amber),
+                ops::IgnPrompt::TurnOn => ("IGNITION CYCLE  —  BOOTLOADER", "Ready!", green),
+                ops::IgnPrompt::MfgTurnOff => ("IGNITION CYCLE  —  OEM MFG", "Action Needed", amber),
+                ops::IgnPrompt::MfgTurnOn => ("IGNITION CYCLE  —  OEM MFG", "Ready!", green),
+                ops::IgnPrompt::MfgCycle => ("IGNITION CYCLE  —  OEM MFG", "Action Needed", amber),
+                ops::IgnPrompt::Clear => ("IGNITION CYCLE", "Idle", egui::Color32::from_rgb(130, 130, 130)),
             };
             ui.horizontal(|ui| {
                 ui.label(egui::RichText::new(hdr_title).weak().small());
@@ -1394,8 +1391,8 @@ impl App {
                     (
                         "TURN IGNITION OFF".to_string(),
                         amber,
-                        "ignition ON".to_string(),
-                        "turn OFF".to_string(),
+                        "Ignition ON".to_string(),
+                        "Turn OFF".to_string(),
                         "Turn the key OFF and keep it OFF until the countdown finishes so the MK60 can fully power down. Cancel with the top-bar X.".to_string(),
                     )
                 }
@@ -1422,8 +1419,8 @@ impl App {
                     (
                         "TURN IGNITION ON NOW".to_string(),
                         vis.strong_text_color(),
-                        "MK60 powered down".to_string(),
-                        "turn ON".to_string(),
+                        "MK60 Powered Down".to_string(),
+                        "Turn ON".to_string(),
                         "Ready — turn ignition ON now to enter the Recovery Bootloader.".to_string(),
                     )
                 }
@@ -1437,8 +1434,8 @@ impl App {
                     (
                         "TURN IGNITION OFF".to_string(),
                         amber,
-                        "ignition ON".to_string(),
-                        "turn OFF (no wait)".to_string(),
+                        "Ignition ON".to_string(),
+                        "Turn OFF (No Wait)".to_string(),
                         "Entering OEM manufacturing mode — turn ignition OFF, then back ON as soon as this turns green (no 10 s wait needed). Cancel with the top-bar X.".to_string(),
                     )
                 }
@@ -1447,8 +1444,8 @@ impl App {
                     (
                         "TURN IGNITION ON NOW".to_string(),
                         vis.strong_text_color(),
-                        "OEM mfg armed".to_string(),
-                        "turn ON".to_string(),
+                        "OEM Mfg Armed".to_string(),
+                        "Turn ON".to_string(),
                         "Ready — turn ignition ON now to enter OEM manufacturing mode.".to_string(),
                     )
                 }
@@ -1462,8 +1459,8 @@ impl App {
                     (
                         "CYCLE IGNITION OFF -> ON".to_string(),
                         amber,
-                        "streaming knock".to_string(),
-                        "repeat until entry".to_string(),
+                        "Streaming Knock".to_string(),
+                        "Repeat Until Entry".to_string(),
                         "Manual cable mode — cycle ignition OFF then ON (no wait needed) until OEM manufacturing mode connects. Cancel with the top-bar X.".to_string(),
                     )
                 }
@@ -1511,9 +1508,9 @@ impl App {
             ui.label(egui::RichText::new(running_title.unwrap_or("FLASH DUMP / TRANSFER")).weak().small());
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let (txt, col) = if running {
-                    ("running", egui::Color32::from_rgb(60, 200, 120))
+                    ("Running", egui::Color32::from_rgb(60, 200, 120))
                 } else {
-                    ("idle", egui::Color32::from_rgb(130, 130, 130))
+                    ("Idle", egui::Color32::from_rgb(130, 130, 130))
                 };
                 ui.label(egui::RichText::new(txt).small().color(col));
             });
@@ -1638,7 +1635,7 @@ fn elide(s: &str, max: usize) -> String {
 fn port_label(port: &str) -> String {
     let p = port.trim();
     if p.is_empty() || p.eq_ignore_ascii_case("auto") {
-        "auto (detect)".into()
+        "Auto (Detect)".into()
     } else {
         p.rsplit('/').next().unwrap_or(p).to_string()
     }
@@ -2022,9 +2019,24 @@ impl eframe::App for App {
                         self.log("Cancelling - the job will stop at its next step.");
                     }
                 }
+            });
+            ui.add_space(4.0);
+        });
+
+        egui::TopBottomPanel::bottom("status_bar").show(ctx, |ui| {
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                if self.connected && self.link == LinkKind::GaugeS {
+                    ui.label(
+                        egui::RichText::new(format!("FW {}  Board {}", self.fw, self.board))
+                            .monospace()
+                            .small()
+                            .weak(),
+                    );
+                }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     // right_to_left: first-added is rightmost. Reads, left->right:
-                    // [fw/board]   Ignition: ..   |   Connected
+                    // [Bootloader Active]   Battery: ..   Ignition: ..   [Relay]  |  Connected
                     let label = if self.connected {
                         match self.link {
                             LinkKind::GaugeS => "Dongle Up",
@@ -2044,30 +2056,22 @@ impl eframe::App for App {
                         ui.add_space(4.0);
                     }
                     let ign_txt = match self.ign {
-                        Some(true) => "on",
-                        Some(false) => "off",
-                        None => "n/a",
+                        Some(true) => "On",
+                        Some(false) => "Off",
+                        None => "N/A",
                     };
                     monitor_rtl(ui, "Ignition", self.ign, ign_txt);
                     ui.add_space(8.0);
                     let batt_txt = match (self.batt, self.batt_v) {
                         (Some(_), Some(v)) => format!("{v:.1}V"), // Gauge.S: real 12V-in reading
-                        (Some(true), None) => "on".to_string(),   // cable: present (no KL30 voltage to read)
-                        (Some(false), None) => "off".to_string(),
-                        (None, _) => "n/a".to_string(),
+                        (Some(true), None) => "On".to_string(),   // cable: present (no KL30 voltage to read)
+                        (Some(false), None) => "Off".to_string(),
+                        (None, _) => "N/A".to_string(),
                     };
                     monitor_rtl(ui, "Battery", self.batt, &batt_txt);
                     if let Some(ref lbl) = self.rbl_label {
                         ui.add_space(8.0);
                         pill(ui, true, lbl);
-                    }
-                    if self.connected && self.link == LinkKind::GaugeS {
-                        ui.add_space(8.0);
-                        ui.label(
-                            egui::RichText::new(format!("fw {} board {}", self.fw, self.board))
-                                .monospace()
-                                .small(),
-                        );
                     }
                 });
             });
@@ -2109,7 +2113,7 @@ impl eframe::App for App {
             // Interface selector: Gauge.S dongle (full features) or a generic K+DCAN FTDI cable (K-line only).
             // The choice is remembered across launches (saved to ~/.e46-mk60-tool/interface).
             ui.horizontal(|ui| {
-                ui.label("interface");
+                ui.label("Interface");
                 ui.add_enabled_ui(idle_k, |ui| {
                     egui::ComboBox::from_id_salt("iface_sel")
                         .selected_text(egui::RichText::new(self.link.label()).small())
@@ -2117,7 +2121,7 @@ impl eframe::App for App {
                         .show_ui(ui, |ui| {
                             let mut picked = false;
                             picked |= ui.selectable_value(&mut self.link, LinkKind::GaugeS, "Gauge.S").clicked();
-                            picked |= ui.selectable_value(&mut self.link, LinkKind::KDcan, "K+DCAN cable").clicked();
+                            picked |= ui.selectable_value(&mut self.link, LinkKind::KDcan, "K+DCAN Cable").clicked();
                             if picked {
                                 save_interface(self.link); // remember it for next launch
                             }
@@ -2126,13 +2130,13 @@ impl eframe::App for App {
             });
             if cable {
                 ui.label(
-                    egui::RichText::new("cable: K-line only (no ignition control or CAN)")
+                    egui::RichText::new("Cable: K-line only (no ignition control or CAN)")
                         .weak()
                         .small(),
                 );
             }
             ui.horizontal(|ui| {
-                ui.label("port");
+                ui.label("Port");
                 // Always selectable when not busy (even on a cable) - picking the right port is how you
                 // disambiguate a Gauge.S and a cable that are both plugged in.
                 ui.add_enabled_ui(idle_k, |ui| {
@@ -2140,7 +2144,7 @@ impl eframe::App for App {
                         .selected_text(egui::RichText::new(port_label(&self.port)).small())
                         .width(112.0)
                         .show_ui(ui, |ui| {
-                            ui.selectable_value(&mut self.port, "auto".to_string(), "auto (detect)");
+                            ui.selectable_value(&mut self.port, "auto".to_string(), "Auto (Detect)");
                             for (name, product) in &self.ports {
                                 let base = name.rsplit('/').next().unwrap_or(name);
                                 let label = match product {
@@ -2150,13 +2154,13 @@ impl eframe::App for App {
                                 ui.selectable_value(&mut self.port, name.clone(), label);
                             }
                             if self.ports.is_empty() {
-                                ui.weak("(no USB ports)");
+                                ui.weak("(No USB Ports)");
                             }
                         });
                 });
             });
             ui.label(
-                egui::RichText::new(if cable { "baud: K-line (per op)" } else { "baud 921600" })
+                egui::RichText::new(if cable { "Baud: K-Line (Per Op)" } else { "Baud: 921600" })
                     .monospace()
                     .small(),
             );
@@ -2209,7 +2213,7 @@ impl eframe::App for App {
             }
             // Fast dump over CAN (Gauge.S only; defaults off): use 500 kbps CAN instead of stepped-up K-line.
             if !cable {
-                ui.add_enabled(idle_k, egui::Checkbox::new(&mut self.fast_dump_can, "Fast dump over CAN"))
+                ui.add_enabled(idle_k, egui::Checkbox::new(&mut self.fast_dump_can, "Fast Dump Over CAN"))
                     .on_hover_text("Stream flash over 500 kbps CAN (Gauge.S only). Leave unchecked to use K-line (automatically negotiates the fastest stable K-line baud).");
             }
 
@@ -2412,7 +2416,7 @@ impl eframe::App for App {
                 }
             }
             if !cable {
-                ui.add_enabled(idle_k, egui::Checkbox::new(&mut self.fast_flash_can, "Fast flash over CAN"))
+                ui.add_enabled(idle_k, egui::Checkbox::new(&mut self.fast_flash_can, "Fast Flash Over CAN"))
                     .on_hover_text("Transfer flash data over 500 kbps CAN (Gauge.S only). Leave unchecked to use K-line (auto-negotiates the fastest stable K-line baud).");
             }
 
@@ -2467,7 +2471,7 @@ impl eframe::App for App {
                 }
             }
             if !cable {
-                ui.add_enabled(idle_k, egui::Checkbox::new(&mut self.fast_selftest_can, "Self-test over CAN"))
+                ui.add_enabled(idle_k, egui::Checkbox::new(&mut self.fast_selftest_can, "Self-Test Over CAN"))
                     .on_hover_text("Run standalone Self Test over 500 kbps CAN (Gauge.S only). When a Bootloader Session is already open, Run Self Test uses that session's active transport.");
             }
             if ui
@@ -2714,7 +2718,7 @@ impl eframe::App for App {
                     }
                 });
                 if self.batt == Some(false) {
-                    ui.label(egui::RichText::new("relay disabled: no 12 V on the main input").weak().small());
+                    ui.label(egui::RichText::new("Relay Disabled: No 12 V on Main Input").weak().small());
                 }
                 if ui.add_enabled(idle, egui::Button::new("Read Ignition Status").min_size(big))
                     .on_hover_text("Read the A5 ignition-feedback pin (Gauge.S only).")
@@ -2733,7 +2737,7 @@ impl eframe::App for App {
             ui.add_space(4.0);
             ui.label(egui::RichText::new("KWP").weak().small());
             ui.horizontal(|ui| {
-                ui.label("kwp");
+                ui.label("KWP");
                 let w = (ui.available_width() - 8.0).max(60.0);
                 ui.add_enabled(
                     idle_k,
@@ -2757,7 +2761,7 @@ impl eframe::App for App {
                 ui.add_space(4.0);
                 ui.label(egui::RichText::new("CAN").weak().small());
                 ui.horizontal(|ui| {
-                    ui.label("ms");
+                    ui.label("Time (ms)");
                     ui.add_enabled(
                         idle,
                         egui::TextEdit::singleline(&mut self.scan_ms)
@@ -2780,7 +2784,7 @@ impl eframe::App for App {
                         Ok(())
                     });
                 }
-                if ui.add_enabled(idle, egui::Button::new("Wake + sniff + decode").min_size(big)).clicked() {
+                if ui.add_enabled(idle, egui::Button::new("Wake + Sniff + Decode").min_size(big)).clicked() {
                     self.can.clear();
                     self.show_can_monitor = true;
                     self.log(format!("Waking the MK60, then decoding its telemetry for {scan_ms} ms."));
@@ -2801,7 +2805,7 @@ impl eframe::App for App {
             ui.add_space(4.0);
             ui.label(egui::RichText::new("NVM").weak().small());
             ui.horizontal(|ui| {
-                ui.label(egui::RichText::new("base").small().weak());
+                ui.label(egui::RichText::new("Base").small().weak());
                 ui.add_enabled(
                     idle_k,
                     egui::TextEdit::singleline(&mut self.nvm_restore_base)
@@ -2819,7 +2823,7 @@ impl eframe::App for App {
                     ops::dump_nvm(br, &mut sink)
                 });
             }
-            if ui.add_enabled(idle_k, egui::Button::new("Restore NVM from file").min_size(big)).clicked() {
+            if ui.add_enabled(idle_k, egui::Button::new("Restore NVM From File").min_size(big)).clicked() {
                 let dir = e46_mk60_tool_core::ops::dumps_dir();
                 match rfd::FileDialog::new()
                     .set_title("Restore ECU NVM from .bin")
@@ -2878,15 +2882,15 @@ impl eframe::App for App {
                 ui.separator();
                 ui.add_space(4.0);
                 ui.label(egui::RichText::new("GAUGE.S FIRMWARE").weak().small());
-                if ui.add_enabled(idle, egui::Button::new("Flash firmware").min_size(big)).clicked() {
+                if ui.add_enabled(idle, egui::Button::new("Flash Firmware").min_size(big)).clicked() {
                     self.flash_clicked();
                 }
-                if ui.add_enabled(idle, egui::Button::new("Back up FW").min_size(big)).clicked() {
+                if ui.add_enabled(idle, egui::Button::new("Back Up FW").min_size(big)).clicked() {
                     self.backup_clicked();
                 }
                 ui.indent("backups_group", |ui| {
                     if self.backups.is_empty() {
-                        ui.label(egui::RichText::new("no backups yet").weak().small());
+                        ui.label(egui::RichText::new("No Backups Yet").weak().small());
                     } else {
                         let n = self.backups.len();
                         let sel_text = self
@@ -2933,25 +2937,25 @@ impl eframe::App for App {
                     ui.add_enabled_ui(mfg_action_ok, |ui| {
                         egui::ComboBox::from_id_salt("exec_loop_sink")
                             .selected_text(match self.exec_loop_sink {
-                                LoopSink::None => "Data: none",
-                                LoopSink::SaveBin => "Data: save .bin",
-                                LoopSink::Sweep => "Data: sweep",
+                                LoopSink::None => "Data: None",
+                                LoopSink::SaveBin => "Data: Save .bin",
+                                LoopSink::Sweep => "Data: Sweep",
                             })
                             .show_ui(ui, |ui| {
-                                ui.selectable_value(&mut self.exec_loop_sink, LoopSink::SaveBin, "save .bin (dump)");
-                                ui.selectable_value(&mut self.exec_loop_sink, LoopSink::Sweep, "sweep (addr = value)");
-                                ui.selectable_value(&mut self.exec_loop_sink, LoopSink::None, "none (side effects)");
+                                ui.selectable_value(&mut self.exec_loop_sink, LoopSink::SaveBin, "Save .bin (Dump)");
+                                ui.selectable_value(&mut self.exec_loop_sink, LoopSink::Sweep, "Sweep (Addr = Value)");
+                                ui.selectable_value(&mut self.exec_loop_sink, LoopSink::None, "None (Side Effects)");
                             })
                             .response.on_hover_text("What the loop does with each pass's data buffer. save .bin = collect every pass and save a dump. sweep = read 16-bit big-endian samples and log addr = value using arg0 (start) + arg2 (stride). none = run for side effects, persist nothing (logs a per-pass status line).");
                     });
                 }
             });
             ui.horizontal(|ui| {
-                ui.label(egui::RichText::new("routine (M-CORE asm or hex bytes)").small().weak());
+                ui.label(egui::RichText::new("Routine (M-CORE ASM or Hex Bytes)").small().weak());
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.add_enabled_ui(mfg_action_ok, |ui| {
                         egui::ComboBox::from_id_salt("exec_example")
-                            .selected_text("Load example...")
+                            .selected_text("Load Example...")
                             .show_ui(ui, |ui| {
                                 for ex in ASM_EXAMPLES {
                                     if ui.selectable_label(false, ex.label).clicked() {
@@ -2980,7 +2984,7 @@ impl eframe::App for App {
                     .on_hover_text("Log the full per-frame K/L/K/O staging transcript (each frame + parsed reply) instead of the one-line summary. For debugging a stage failure. Single-exec only; loop mode always stages quietly.");
             });
             let loop_mode = self.exec_loop;
-            let btn_label = if loop_mode { "mfg loop-exec-routine" } else { "mfg exec-routine (upload + run)" };
+            let btn_label = if loop_mode { "Mfg Loop Exec Routine" } else { "Mfg Exec Routine (Upload + Run)" };
             let btn_hover = if loop_mode {
                 "Loop mode: assemble the routine, write the args once, then repeatedly re-exec the self-advancing routine via the 0xA6 path and append each pass's data until it reports COUNT = 0 (saved to a .bin under the dumps dir). Every address it touches must be CPU-readable - a faulting access traps the stub mid-run and wedges the module (KL30 to recover)."
             } else {
@@ -3071,24 +3075,35 @@ impl eframe::App for App {
         });
 
         egui::CentralPanel::default().show(ctx, |ui| {
-            // Top: progress diagram for Dump / Install / Flash / Delete.
-            ui.add_space(6.0);
-            self.dump_diagram(ui);
+            // Bottom-anchored progress / ignition-cycle bar (allocated first via TopBottomPanel::bottom
+            // so it always gets its exact height with zero clipping, while the LOG fills all space above it).
+            egui::TopBottomPanel::bottom("right_progress_panel")
+                .frame(
+                    egui::Frame::none().inner_margin(egui::Margin {
+                        left: 0.0,
+                        right: 0.0,
+                        top: 12.0,
+                        bottom: 12.0,
+                    }),
+                )
+                .show_separator_line(true)
+                .show_inside(ui, |ui| {
+                    self.dump_diagram(ui);
+                });
 
             // Optional CAN Monitor drawer: hidden by default (and hidden on K+DCAN cable); auto-opens when Sniff / Wake + sniff + decode is used.
             if !self.link.is_cable() && self.show_can_monitor {
-                ui.add_space(8.0);
-                ui.separator();
+                ui.add_space(4.0);
                 ui.horizontal(|ui| {
                     ui.label(egui::RichText::new("CAN MONITOR").weak().small());
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.small_button("hide").clicked() {
+                        if ui.small_button("Hide").clicked() {
                             self.show_can_monitor = false;
                         }
-                        if ui.small_button("clear").clicked() {
+                        if ui.small_button("Clear").clicked() {
                             self.can.clear();
                         }
-                        ui.label(egui::RichText::new(format!("{} ids", self.can.len())).weak().small());
+                        ui.label(egui::RichText::new(format!("{} IDs", self.can.len())).weak().small());
                     });
                 });
                 egui::ScrollArea::vertical()
@@ -3105,7 +3120,7 @@ impl eframe::App for App {
                             if self.can.is_empty() {
                                 ui.weak("-");
                                 ui.weak("");
-                                ui.weak("waiting for CAN frames...");
+                                ui.weak("Waiting for CAN frames...");
                                 ui.weak("");
                                 ui.end_row();
                             }
@@ -3118,15 +3133,17 @@ impl eframe::App for App {
                             }
                         });
                     });
+                ui.add_space(6.0);
+                ui.separator();
+            } else {
+                ui.add_space(4.0);
             }
 
-            // Full-height LOG filling all remaining vertical space in the right pane.
-            ui.add_space(8.0);
-            ui.separator();
+            // LOG above the bottom progress card, filling all remaining space cleanly.
             ui.horizontal(|ui| {
                 ui.label(egui::RichText::new("LOG").weak().small());
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.small_button("clear").clicked() {
+                    if ui.small_button("Clear").clicked() {
                         self.log.clear();
                     }
                 });
@@ -3136,10 +3153,17 @@ impl eframe::App for App {
                 .auto_shrink([false, false])
                 .stick_to_bottom(true)
                 .show(ui, |ui| {
-                    ui.add(
-                        egui::Label::new(egui::RichText::new(self.log.join("\n")).monospace().weak())
-                            .selectable(true),
-                    );
+                    // Bottom-align like a terminal: short logs anchor right above the bottom bar
+                    // and push upward as new lines print; once full, normal vertical scroll takes over.
+                    let text = self.log.join("\n");
+                    let font = egui::TextStyle::Monospace.resolve(ui.style());
+                    let col = ui.visuals().weak_text_color();
+                    let galley = ui.fonts(|f| f.layout(text, font, col, ui.available_width()));
+                    let pad = (ui.available_height() - galley.size().y - ui.spacing().item_spacing.y).max(0.0);
+                    if pad > 0.0 {
+                        ui.add_space(pad);
+                    }
+                    ui.add(egui::Label::new(galley).selectable(true));
                 });
         });
 
