@@ -887,7 +887,7 @@ ld.h   r1, (r5, 0)
 movi   r2, 1
 and    r1, r2
 cmpnei r1, 1
-bt     cf_found
+mov    r0, r0               # nop (test): was 'bt     cf_found' - accept blank 0xFFFF with parity bit 0
 addi   r3, 2
 addi   r5, 2
 addi   r10, 2
