@@ -3909,8 +3909,10 @@ pub struct Block0ChangeInfo {
 
 /// Offline pre-flight validation of a candidate MK60 `.bin` image before touching hardware.
 /// Verifies size (`256 KB` or `512 KB`), checks that the second-to-last 32 KB block is 100% `0xFF`
-/// (so it can never collide with the Recovery Bootloader), and constructs the hooked Block 0
-/// (verifying Teves `"LOCK"` marker, reset vector, and Range-1 MISR at `0x002F8`).
+/// (so it can never collide with the Recovery Bootloader), constructs the hooked Block 0
+/// (verifying Teves `"LOCK"` marker, reset vector `orig_vec[0]` range/alignment, and Range-1 MISR
+/// at `0x002F8`), verifies that `*(u32*)orig_vec0` is valid non-erased/non-zero code, and checks
+/// all active MISR-32 ranges (Range 1 + Range 2+).
 /// Returns `(flash_size, target_bytes_with_hooked_block0)`.
 pub fn validate_flash_image(raw: &[u8]) -> Result<(u32, Vec<u8>)> {
     ensure!(
@@ -3929,6 +3931,27 @@ pub fn validate_flash_image(raw: &[u8]) -> Result<(u32, Vec<u8>)> {
         sbl_base + 0x8000
     );
     let patched_blk0 = patch_block0(&raw[0..32768], sbl_base, flash_size)?;
+    let meta = SblMeta::parse(&patched_blk0[RBL_META_ADDR as usize..RBL_META_ADDR as usize + RBL_META_SIZE])?;
+    let v0_off = meta.orig_vec0 as usize;
+    let entry_word = read_u32_be(raw, v0_off);
+    ensure!(
+        entry_word != 0x0000_0000 && entry_word != 0xFFFF_FFFF,
+        "Reset target *(u32*)0x{:08X} is invalid (0x{entry_word:08X}) — refusing to flash blank/zeroed entry code!",
+        meta.orig_vec0
+    );
+    // Verify ALL active MISR-32 ranges (Range 1 + Range 2+) so an un-checksummed binary is caught offline.
+    if let Ok((_, _, active)) = find_misr_table(raw) {
+        for (idx, start, end_excl) in active {
+            let computed = misr_range(raw, start as usize, end_excl as usize);
+            let stored = read_u32_be(raw, end_excl as usize);
+            ensure!(
+                stored == computed,
+                "MISR-32 checksum mismatch in range [{idx}] [0x{start:06X}, 0x{end_excl:06X}) \
+                 (stored 0x{stored:08X}, computed 0x{computed:08X}) — run Advanced -> Fix Checksum \
+                 (or 'e46-mk60-tool fix-checksum') first!"
+            );
+        }
+    }
     let mut target = raw.to_vec();
     target[0..32768].copy_from_slice(&patched_blk0);
     Ok((flash_size, target))
@@ -6921,6 +6944,95 @@ mod tests {
             // Second pass must now report 100% OK!
             let rep_recheck = verify_and_fix_misr(&mut bad).unwrap();
             assert!(rep_recheck.all_ok(), "{rel}: expected all OK after fix, got {rep_recheck:?}");
+        }
+    }
+
+    #[test]
+    fn validate_flash_image_rejects_bad_vec0_and_corrupt_images() {
+        // Synthesize a minimal valid 256 KB MK60 image (so this test runs even without dumps on disk).
+        let make_valid_256k = || -> Vec<u8> {
+            let mut img = vec![0xFFu8; 262_144];
+            let entry: u32 = 0x0000_8990;
+            img[0..4].copy_from_slice(&entry.to_be_bytes());
+            img[0x200..0x204].copy_from_slice(b"LOCK");
+            // Non-blank entry instruction word at orig_vec0
+            img[entry as usize..entry as usize + 4].copy_from_slice(&0x6001_00CFu32.to_be_bytes());
+            // Minimal exclusive-end MISR table at 0x001000: range 0 [0, 0x2F8), range 1 [0x300, 0x10000)
+            img[0x1000..0x1004].copy_from_slice(&0u32.to_be_bytes());
+            img[0x1004..0x1008].copy_from_slice(&0x02F8u32.to_be_bytes());
+            img[0x1008..0x100C].copy_from_slice(&0x0300u32.to_be_bytes());
+            img[0x100C..0x1010].copy_from_slice(&0x10000u32.to_be_bytes());
+            for i in 2..10usize {
+                let off = 0x1000 + i * 8;
+                img[off..off + 4].copy_from_slice(&0u32.to_be_bytes());
+                img[off + 4..off + 8].copy_from_slice(&8u32.to_be_bytes());
+            }
+            verify_and_fix_misr(&mut img).unwrap();
+            img
+        };
+
+        let base = make_valid_256k();
+        let (sz, hooked) = validate_flash_image(&base).expect("valid synthetic image must pass");
+        assert_eq!(sz, 262_144);
+        // Hooked output ALWAYS pins vec[0] = sbl_base (0x00030000) and stores orig_vec0 in SblMeta.
+        assert_eq!(read_u32_be(&hooked, 0), 0x0003_0000);
+        // Re-validating an already-hooked image must also succeed idempotently.
+        let (_, hooked2) = validate_flash_image(&hooked).expect("already-hooked image must pass");
+        assert_eq!(hooked2, hooked);
+
+        // 1) Bad file sizes
+        assert!(validate_flash_image(&base[..131_072]).is_err());
+        assert!(validate_flash_image(&base[..262_143]).is_err());
+
+        // 2) Bootloader home block collision (Block 6 @ 0x030000)
+        let mut bad_stl = base.clone();
+        bad_stl[0x030000] = 0x54;
+        assert!(validate_flash_image(&bad_stl).is_err());
+
+        // 3) Missing "LOCK" marker (even if Range-1 MISR is recomputed)
+        let mut no_lock = base.clone();
+        no_lock[0x200..0x204].copy_from_slice(b"NOPE");
+        verify_and_fix_misr(&mut no_lock).unwrap();
+        assert!(validate_flash_image(&no_lock).is_err());
+
+        // 4) Invalid Range-1 MISR (0x002F8)
+        let mut bad_r1 = base.clone();
+        bad_r1[0x2F8] ^= 0x01;
+        assert!(validate_flash_image(&bad_r1).is_err());
+
+        // 5) Invalid Range-2 MISR (byte flipped in Block 1 without fixing checksum)
+        let mut bad_r2 = base.clone();
+        bad_r2[0x8000] ^= 0x01;
+        assert!(validate_flash_image(&bad_r2).is_err());
+
+        // 6) Invalid vec[0] values (even with valid recomputed Range-1 MISR!)
+        for bad_vec0 in [
+            0x0000_0000u32, // zero
+            0xFFFF_FFFF,    // erased
+            0x0000_0100,    // inside vector table (< 0x300)
+            0x0003_0000,    // inside bootloader block (>= sbl_base)
+            0x0004_0000,    // outside 256 KB flash
+            0x0000_8991,    // unaligned (odd PC)
+        ] {
+            let mut img = base.clone();
+            img[0..4].copy_from_slice(&bad_vec0.to_be_bytes());
+            let m1 = misr_range(&img, 0, 0x2F8);
+            img[0x2F8..0x2FC].copy_from_slice(&m1.to_be_bytes());
+            assert!(
+                validate_flash_image(&img).is_err(),
+                "vec[0]=0x{bad_vec0:08X} should have been rejected"
+            );
+        }
+
+        // 7) Blank (0xFFFFFFFF) or zeroed (0x00000000) code at orig_vec0 (even with valid MISR!)
+        for bad_code in [0xFFFF_FFFFu32, 0x0000_0000u32] {
+            let mut img = base.clone();
+            img[0x8990..0x8994].copy_from_slice(&bad_code.to_be_bytes());
+            verify_and_fix_misr(&mut img).unwrap();
+            assert!(
+                validate_flash_image(&img).is_err(),
+                "*(u32*)orig_vec0=0x{bad_code:08X} should have been rejected"
+            );
         }
     }
 }
