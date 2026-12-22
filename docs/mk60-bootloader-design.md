@@ -13,7 +13,7 @@
    - **Boot entry knock is exclusively over K-line** (unambiguous, works on any cable, immune to car PT-CAN chatter).
    - **Bulk transfer automatically upgrades to 500 kbps CAN** when Gauge.S (or any CAN adapter) answers a post-entry probe, and cleanly stays on K-line (with baud step-up) when using a plain K+DCAN cable.
 4. **Zero impact on normal driving:** When no knock occurs on ignition-on, the module boots into the stock/tuned application with pristine peripheral state and zero MISR / DTC faults.
-5. **100% reversible uninstall:** A single command restores stock Block 0, wipes the bootloader block cleanly back to `0xFF` (main + parity), and leaves the module bit-for-bit factory stock.
+5. **100% reversible uninstall:** A single command removes the Block 0 boot hook (restoring bit-exact unhooked Block 0 if hooked) and wipes the bootloader block cleanly back to `0xFF` (main + parity), while leaving the currently flashed application firmware (stock or custom) untouched.
 
 ### Non-Goals
 - Flashing mask-ROM `1L93E` (`EPEE == 0`) modules.
@@ -73,7 +73,7 @@ The system splits cleanly into two cooperating pieces sharing one command protoc
 
 ### Lifecycle Mode (Default + Reversible)
 - **Default (Installed Mode):** Installing the Recovery Bootloader leaves it permanently in the second-to-last 32 KB block. Future reflashes need no OEM ignition-timing knock (works reliably on-car even with a K+DCAN cable) and are recoverable from power loss during application block writes.
-- **Uninstall to 100% Stock:** A dedicated uninstall workflow restores stock Block 0 (`orig_vec[0]`, `0x00204..0x0022F = 0xFF`, original `0x002F8` MISR) and erases the second-to-last block (main + parity), leaving the module bit-for-bit identical to factory stock.
+- **Remove Bootloader (`Delete Bootloader` / `sbl-uninstall`):** Removes the Block 0 boot hook (restoring `orig_vec[0]`, `0x00204..0x0022F = 0xFF`, and original `0x002F8` MISR if hooked) and erases the second-to-last block (main + parity) back to `0xFF / 0x0001`, while leaving the installed application firmware (stock or custom) untouched. Flash a stock backup first if you also want to revert application blocks to factory stock.
 
 ---
 
@@ -235,7 +235,7 @@ Both CAN and K-line carry the **exact same command set and status codes**; only 
 
 Block 0 is **never touched** until the Recovery Bootloader is already sitting in flash, has been executed live from flash, and has passed all end-to-end functional self-tests:
 
-1. **Mandatory Full Backup:** Host dumps full flash (including Block 0 and `SIE=1` shadow row) to disk and verifies SHA-256 before any write/erase.
+1. **Mandatory Full Backup & Pre-Write Snapshot:** Host backs up every CMFR bank's `SIE=1` shadow row (`shadow_bank0.bin`, plus `shadow_bank1.bin` on 512 KB) and full stock flash to disk (verifying SHA-256 on disk), and captures a complete pre-write `FlashSnapshot` of `(crc32, parity_err)` across **all `N` blocks (`0..N-1`)** plus **all bank shadow rows (`0..num_banks-1`)** before any write/erase.
 2. **Enter Transient SRAM SBL:** Enter OEM mfg mode -> load Stage 1 -> load Stage 2 SRAM SBL.
 3. **Pre-Install `0x000002FC` Parity-Test Cell & `0xFF` Verification (BEFORE Any Flash Write):**
    - Verify live Block 0 CRC matches the stock backup, `READ_MEM(0x000002FC, 4) == FFFFFFFF`, `READ_MEM(0x001002FC, 4)` parity bits == `(1, 1)`, and `CRC_BLOCK(0)` reports `parity_err == 2` (refuses to install on unknown firmware layouts where the parity-test cell lives elsewhere).
@@ -244,16 +244,17 @@ Block 0 is **never touched** until the Recovery Bootloader is already sitting in
 5. **Verify Flash Image:** `CRC_BLOCK(second_to_last)` confirms exact IEEE CRC32 match and `parity_err_cnt == 0`.
 6. **Pre-Hook Live Self-Test (Block 0 is STILL 100% untouched stock!):**
    - Host sends `REBOOT(mode=1)` — Stage 2 cleanly hands off to `sbl_base` (`flash_size - 0x10000`) so the newly flashed bootloader executes directly from flash, copies its `~1.4 KB` SRAM HV/SIE kernel, installs SRAM `VBR`, starts its own Safety ASIC QSPI keep-alive, and runs the real 9600-baud two-way K-line handshake + optional `CAN_PROBE`.
-   - Host executes the mandatory 4-part self-test suite:
-     1. **`PING` × 2 (spaced 210 ms apart):** Verify version, `fault_pc == 0`, and **`asic_kicks` strictly advancing** (`~30–31` ticks in 210 ms).
-     2. **`CRC_BLOCK(0)`:** Verify on-MCU flash read + CRC32 matches host's saved stock Block 0 byte-for-byte.
-     3. **`READ_SHADOW(bank=0)`:** Verify 512/512 B bit-for-bit match against pre-install `shadow_bank0.bin` (also arming `shadow_read_mask` for Bank 0).
+   - Host executes the mandatory 4-part comprehensive self-test suite (`run_rbl_live_self_test`):
+     1. **`PING` × 2 (spaced 210 ms apart):** Verify version, `EPEE == 1`, `fault_pc == 0`, and **`asic_kicks` strictly advancing** (`>= 20`, ~30–31 ticks in 210 ms).
+     2. **`RBL3` Header + ALL `N` Blocks (`0..N-1`):** Verify `RBL3` magic and embedded `(sbl_base, flash_size)` at `sbl_base`, exact `CRC_BLOCK(second_to_last)` with `parity_err == 0`, and that **every single untouched block** (`Block 0`, `1..N-3`, and last block `N-1`) matches its pre-write `(crc32, parity_err)` identically.
+     3. **ALL CMFR Shadow Rows (`0..num_banks-1`):** Verify `READ_SHADOW(bank)` is 512/512 B bit-for-bit identical against the pre-write backups (`Bank 0` on 256 KB; `Bank 0` + `Bank 1` on 512 KB — also arming `shadow_read_mask` for every bank).
      4. **`LOAD_BUF` (`512 B` test pattern):** Verify bulk RX + SRAM buffer CRC32 roundtrip over the active transport.
    - **If ANY check fails:** Abort! Block 0 was never modified; optionally erase the second-to-last block back to `0xFF`. Module remains 100% untouched stock.
-7. **Hook Block 0 (driven by the verified running bootloader, with enforced shadow & `0x000002FC` preservation):**
-   - Host constructs patched Block 0 in memory (`vec[0] = sbl_base`, 32 B metadata at `0x00204` holding `orig_vec[0]` & `orig_misr_02f8`, recomputed `0x002F8` MISR).
-   - `ERASE_BLOCK(0)` atomically snapshots Bank 0's 512 B shadow row in SRAM, erases Block 0 + shadow, restores Bank 0's shadow row verbatim (`SIE=1`), and verifies it bit-for-bit before returning. Host cross-checks `READ_SHADOW(bank=0)` matches `shadow_bank0.bin` SHA-256.
-   - `LOAD_BUF` + `PROG_BUF` writes patched Block 0 (main + parity, automatically preserving intentional odd parity `0x0001` at `0x001002FC` & `0x001002FE`) -> `CRC_BLOCK(0)` verifies exact patched CRC32 and `parity_err_cnt == 2`.
+7. **Optional Hook Block 0 (driven by the verified running bootloader, with enforced shadow & `0x000002FC` preservation):**
+   - Host prompts (`GUI popup` / `CLI Y/n`) whether to also install the Block 0 boot hook or leave Block 0 100% stock.
+   - If chosen, host constructs patched Block 0 in memory (`vec[0] = sbl_base`, 32 B metadata at `0x00204` holding `orig_vec[0]` & `orig_misr_02f8`, recomputed `0x002F8` MISR).
+   - `ERASE_BLOCK(0)` atomically snapshots Bank 0's 512 B shadow row in SRAM, erases Block 0 + shadow, restores Bank 0's shadow row verbatim (`SIE=1`), and verifies it bit-for-bit before returning. Host cross-checks `READ_SHADOW(bank=0)` matches `shadow_bank0.bin`.
+   - `LOAD_BUF` + `PROG_BUF` writes patched Block 0 (main + parity, automatically preserving intentional odd parity `0x0001` at `0x001002FC` & `0x001002FE`) and then runs the **full 4-part post-hook self-test** (`PING × 2`, `RBL3` header + **all `N` blocks** proving patched Block 0, intact `stl_blk`, and every untouched block `1..N-3` & `N-1`, **all bank shadow rows**, and `LOAD_BUF`).
    - *(Atomic risk window: only while Block 0 is erased and rewritten — never repeated on subsequent app updates unless Block 0 itself changes.)*
 8. **Post-Install Verification:** `REBOOT(mode=0)` -> verify normal app boots with zero DTCs/MISR faults, then cycle ignition with K-line knock to confirm cold-boot entry into the installed Recovery Bootloader.
 
@@ -273,15 +274,16 @@ Block 0 is **never touched** until the Recovery Bootloader is already sitting in
    - **Block 0 Modification Gate (Hooked Modules Only):** If the Block 0 boot hook is already installed and Block 0 differs from the target image, host pauses **before erasing anything** and requires explicit confirmation (GUI warning modal / CLI `[y/N]` prompt or `--allow-block0`, keeping Layer 2 alive with 5 s `PING`s), highlighting whether `orig_vec[0]` changed (different SW base) or only Block 0 bytes changed. Silent for routine calibration/custom patches on the same SW base where Block 0 matches.
    - **Before erasing Block 0 or Block 8 (`(b & 7) == 0`):** Host runs `READ_SHADOW(bank_idx)` and saves `shadow_bank{0,1}.bin` + SHA-256 to disk (arming `shadow_read_mask`); `ERASE_BLOCK` atomically saves, erases, restores, and verifies that bank's shadow row in-MCU; host cross-checks `READ_SHADOW(bank_idx)` after erase.
    - Erase + program changed blocks **`1..N-3` first** (using `PROG_MULTI` with automatic fallback to `PROG_BUF` for non-zero-index blocks, and single-block shadow-preserving `ERASE_BLOCK` for Block 8 if changed on 512 KB), then **Block 0 last** (only if Block 0 actually changed!).
-   - Verify `CRC_BLOCK(i)` for every written block -> `REBOOT(mode=0)`.
+   - **Full Post-Flash Self-Test & Integrity Verification:** After writing all changed blocks, runs the complete 4-part `run_rbl_live_self_test`: `PING × 2` (210 ms ASIC kick liveness, `EPEE == 1`, `fault_pc == 0`), `RBL3` header address verification + **all `N` blocks** (every written block verified exact CRC/parity or `CHECK_FF == 0xFFFFFFFF`, AND every untouched app block, Block 0 when unchanged, the Recovery Bootloader `stl_blk`, and last block `N-1` verified bit-for-bit identical to pre-flash), **all CMFR bank shadow rows (`0..num_banks-1`)** verified 512/512 B identical, and 512 B `LOAD_BUF` roundtrip -> `REBOOT(mode=0)` (when standalone).
 5. **Power-Loss Recovery:** If power drops at any point during Blocks `1..N-3`, Block 0 still points to the untouched Recovery Bootloader; powering back on enters the indefinite K-line knock wait automatically. On reconnect, if power dropped mid-Block-8 erase before the MCU restored Bank 1's shadow row, the host detects the blank Bank 1 shadow via `READ_SHADOW(1)` and restores `shadow_bank1.bin` via `PROG_SHADOW(1, UNLOCK_SHADOW_TOKEN)` before finishing the flash.
 
-### 8.3 Uninstall Back to 100% Stock
-1. Enter Recovery Bootloader via K-line knock (or transient SRAM SBL).
-2. Read `0x00000204` metadata via `READ_MEM` (cross-checked against local backup if provided) to recover exact `orig_vec[0]` and `orig_misr_02f8`.
-3. Reconstruct stock Block 0 (`vec[0] = orig_vec[0]`, `0x00204..0x0022F = 0xFF`, `0x002F8 = orig_misr_02f8`), erase & program Block 0 (main + parity, with enforced atomic shadow preservation and `0x000002FC..0x000002FF` odd-parity preservation), verify `CRC_BLOCK(0)` matches stock CRC32 and `parity_err == 2`.
-4. Chain directly into Layer 1 in SRAM via `0x0E CHAIN_SRAM` (single session, zero OEM mfg re-knock!), erase the second-to-last block (main + parity) using `UNLOCK_SELF_TOKEN`, and verify `CHECK_FF` returns `0xFFFFFFFF` (100% erased).
-5. `REBOOT(mode=0)` / power down -> module boots directly into stock `orig_vec[0]` with zero trace of the bootloader.
+### 8.3 Remove Recovery Bootloader (`Delete Bootloader` / `sbl-uninstall`)
+*(Removes only the Recovery Bootloader and its Block 0 boot hook; leaves installed application firmware — stock or custom — and EEPROM completely untouched. To return to factory stock firmware, flash your stock backup first.)*
+1. Enter Recovery Bootloader via K-line knock (or OEM mfg + `RBL_JUMP_STUB_ASM` if unhooked) and capture a pre-delete `FlashSnapshot` of all `N` blocks and all CMFR bank shadow rows.
+2. If Block 0 is hooked: read `0x00000204` metadata via `READ_MEM` to recover exact `orig_vec[0]` and `orig_misr_02f8`, reconstruct unhooked Block 0 (`vec[0] = orig_vec[0]`, `0x00204..0x0022F = 0xFF`, `0x002F8 = orig_misr_02f8`), back up all bank shadow rows, erase & program Block 0 (with enforced atomic shadow preservation and `0x000002FC..0x000002FF` odd-parity preservation), and verify `CRC_BLOCK(0)` + `parity_err == 2`. (If unhooked, Block 0 is untouched.)
+3. Chain directly into Layer 1 in SRAM via `0x0E CHAIN_SRAM` (single session, zero OEM mfg re-knock!), erase the second-to-last block (main + parity) using `UNLOCK_SELF_TOKEN`.
+4. **Full Post-Delete Integrity Verification:** Verify `CHECK_FF(second_to_last) == 0xFFFFFFFF`, verify every other block (`0` restored/untouched, `1..N-3` untouched, `N-1` untouched), and verify **all CMFR bank shadow rows (`0..num_banks-1`)** match pre-delete 512/512 B.
+5. `REBOOT(mode=0)` / power down -> module boots directly into its application firmware with zero trace of the bootloader.
 
 ### 8.4 GUI Integration & Tool Compatibility (`bench/gui`)
 - **`DUMP` section:**
@@ -294,11 +296,13 @@ Block 0 is **never touched** until the Recovery Bootloader is already sitting in
   - `Flash Binary` button: uses the live Bootloader Session if open (else tries 9600-baud knock → OEM mfg + `RBL_JUMP_STUB_ASM`), checks Layer 2 `CRC_BLOCK` against latest (offering in-place `CHAIN_SRAM` update if outdated), preserves the module's current Block 0 hook state (hooked stays hooked; unhooked stays unhooked), prompts for explicit confirmation before erasing anything if Block 0 differs on an already-hooked module, and runs block-diff flash with shadow preservation.
   - `Fast flash over CAN` checkbox (default **off**; shown only when Gauge.S is selected).
 - **`Advanced` section (auto-widens when open, snaps back on close):**
-  - `BOOTLOADER`:
-    - `Install Boot Hook` button (always uses K-line; connects **only** to an already-installed flash-resident Layer 2 — never launches Layer 1 in SRAM — verifies `RBL3` + `CRC_BLOCK(second_to_last)` exact match & `perr == 0`, confirms Block 0 is unhooked and passes the `0x000002FC` guard, backs up `shadow_bank0.bin` + `stock_block0.bin`, runs the full 4-part live self-test, then atomically hooks & verifies Block 0).
-    - `Delete Bootloader` button (always uses K-line; confirms `RBL3` is present in the second-to-last block, restores stock Block 0 if hooked with shadow & `0x000002FC` preserved, then wipes the second-to-last block via `CHAIN_SRAM` -> Layer 1).
-  - `RELAY / IGNITION`: Global ignition-mode toggle (`Manual` | `Relay` on Gauge.S, defaulting to `Manual` on every launch with a top-bar `[Relay]` indicator when active; `Auto-Respond to Ignition` | `Manual` on K+DCAN cable, defaulting to `Auto-Respond to Ignition`), plus Gauge.S relay and A5 ADC controls.
-  - `KWP`, `CAN` (Gauge.S only, with auto-opening `CAN MONITOR` drawer in the right pane), `NVM`, `GAUGE.S FIRMWARE` (Gauge.S only), and `MFG EXEC`.
+  1. `BOOTLOADER`:
+     - `Install Boot Hook` button (always uses K-line; connects **only** to an already-installed flash-resident Layer 2 — never launches Layer 1 in SRAM — verifies `RBL3` + `CRC_BLOCK(second_to_last)` exact match & `perr == 0`, confirms Block 0 is unhooked and passes the `0x000002FC` guard, backs up all CMFR bank shadow rows + `stock_block0.bin`, runs the full 4-part pre-hook self-test, atomically hooks Block 0, and runs the full 4-part post-hook self-test).
+     - `Delete Bootloader` button (always uses K-line; confirms `RBL3` is present in the second-to-last block, removes the Block 0 boot hook if installed with shadow & `0x000002FC` preserved, wipes the second-to-last block via `CHAIN_SRAM` -> Layer 1, and verifies all `N` blocks + all bank shadow rows while leaving installed application firmware untouched).
+  2. `CHECKSUM` (always enabled offline — no hardware required):
+     - `Fix Checksum` button (CLI equivalent: `e46-mk60-tool fix-checksum --file <IN>`): opens an MK60 `.bin`, locates its MISR table (supporting both exclusive-end tables on `813.3`/`817.3`/`818.3`/`820.3` and inclusive-end / multi-subrange tables on `811.3`/`862.3`/`870.3`/`872.3`), verifies every active MISR-32 range, and if any mismatch, recomputes and prompts to save `<name>_checksummed.bin`.
+  3. `RELAY / IGNITION`: Global ignition-mode toggle (`Manual` | `Relay` on Gauge.S, defaulting to `Manual` on every launch with a top-bar `[Relay]` indicator when active; `Auto-Respond to Ignition` | `Manual` on K+DCAN cable, defaulting to `Auto-Respond to Ignition`), plus Gauge.S relay and A5 ADC controls.
+  4. `KWP` (incl. `Read DTCs` using `18 02 FF FF` + `Clear DTCs` + `Ident` + raw KWP), `CAN` (Gauge.S only, with auto-opening `CAN MONITOR` drawer in the right pane), `NVM`, `GAUGE.S FIRMWARE` (Gauge.S only), and `MFG EXEC`.
 
 ---
 
@@ -311,10 +315,10 @@ Block 0 is **never touched** until the Recovery Bootloader is already sitting in
 | 3 | Second-to-last block must be 100% `0xFF` (main + parity `0x0001`) before bootloader install, and 100% `0xFF` in any flashed app `.bin`. MCU `PROG_BUF` enforces an internal `stl_ff_verified` latch bit (set only by a clean `CHECK_FF(second_to_last) == 0xFFFFFFFF`) before allowing any write to the second-to-last block. | Host + MCU `CHECK_FF` + `PROG_BUF` |
 | 4 | Last 32 KB block (`flash_size - 0x8000`) is permanently write/erase-protected (preserves `"PROT"` / `"PMNL"`). | Host + MCU SBL |
 | 5 | `ERASE_BLOCK` & `PROG_BUF` refuse writes to the second-to-last block unless explicit `UNLOCK_SELF_TOKEN` is passed (install/uninstall only). | MCU SBL |
-| 6 | Mandatory 4-part pre-hook live self-test (`PING × 2`, `CRC_BLOCK(0)`, `READ_SHADOW(0)`, `LOAD_BUF`) must pass **before** Block 0 is ever erased/hooked. | Host installer |
+| 6 | Comprehensive 4-part live self-test (`PING × 2` + `EPEE == 1`, `RBL3` header + **all `N` blocks `0..N-1`** verified written/untouched, **all CMFR bank shadow rows `0..num_banks-1`** 512/512 B bit-for-bit verified, and 512 B `LOAD_BUF` roundtrip) runs before & after Block 0 hooking, after in-place RBL updates, and after every `Flash Binary` (and full all-block + all-shadow verification runs after `Delete Bootloader`). | Host CLI / GUI (`run_rbl_live_self_test`, `verify_flash_integrity`) |
 | 7 | Mandatory full-flash + shadow-row backup verified on disk (SHA-256) before the first erase on a unit. | Host CLI / GUI |
 | 8 | Safety ASIC QSPI keep-alive fired every `~7.0 ms` (`0x06D0`–`0x06D6` TCNT ticks at `4.0 µs/tick`) throughout every `~98.3 ms` erase pulse, every `~28–33 ms` 64 B `PROG_BUF` pulse train, and idle SBL waits (with 60 s idle auto-release). | MCU SBL |
 | 9 | All 4 KB SRAM zeroed/initialized before reading (prevents SRAM parity latch-up). | Stage 1 + Layer 2 Cold-Boot Entry |
-| 10 | Every `PROG_BUF` verifies SRAM buffer CRC32 before enabling `EHV`, and every written block is verified via `CRC_BLOCK` (`parity_err == 0` for Blocks `>= 1`; `parity_err == 2` for Block 0). | Host + MCU SBL |
+| 10 | Every `PROG_BUF` verifies SRAM buffer CRC32 before enabling `EHV`; post-operation verification checks **all `N` blocks** (`CRC_BLOCK` `parity_err == 0` for written Blocks `>= 1`, `parity_err == 2` for Block 0, `CHECK_FF == 0xFFFFFFFF` for erased empty blocks, and unchanged `(crc32, parity_err)` for every untouched block including `stl_blk` and `N-1`) plus all CMFR bank shadow rows. | Host + MCU SBL |
 | 11 | **Universal `0x000002FC..0x000002FF` Parity-Test Cell Preservation:** Pre-install verifies `main@0x2FC == FFFFFFFF`, `par@0x1002FC == (1,1)`, and `CRC_BLOCK(0)` `perr == 2` before touching flash; `RBL_HV_KERN_ASM` preserves `0x0001` odd parity at `0x001002FC` & `0x001002FE` on every Block 0 write (`sbl-install`, `sbl-flash`, `sbl-uninstall`). | Host + MCU `RBL_HV_KERN_ASM` |
 | 12 | **Hooked Block 0 Change Gate & Flash-Only Hook Install:** `sbl-flash` / `Flash Binary` pauses before erasing anything and requires explicit confirmation whenever Block 0 differs on an already-hooked module (highlighting `orig_vec[0]` changes); `Install Boot Hook` communicates strictly with a verified flash-resident Layer 2 (never Layer 1 in SRAM) so Block 0 can never be hooked to a missing bootloader. | Host CLI / GUI |

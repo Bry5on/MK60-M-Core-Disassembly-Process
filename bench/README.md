@@ -1,149 +1,143 @@
 # E46 MK60 Tool
 
-Arm the MK60's (gated) CCP slave over K-line, then probe/dump memory over CAN — driven entirely
-from a laptop through a **Gauge.S** board acting as a dumb USB↔CAN/K-line bridge.
+Cross-platform CLI and desktop GUI for dumping, flashing, diagnosing, and installing/managing the
+**MK60 Recovery Bootloader** on BMW E46 / R50 Motorola M-CORE MK60 ABS/DSC modules — over either a
+**Gauge.S** ESP32 bridge (K-line + 500 kbps CAN + bench KL15 relay + A5 ignition sense + SPI EEPROM)
+or a generic **`$20` FTDI K+DCAN cable** (K-line only, works on-car and on the bench).
 
-```
+For the full hardware ground truth, two-layer bootloader architecture, wire protocol, and safety
+invariants, see [`docs/mk60-bootloader-design.md`](../docs/mk60-bootloader-design.md).
+
+```text
 bench/
   protocol.md     serial bridge contract (PC <-> Gauge.S)
-  firmware/       PlatformIO — the dumb bridge (Arduino/ESP32)
-  core/           Rust lib (e46-mk60-tool-core) — all the logic (bridge, CCP, KWP, probe)
-  host/           Rust CLI (e46-mk60-tool) — arg parsing + command orchestration, on top of core
-  gui/            egui desktop UI (real: thin front end over core, worker-threaded; own lock)
-                  + firmware provisioning (flash/backup/restore) via the espflash library
+  firmware/       PlatformIO — dumb ESP32 bridge (CAN, K-line, relay/ADC, SPI)
+  core/           Rust lib (e46-mk60-tool-core) — bridge, KWP2000, CAN telemetry, OEM mfg,
+                  M-CORE assembler (masm), Layer 1 SBL, Layer 2 Recovery Bootloader, MISR fixer
+  flash/          espflash helper for backing up / flashing Gauge.S firmware
+  host/           Rust CLI (e46-mk60-tool) — arg parsing + command orchestration on top of core
+  gui/            egui desktop UI (thin front end over core, worker-threaded; standalone lock)
 ```
 
-The design keeps every bus-specific driver on the ESP32, so the PC side is pure serial and
-**OS-agnostic** (macOS/Windows/Linux) — the only platform surface is `bridge.rs::open`.
+All bus-specific drivers stay on the ESP32 (or standard FTDI serial for K+DCAN), so the PC side is
+pure serial and **OS-agnostic** (macOS / Windows / Linux).
+
+---
 
 ## Building
 
-A fresh clone builds the **CLI and GUI with just a Rust toolchain** — no firmware toolchain
-required. Firmware and the Windows cross-builds are optional extras.
+A fresh clone builds the **CLI and GUI with just a Rust toolchain** — no PlatformIO toolchain
+required. Gauge.S firmware builds and Windows cross-builds are optional extras.
 
-- **CLI** (`core` + `host`, a Cargo workspace rooted at `bench/`):
+- **CLI** (`core` + `flash` + `host`, Cargo workspace rooted at `bench/`):
   ```bash
   cd bench
-  cargo build --release        # e46-mk60-tool-core + the e46-mk60-tool CLI
-  cargo test                   # optional: seed/key, framing, parse vectors
+  cargo build --release        # e46-mk60-tool-core + e46-mk60-tool CLI
+  cargo test --workspace       # unit tests (KWP, masm, CAN, SBL/RBL assembly, MISR across all 8 variants)
   ```
-- **GUI** (a separate crate - excluded from the workspace, with its own `Cargo.lock`):
+- **GUI** (standalone crate with its own `Cargo.lock`):
   ```bash
   cd bench/gui
   cargo build --release        # e46-mk60-tool-gui
-  ./make-app.sh                # optional: the macOS "E46 MK60 Tool.app" (+ Windows .exes if cargo-xwin is set up)
+  ./make-app.sh                # macOS "E46 MK60 Tool.app" + .zip (+ Windows .exes if cargo-xwin is set up)
   ```
-  The GUI flashes the Gauge.S board, so `build.rs` embeds the dongle firmware: it prefers a live
-  PlatformIO build (`firmware/.pio/build`) and otherwise falls back to the committed snapshot in
-  `gui/firmware/`, so **the GUI builds without PlatformIO installed**.
-- **Firmware** (only to build or flash the dongle): needs PlatformIO - see **Firmware (Gauge.S)** below.
+  The GUI can back up and flash the Gauge.S board directly; `build.rs` embeds the dongle firmware
+  (preferring a live `firmware/.pio/build`, falling back to the committed snapshot in
+  `gui/firmware/`), so **the GUI builds without PlatformIO installed**.
 - **Windows binaries**: cross-compiled from macOS with `cargo-xwin`; one-time setup in
-  [`BUILD_WINDOWS.md`](BUILD_WINDOWS.md). `make-app.sh` drives it and skips loudly if it is absent.
+  [`BUILD_WINDOWS.md`](BUILD_WINDOWS.md). `make-app.sh` drives it and skips loudly if absent.
 
 ## Releases
 
-Prebuilt apps ship via **GitHub Releases**, not committed to the repo - they are large,
-platform-specific build *outputs*. (The one committed binary is the firmware `.bin` under
-`gui/firmware/`, because `build.rs` needs it as a build *input*.)
+Prebuilt apps ship via **GitHub Releases** (not committed to git). `make-app.sh` produces the full
+set from one source:
+- `E46 MK60 Tool x64.exe`, `E46 MK60 Tool arm64.exe` — static CRT, standalone (no VC++ redist)
+- `E46 MK60 Tool.zip` — macOS `.app` (`ditto`-archived; unsigned ad-hoc, so first launch needs
+  `xattr -dr com.apple.quarantine "E46 MK60 Tool.app"`)
 
-`make-app.sh` produces the full set from one source, in lockstep:
-- `E46 MK60 Tool x64.exe`, `E46 MK60 Tool arm64.exe` - static CRT, standalone (no VC++ redist)
-- `E46 MK60 Tool.zip` - the macOS `.app`, `ditto`-archived so it survives transfer
+---
 
-To cut a release: `cd bench/gui && ./make-app.sh`, then attach those artifacts to a tagged
-GitHub release. The macOS app is **unsigned (ad-hoc)**, so note in the release that first launch
-needs the quarantine cleared once: `xattr -dr com.apple.quarantine "E46 MK60 Tool.app"`. The
-Windows `.exe`s need nothing.
+## GUI Overview
+
+**Main pane:**
+1. **`CONNECTION`** — Interface selector (`Gauge.S` or `K+DCAN`), serial port selector, Connect/Disconnect.
+2. **`DUMP`** — `Dump Binary` (Layer 2-first, automatic fallback to OEM mfg mode on stock modules;
+   optional `Fast dump over CAN` on Gauge.S).
+3. **`FLASH`** — `Install/Update Bootloader` (backs up full stock flash + all CMFR shadow rows to
+   `~/.e46-mk60-tool/mk60_backups` before any write, installs & self-tests Layer 2, prompts for
+   optional Block 0 boot hook), `Boot to Bootloader` / `Boot to Mfg Diag` / `Exit Mfg Diag` /
+   `Exit Bootloader`, `Flash Binary` (block-diff flash with Block 0 change gate, optional
+   `Fast flash over CAN`, and full post-flash self-test across all blocks + all shadow rows).
+
+**`Advanced` pane** (auto-widens when open, snaps back on close):
+1. **`BOOTLOADER`** — `Install Boot Hook` (flash-resident Layer 2 only; full pre/post self-tests)
+   and `Delete Bootloader` (removes bootloader & Block 0 hook if present; leaves installed firmware
+   untouched).
+2. **`CHECKSUM`** — `Fix Checksum` (offline universal MK60 MISR-32 verifier & fixer; writes
+   `<name>_checksummed.bin` if any check word changed).
+3. **`RELAY / IGNITION`** — Global ignition-mode toggle (`Manual` | `Relay` on Gauge.S, defaulting
+   to `Manual` with a top-bar `[Relay]` badge when active; `Auto-Respond to Ignition` | `Manual` on
+   K+DCAN), plus Gauge.S relay and A5 ADC controls.
+4. **`KWP`** — `Ident` (`1A 94`), `Read DTCs` (`18 02 FF FF`), `Clear DTCs` (`14 FF 00`), raw KWP.
+5. **`CAN`** *(Gauge.S only)* — `Sniff`, `Wake`, `CAN Monitor` (auto-opens the right-hand monitor
+   drawer).
+6. **`NVM`** — `Dump NVM` (`0x000..0x1FF` via KWP `0x23`), `Restore NVM` (`0x3D`), VIN read/write.
+7. **`GAUGE.S FIRMWARE`** *(Gauge.S only)* — Backup / Flash / Restore ESP32 dongle firmware.
+8. **`MFG EXEC`** — Run custom M-CORE routines (`--asm` / `--asm-file`), loop dumps, raw mfg frames.
+
+---
+
+## Host (Rust) CLI
+
+Run via `bench/target/release/e46-mk60-tool` (or `cargo run --manifest-path bench/Cargo.toml -p e46-mk60-tool -- ...`).
+Global flags: `--link gauges|kdcan`, `--port <PORT>` (auto-detects Gauge.S by USB VID; required for
+K+DCAN), `--on-car` (Gauge.S watches A5 for manual key-on instead of toggling relay), `--raw`
+(hex-dump wire frames).
+
+```bash
+# Dumping & flashing (same code paths as the GUI)
+e46-mk60-tool dump-binary --out mk60.bin                  # Layer 2-first dump (K-line; add --can on Gauge.S)
+e46-mk60-tool sbl-install-auto                            # Install / update Recovery Bootloader (with backup + hook prompt)
+e46-mk60-tool sbl-boot                                    # Boot into Recovery Bootloader & print status
+e46-mk60-tool sbl-flash --file custom.bin                 # Block-diff flash + full post-flash self-test
+e46-mk60-tool sbl-update                                  # In-place Layer 2 self-update via CHAIN_SRAM
+e46-mk60-tool sbl-uninstall                               # Remove Recovery Bootloader & boot hook (leaves app FW intact)
+
+# Diagnostics, NVM, & CAN
+e46-mk60-tool kwp "1A 94"                                 # SW-number ident block
+e46-mk60-tool kwp "18 02 FF FF"                           # Read DTCs
+e46-mk60-tool dump-nvm                                    # Dump 512 B config EEPROM (0x000..0x1FF)
+e46-mk60-tool custom-mode [--set 0|1|2|3]                 # Read/set 817.3 custom mode (gated on KWP 21 46)
+e46-mk60-tool sniff --ms 3000                             # List active CAN IDs (Gauge.S)
+e46-mk60-tool can-monitor --wake --ms 5000                # Wake & decode MK60 CAN telemetry (Gauge.S)
+
+# OEM manufacturing mode & reverse engineering
+e46-mk60-tool mfg-can-dump --out dump.bin                 # Fast 500 kbps TouCAN dump via OEM mfg (Gauge.S)
+e46-mk60-tool mfg-exec-routine --asm-file probe.asm       # Upload & execute M-CORE assembly in RAM
+e46-mk60-tool mfg-mmio-read --addr 0x00EFFA00             # Isolated single MMIO read
+e46-mk60-tool mfg-mmio-sweep --start 0xEFFA00 --end 0xEFFB40 --step 4
+
+# Offline utilities (no hardware required)
+e46-mk60-tool fix-checksum --file patched.bin             # Verify/fix MK60 MISR-32 check words
+e46-mk60-tool masm --asm "movi r2, 0x55; jmp r15"         # Assemble M-CORE instructions to hex
+```
+
+---
 
 ## Firmware (Gauge.S)
-Two board families, picked at build time (no runtime detection):
-- **V4** — classic ESP32. PC link = external **FTDI on UART0**; flash with the board held in
-  download mode (manual BOOT/RST), per the board's own flashing doc.
-- **V5 / V5.1** — ESP32-S3. PC link = **native USB-CDC**; the single **USB-C** port does both
-  flashing and host comms, and esptool resets into download mode on its own (no button dance).
 
-This bench uses a **V5.1 (S3)** — flash and talk to it over USB-C:
+Two ESP32 board families, selected at build time:
+- **V4** — classic ESP32 (external FTDI on UART0; manual BOOT/RST for upload).
+- **V5 / V5.1** — ESP32-S3 (native USB-CDC on USB-C; auto-resets into download mode; supports
+  relay EE/GPIO3, A5/GPIO1 ignition sense, 12V input monitor, and bit-bang SPI EEPROM).
 
 ```bash
 cd bench/firmware
-pio run -e gaugesV5                                       # build (S3)
+pio run -e gaugesV5                                             # build (S3)
 pio run -e gaugesV5 -t upload --upload-port /dev/cu.usbmodem*   # flash over USB-C
-# pio run -e gaugesV4 -t upload                           # classic-ESP32 board, via FTDI
+# pio run -e gaugesV4 -t upload                                 # classic-ESP32 board, via FTDI
 ```
+
 Pins come from `src/config.h` (V4: CAN 4/5, K-line 16/17; V5: CAN 17/18, K-line 15/16). PC link =
-`Serial` @ 921600 (UART0→FTDI on V4, native USB-CDC on V5); K-line = `Serial2`; CAN = TWAI @ 500k.
-
-## Host (Rust) CLI
-Build it per **Building** above; the workspace binary is `e46-mk60-tool`
-(`cargo run -p e46-mk60-tool -- ping`, or run `target/release/e46-mk60-tool` directly).
-
-Usage (`--port` auto-detects by USB VID if omitted; `--raw` hex-dumps every frame in/out):
-```bash
-e46-mk60-tool ping                       # dongle alive?
-e46-mk60-tool sniff --ms 3000            # list CAN ids the ECU broadcasts
-e46-mk60-tool trace --ms 5000            # passively hex-dump all CAN + K-line traffic
-e46-mk60-tool wake                       # send the cluster/DME keepalive so the MK60 starts broadcasting
-e46-mk60-tool can-monitor --wake --ms 5000  # wake, then decode its telemetry (wheel speeds, steering, DSC/speed)
-e46-mk60-tool arm                        # K-line: 27 07 -> 27 08 key -> 31 31 01
-e46-mk60-tool disarm                     # unlock then 31 31 00 — leave the ECU clean
-e46-mk60-tool kwp "21 06"                # send any raw KWP service; tool frames + checksums it (here: read LID 6)
-e46-mk60-tool kwp "1A 94"                # e.g. the SW-number ident block; --can routes over CAN ISO-TP (E5)
-e46-mk60-tool probe                      # sweep CRO ids for a CCP reply (after arm); default 0x700-0x7ff
-e46-mk60-tool probe --lo 0x600 --hi 0x7ff  # widen the sweep if the CRO sits outside the usual block
-e46-mk60-tool dump --cro 0x797 --dto 0x798 --addr 0x0 --len 0x8000 --out dump.bin
-
-e46-mk60-tool --raw arm                  # same, but print the K-line bytes on the wire
-```
-
-Typical bench flow: wire Gauge.S (K-line→MK60 pin 2, CAN→11/15, common 12V/GND) → `ping` → `arm`
-→ `probe` → `dump`.
-
-## MK60 CAN handshake (keepalive)
-The MK60 stays **silent on CAN until it hears the rest of the car**. At boot it emits a few remote
-(RTR) frames on **0x610** (ICL1, the cluster message); if nothing answers it never starts broadcasting.
-`wake` answers with a short burst of spoofed cluster/DME frames — ICL1 `0x610`, IKE `0x613`/`0x615`,
-DME `0x316`/`0x329`, 5 ms apart (the empirical set from peterakimball/mk60_can_tool). ICL1 carries a VIN
-in bytes 0-4, but the module does **not** validate it (both zero and a real donor VIN woke the bench
-module), so we send zeros. Send the burst **once per MK60 power cycle** and the module then broadcasts
-standalone: wheel speeds `0x1F0`, steering `0x1F5`, ASC1/vehicle-speed `0x153`. `can-monitor` decodes
-those to confirm the module is *broadcasting* — on the bench the values are meaningless (no sensors
-connected), so it validates presence, not magnitudes. This gates
-CAN **broadcast** only; the K-line `arm` and gated CCP `dump` are **confirmed independent of it** (the
-`31 31 01` arm, not the wake, is what opens the CCP gate — see the disassembly note in the repo root), so
-you can `arm`/`probe`/`dump` without ever sending the keepalive.
-
-## Open items (need the ECU on the bench)
-- K-line byte format: **confirmed 9600 8E1** (even parity) + **XOR** checksum on the E46 MK60 bench
-  (2026-11-11). Both are now fixed (8E1 in firmware, XOR in `kwp.rs`); 8N1/additive removed.
-- K-line echo/timing in `arm` may need tuning against real hardware.
-- CRO/DTO ids and whether UPLOAD is bounded — that's what `probe` and a first small `dump` establish.
-- Keepalive: does the woken MK60 stay up indefinitely, or time out and need a slow periodic re-send?
-- Telemetry decode values: only confirmable on a car — the bench MK60 has no wheel/steering/pressure
-  sensors, so `can-monitor` and `kwp "21 06"` return fault/default readings (K-line read still
-  validated the *protocol*; the byte-offset decode is per config, unverified against real sensors).
-- CCP-activity latch (`0x401164`, M3 image) — **traced, no mid-dump risk.** It's serviced by
-  `can_dme_iface_update` inside `task3_10ms_body` (every 10 ms); seeded at 200 (`FUN_0x7d8ba`), it
-  decrements 1/tick = **2.0 s** to zero. But every received CRO pins it to `0xFFFF`, the one value the
-  service routine *skips* — so during CCP traffic it's frozen and the `F==0` poke
-  (`module_method_dispatch(1,3,0)`) is unreachable. It's effectively a ~2 s post-boot settle one-shot.
-  Only exposure: a **>2 s gap with zero CRO traffic** (e.g. arm then idle before the first CRO) — trivially
-  avoided. State values decoded: the gate flag is RAM byte `M=0x40954D` (1=armed); query returns 4=armed,
-  5=disarmed, 3=locked; the arm (`31 31 01`) sets `M=1`, the expiry sets `M=0` (both persisted to NVM via
-  `nvm_queue_job`). So an expiry genuinely **disarms** (rearm needed). `M` is **restored from NVM at boot**
-  (proven: boot init `FUN_0b0038` reads NVM offset `0x33` into `0x40954D`=`M`), so the module boots with its
-  last-persisted arm state and the boot-settle latch clears a stale armed state unless a tester sends a CRO
-  within ~2 s — a deliberate security mechanism. Practical: our `31 31 01` arm is **persistent** (NVM-written),
-  so the bench module boots armed for the first ~2 s on later power cycles, and a CRO in that window can open
-  the gate with no fresh arm if `M=1` was persisted.
-
-## Post-validation cleanup (remove once the bench answers settle)
-These are temporary **toggles that exist only to discover the right value**. Once a choice is proven on
-the bench, hardcode the winner and delete the switch so nobody is offered an option that doesn't work:
-- ~~**K-line checksum**~~ — DONE (2026-11-11): XOR confirmed, hardcoded in `core/src/kwp.rs`, `Checksum`
-  enum + CLI `--checksum` flag + GUI combo removed.
-- ~~**K-line byte format**~~ — DONE: 8E1 confirmed, fixed via `KLINE_SERIAL_FORMAT` in firmware
-  `config.h`; the `fmt` option and the protocol's format byte are gone.
-- ~~**Keepalive VIN**~~ — DONE (2026-11-11): both VINs proven to work (VIN not validated), so zero is
-  hardcoded in `core/src/mk60can.rs`; the `Vin` enum + CLI `--vin` flag + GUI "VIN" combo removed.
-
-All discovery toggles are now resolved and removed.
+`Serial` @ 921600; K-line = `Serial2` (default 9600 8E1 for KWP, 8N1 for OEM mfg & Recovery
+Bootloader); CAN = TWAI @ 500 kbps.

@@ -113,6 +113,14 @@ enum Cmd {
     },
     /// Dump raw NVM 0x000..0x1FF (0x23) to bench/dumps and print the hex, for cross-unit diffs.
     DumpNvm,
+    /// Read or set the 817.3 Custom Mode EEPROM record at 0x174..0x177 (Block 13) over KWP 0x23/0x3D.
+    /// Modes: 0=Off (Stock), 1=M-Track Memory, 2=DSC+M-Track Memory, 3=Sport-Triggered M-Track.
+    #[command(name = "custom-mode")]
+    CustomMode {
+        /// Write a new mode (0..3). Omit to read the current setting.
+        #[arg(long)]
+        set: Option<u8>,
+    },
     /// Relay (EE MOSFET) ON - energise the module's switched ignition (FW >= 0x0012).
     #[command(name = "relay-on")]
     RelayOn,
@@ -552,8 +560,8 @@ enum Cmd {
         #[arg(long, default_value_t = 4)]
         attempts: u64,
     },
-    /// Phase 3: Uninstall the Layer 2 Recovery Bootloader back to 100% factory stock (restores stock
-    /// Block 0 with enforced shadow preservation, then wipes the second-to-last block back to 0xFF).
+    /// Phase 3: Remove the Layer 2 Recovery Bootloader (unhooks Block 0 if hooked with enforced shadow
+    /// preservation, then wipes the second-to-last block back to 0xFF; leaves application FW untouched).
     #[command(name = "sbl-uninstall")]
     SblUninstall {
         /// Directory for shadow_bank{0,1}.bin backups.
@@ -570,6 +578,16 @@ enum Cmd {
         first_delay: u64,
         #[arg(long, default_value_t = 4)]
         attempts: u64,
+    },
+    /// Offline: verify and fix MK60 MISR-32 check words in a .bin image (no hardware needed).
+    #[command(name = "fix-checksum")]
+    FixChecksum {
+        /// Path to the MK60 .bin file to inspect/fix.
+        #[arg(long)]
+        file: String,
+        /// Optional output path (defaults to <stem>_checksummed.bin alongside --file if any checksum changed).
+        #[arg(long)]
+        out: Option<String>,
     },
     /// Assemble M-CORE assembly to hex bytes (offline; no device). The local assembler behind
     /// `mfg-exec-routine --asm`; also the primitive the masm-bless Ghidra harness uses.
@@ -682,6 +700,43 @@ fn main() -> Result<()> {
     // Offline / ROM-bootloader commands that don't open the serial bridge protocol.
     if let Cmd::FlashFw { no_backup } = cli.cmd {
         return cli_flash_fw(cli.port.as_deref(), no_backup);
+    }
+    if let Cmd::FixChecksum { file, out } = &cli.cmd {
+        let in_path = std::path::Path::new(file);
+        let mut buf = std::fs::read(in_path)?;
+        let report = rbl::verify_and_fix_misr(&mut buf)?;
+        println!(
+            "{}: {} B, MISR table @ 0x{:06X} ({})",
+            in_path.display(),
+            buf.len(),
+            report.table_addr,
+            if report.inclusive_end { "inclusive-end" } else { "exclusive-end" }
+        );
+        for r in &report.ranges {
+            let status = if r.ok { "OK" } else { "FIXED" };
+            println!(
+                "  [{}] [0x{:06X}, 0x{:06X})  stored 0x{:08X}  computed 0x{:08X}  {status}",
+                r.index, r.start, r.end_excl, r.stored, r.computed
+            );
+        }
+        if report.all_ok() && out.is_none() {
+            println!("All MISR checksums are already valid — no output file written.");
+        } else {
+            let dst = if let Some(o) = out {
+                std::path::PathBuf::from(o)
+            } else {
+                let stem = in_path.file_stem().and_then(|s| s.to_str()).unwrap_or("mk60");
+                let parent = in_path.parent().unwrap_or_else(|| std::path::Path::new("."));
+                parent.join(format!("{stem}_checksummed.bin"))
+            };
+            std::fs::write(&dst, &buf)?;
+            println!(
+                "Fixed {} MISR check word(s) and wrote {}.",
+                report.mismatched_count(),
+                dst.display()
+            );
+        }
+        return Ok(());
     }
     if let Cmd::Masm { asm, asm_file, out } = &cli.cmd {
         let src = match (asm, asm_file) {
@@ -1077,6 +1132,16 @@ fn main() -> Result<()> {
             )?;
         }
         Cmd::DumpNvm => ops::dump_nvm(&mut br, &mut log)?,
+        Cmd::CustomMode { set } => {
+            if let Some(v) = set {
+                let mode = ops::CustomMode::from_u8(v)
+                    .ok_or_else(|| anyhow::anyhow!("invalid mode {v}: expected 0 (Stock), 1 (M-Track Mem), 2 (DSC+M-Track Mem), or 3 (Sport M-Track)"))?;
+                ops::write_custom_mode(&mut br, mode, &mut log)?;
+            } else {
+                ops::read_custom_mode(&mut br, &mut log)?;
+            }
+        }
+        Cmd::FixChecksum { .. } => unreachable!("fix-checksum is handled offline before the bridge opens"),
         Cmd::Masm { .. } => unreachable!("masm is handled offline before the bridge opens"),
     }
     Ok(())

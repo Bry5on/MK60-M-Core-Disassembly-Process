@@ -2263,7 +2263,7 @@ impl eframe::App for App {
             if ui
                 .add_enabled(rbl_action_ok, egui::Button::new("Delete Bootloader").min_size(big))
                 .on_hover_text(
-                    "Checks that the Recovery Bootloader is present in the second-to-last block, restores bit-exact stock Block 0 if hooked (preserving Bank 0 shadow), and erases the bootloader block back to 0xFF via the transient SRAM SBL.",
+                    "Checks that the Recovery Bootloader is present in the second-to-last block, removes the Block 0 boot hook if installed (preserving Bank 0 shadow), and erases the bootloader block back to 0xFF via the transient SRAM SBL. Leaves installed application firmware untouched.",
                 )
                 .clicked()
             {
@@ -2272,8 +2272,8 @@ impl eframe::App for App {
                     .set_level(rfd::MessageLevel::Warning)
                     .set_title("Delete Recovery Bootloader?")
                     .set_description(
-                        "This checks if the Recovery Bootloader is installed in the second-to-last block, restores stock Block 0 if hooked (preserving the Bank 0 shadow row), and erases the bootloader block cleanly back to 0xFF.\n\n\
-                         The module will be returned to 100% factory stock. Continue?",
+                        "This checks if the Recovery Bootloader is installed in the second-to-last block, removes the Block 0 boot hook if installed (preserving the Bank 0 shadow row), and erases the bootloader block cleanly back to 0xFF.\n\n\
+                         Your currently flashed firmware (stock or custom) will remain untouched; if you want to return to stock firmware, flash your stock backup first. Continue?",
                     )
                     .set_buttons(rfd::MessageButtons::OkCancelCustom(
                         "Delete Bootloader".to_owned(),
@@ -2282,7 +2282,7 @@ impl eframe::App for App {
                     .show();
                 if primary_chosen(ok, "Delete Bootloader") {
                     let backup_dir = rbl::mk60_backup_dir();
-                    self.log("Delete Bootloader: verifying RBL3 presence, restoring stock Block 0 (if hooked), and erasing bootloader block...".to_string());
+                    self.log("Delete Bootloader: verifying RBL3 presence, removing Block 0 boot hook (if present), and erasing bootloader block...".to_string());
                     if rbl_on {
                         self.send_rbl_cmd(
                             Action::SblDelete,
@@ -2305,7 +2305,94 @@ impl eframe::App for App {
                 }
             }
 
-            // 2. RELAY / IGNITION
+            // 2. CHECKSUM (offline MK60 MISR verifier & fixer — works even with no hardware connected)
+            ui.add_space(8.0);
+            ui.separator();
+            ui.add_space(4.0);
+            ui.label(egui::RichText::new("CHECKSUM").weak().small());
+            if ui
+                .add(egui::Button::new("Fix Checksum").min_size(big))
+                .on_hover_text("Offline: pick an MK60 .bin image, verify all MISR-32 check words (Range 1 + Range 2), and if any mismatch, fix them and save as <name>_checksummed.bin.")
+                .clicked()
+            {
+                if let Some(in_path) = rfd::FileDialog::new()
+                    .set_title("Select MK60 .bin to verify / fix MISR checksum")
+                    .add_filter("MK60 binary", &["bin"])
+                    .pick_file()
+                {
+                    match std::fs::read(&in_path) {
+                        Ok(mut buf) => match rbl::verify_and_fix_misr(&mut buf) {
+                            Ok(report) => {
+                                self.log(format!(
+                                    "Fix Checksum: {} ({} B, MISR table @ 0x{:06X}, {})",
+                                    in_path.display(),
+                                    buf.len(),
+                                    report.table_addr,
+                                    if report.inclusive_end { "inclusive-end" } else { "exclusive-end" }
+                                ));
+                                for r in &report.ranges {
+                                    let st = if r.ok { "OK" } else { "FIXED" };
+                                    self.log(format!(
+                                        "  [{}] [0x{:06X}, 0x{:06X}) stored=0x{:08X} computed=0x{:08X} {st}",
+                                        r.index, r.start, r.end_excl, r.stored, r.computed
+                                    ));
+                                }
+                                if report.all_ok() {
+                                    self.log("Fix Checksum: all MISR checksums are already valid — no changes needed.");
+                                    rfd::MessageDialog::new()
+                                        .set_level(rfd::MessageLevel::Info)
+                                        .set_title("Checksums OK")
+                                        .set_description(format!(
+                                            "All {} MISR checksum(s) in {} are already valid — no changes needed.",
+                                            report.ranges.len(),
+                                            in_path.file_name().and_then(|s| s.to_str()).unwrap_or("file")
+                                        ))
+                                        .show();
+                                } else {
+                                    let stem = in_path.file_stem().and_then(|s| s.to_str()).unwrap_or("mk60");
+                                    let default_name = format!("{stem}_checksummed.bin");
+                                    let mut dlg = rfd::FileDialog::new()
+                                        .set_title("Save checksummed MK60 .bin")
+                                        .set_file_name(&default_name)
+                                        .add_filter("MK60 binary", &["bin"]);
+                                    if let Some(parent) = in_path.parent() {
+                                        dlg = dlg.set_directory(parent);
+                                    }
+                                    if let Some(out_path) = dlg.save_file() {
+                                        match std::fs::write(&out_path, &buf) {
+                                            Ok(()) => {
+                                                self.log(format!(
+                                                    "Fix Checksum: fixed {} MISR check word(s) and saved {}.",
+                                                    report.mismatched_count(),
+                                                    out_path.display()
+                                                ));
+                                            }
+                                            Err(e) => {
+                                                self.log(format!("Fix Checksum: failed to write {}: {e}", out_path.display()));
+                                            }
+                                        }
+                                    } else {
+                                        self.log("Fix Checksum: save cancelled.");
+                                    }
+                                }
+                            }
+                            Err(e) => {
+                                self.log(format!("Fix Checksum failed ({}): {e}", in_path.display()));
+                                rfd::MessageDialog::new()
+                                    .set_level(rfd::MessageLevel::Error)
+                                    .set_title("Checksum check failed")
+                                    .set_description(format!("Could not verify {}:\n\n{e}", in_path.display()))
+                                    .show();
+                            }
+                        },
+                        Err(e) => {
+                            self.log(format!("Fix Checksum: could not read {}: {e}", in_path.display()));
+                        }
+                    }
+                }
+            }
+
+            // 3. RELAY / IGNITION
             ui.add_space(8.0);
             ui.separator();
             ui.add_space(4.0);
@@ -2386,7 +2473,7 @@ impl eframe::App for App {
                 }
             }
 
-            // 3. KWP (K-line only)
+            // 4. KWP (K-line only)
             ui.add_space(8.0);
             ui.separator();
             ui.add_space(4.0);
@@ -2409,7 +2496,7 @@ impl eframe::App for App {
                 }
             }
 
-            // 4. CAN (Gauge.S only)
+            // 5. CAN (Gauge.S only)
             if !cable {
                 ui.add_space(8.0);
                 ui.separator();
@@ -2454,7 +2541,7 @@ impl eframe::App for App {
                 }
             }
 
-            // 5. NVM (K-line: works on both Gauge.S and K+DCAN cable)
+            // 6. NVM (K-line: works on both Gauge.S and K+DCAN cable)
             ui.add_space(8.0);
             ui.separator();
             ui.add_space(4.0);
@@ -2530,7 +2617,7 @@ impl eframe::App for App {
                 }
             }
 
-            // 6. GAUGE.S FIRMWARE (Gauge.S only)
+            // 7. GAUGE.S FIRMWARE (Gauge.S only)
             if !cable {
                 ui.add_space(8.0);
                 ui.separator();
@@ -2577,7 +2664,7 @@ impl eframe::App for App {
                 });
             }
 
-            // 7. MFG EXEC
+            // 8. MFG EXEC
             ui.add_space(8.0);
             ui.separator();
             ui.add_space(4.0);

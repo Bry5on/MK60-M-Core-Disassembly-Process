@@ -167,6 +167,154 @@ pub fn misr_range(buf: &[u8], start: usize, end: usize) -> u32 {
     reg
 }
 
+/// Result for one active MISR range inside an MK60 firmware image.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MisrRangeCheck {
+    pub index: usize,
+    pub start: u32,
+    pub end_excl: u32,
+    pub stored: u32,
+    pub computed: u32,
+    pub ok: bool,
+}
+
+/// Summary of verifying (and optionally fixing) all MISR check words in an MK60 binary.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MisrCheckReport {
+    pub table_addr: u32,
+    pub inclusive_end: bool,
+    pub ranges: Vec<MisrRangeCheck>,
+}
+
+impl MisrCheckReport {
+    pub fn all_ok(&self) -> bool {
+        self.ranges.iter().all(|r| r.ok)
+    }
+
+    pub fn mismatched_count(&self) -> usize {
+        self.ranges.iter().filter(|r| !r.ok).count()
+    }
+}
+
+fn read_u32_be(buf: &[u8], off: usize) -> u32 {
+    u32::from_be_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]])
+}
+
+/// Locate the MK60 ROM MISR range table in `buf`.
+/// Supports BOTH newer exclusive-end tables (`(0, 0x2F8)`, unused `(0, 8)` — `813.3/817.3/818.3/820.3`)
+/// AND older inclusive-end tables (`(0, 0x2F4)`, unused `(0, 4)` — `811.3/862.3/870.3/872.3`, including
+/// 9-record and multi-subrange tables).
+fn find_misr_table(buf: &[u8]) -> Result<(usize, bool, Vec<(usize, u32, u32)>)> {
+    let len = buf.len();
+    ensure!(len >= 0x1000 && (len & 3) == 0, "Image size ({len} B) is too small or not 4-byte aligned");
+
+    let try_at = |tbl: usize, inclusive: bool| -> Option<Vec<(usize, u32, u32)>> {
+        let vec_end_raw: u32 = if inclusive { 0x2F4 } else { 0x2F8 };
+        let unused_end: u32 = if inclusive { 4 } else { 8 };
+        if tbl + 16 > len || (tbl & 3) != 0 {
+            return None;
+        }
+        let s0 = read_u32_be(buf, tbl);
+        let e0 = read_u32_be(buf, tbl + 4);
+        if s0 != 0 || e0 != vec_end_raw {
+            return None;
+        }
+        let mut active = vec![(0usize, 0u32, 0x2F8u32)];
+        let mut saw_main = false;
+        for i in 1..10usize {
+            let off = tbl + i * 8;
+            if off + 8 > len {
+                break;
+            }
+            let s = read_u32_be(buf, off);
+            let e = read_u32_be(buf, off + 4);
+            if s == 0 && e == unused_end {
+                continue;
+            }
+            if inclusive && (s as usize >= len || e as usize >= len) {
+                // 9-record inclusive tables (Mini 862.3/870.3/872.3) end after record 8.
+                if i == 9 && saw_main {
+                    break;
+                }
+                return None;
+            }
+            if s < 0x300 || (s & 3) != 0 || (e & 3) != 0 {
+                return None;
+            }
+            let end_excl = if inclusive {
+                if e < s {
+                    return None;
+                }
+                e.checked_add(4)?
+            } else {
+                if e <= s {
+                    return None;
+                }
+                e
+            };
+            if (end_excl as usize) + 4 > len {
+                return None;
+            }
+            saw_main = true;
+            active.push((i, s, end_excl));
+        }
+        if saw_main {
+            Some(active)
+        } else {
+            None
+        }
+    };
+
+    // Fast path: known E46 table bases, then full 4-byte-aligned scan for both exclusive and inclusive formats.
+    for &inclusive in &[false, true] {
+        let vec_end_raw: u32 = if inclusive { 0x2F4 } else { 0x2F8 };
+        let mut needle = [0u8; 8];
+        needle[4..8].copy_from_slice(&vec_end_raw.to_be_bytes());
+        let mut pos = 0usize;
+        while pos + 8 <= len {
+            if let Some(rel) = buf[pos..].windows(8).position(|w| w == needle) {
+                let cand = pos + rel;
+                if let Some(active) = try_at(cand, inclusive) {
+                    return Ok((cand, inclusive, active));
+                }
+                pos = cand + 4;
+            } else {
+                break;
+            }
+        }
+    }
+    anyhow::bail!("Could not locate an MK60 MISR range table in this binary ({len} B)")
+}
+
+/// Verify all MISR-32 check words in an MK60 binary and fix any mismatched ones in place.
+/// Returns a [`MisrCheckReport`] detailing every active range (with `stored` holding the original
+/// check word before fixing, and `ok` indicating whether it already matched).
+pub fn verify_and_fix_misr(buf: &mut [u8]) -> Result<MisrCheckReport> {
+    let (table_addr, inclusive_end, active) = find_misr_table(buf)?;
+    let mut ranges = Vec::with_capacity(active.len());
+    for (index, start, end_excl) in active {
+        let computed = misr_range(buf, start as usize, end_excl as usize);
+        let stored = read_u32_be(buf, end_excl as usize);
+        let ok = stored == computed;
+        if !ok {
+            buf[end_excl as usize..end_excl as usize + 4].copy_from_slice(&computed.to_be_bytes());
+        }
+        ranges.push(MisrRangeCheck {
+            index,
+            start,
+            end_excl,
+            stored,
+            computed,
+            ok,
+        });
+    }
+    Ok(MisrCheckReport {
+        table_addr: table_addr as u32,
+        inclusive_end,
+        ranges,
+    })
+}
+
 /// Patch a stock (or already-hooked) 32 KB Block 0 to hook `vec[0] = sbl_base`, write
 /// 32-byte `SblMeta` at `0x00204`, and recompute Range-1 MISR at `0x002F8`.
 pub fn patch_block0(blk0: &[u8], sbl_base: u32, flash_size: u32) -> Result<Vec<u8>> {
@@ -4518,44 +4666,185 @@ fn save_shadow_backup(backup_dir: &Path, bank: u8, shadow: &[u8; 512], sink: Sin
     Ok(sha)
 }
 
-/// Mandatory 4-part Pre-Hook Live Self-Test executed directly against Layer 2 running in flash
-/// BEFORE Block 0 is ever touched.
-fn run_pre_hook_self_test(
+/// Pre-write snapshot of EVERY flash block's `(crc32, parity_err)` AND every CMFR bank's
+/// 512-byte shadow row (256 B main + 256 B hardware parity).
+#[derive(Debug, Clone)]
+struct FlashSnapshot {
+    blocks: Vec<(u32, u32)>,
+    shadows: Vec<[u8; 512]>,
+}
+
+/// Expected post-write state of a single 32 KB flash block.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BlockExpect {
+    /// Block must NOT have been touched: `(crc32, parity_err)` must match the pre-write snapshot identically.
+    Unchanged,
+    /// Block was programmed (or must hold exact verified content): `(crc32, parity_err)` must match exactly.
+    Exact { crc: u32, perr: u32 },
+    /// Block was erased and must be 100% clean `0xFF / 0x0001` (`CHECK_FF == 0xFFFFFFFF`).
+    ErasedFf,
+}
+
+/// Read all CMFR bank shadow rows (`0..(flash_size >> 18)` — 1 bank on 256 KB, 2 banks on 512 KB).
+fn read_all_shadows(sess: &mut SblSession) -> Result<Vec<[u8; 512]>> {
+    let num_banks = (sess.flash_size >> 18) as u8;
+    let mut shadows = Vec::with_capacity(num_banks as usize);
+    for bank in 0..num_banks {
+        shadows.push(sess.read_shadow(bank)?);
+    }
+    Ok(shadows)
+}
+
+/// Snapshot `(crc32, parity_err)` across every 32 KB block `0..num_blocks` in flash.
+fn snapshot_all_blocks(sess: &mut SblSession) -> Result<Vec<(u32, u32)>> {
+    let num_blocks = (sess.flash_size >> 15) as u8;
+    let mut blocks = Vec::with_capacity(num_blocks as usize);
+    for blk in 0..num_blocks {
+        blocks.push(sess.crc_block(blk)?);
+    }
+    Ok(blocks)
+}
+
+/// Capture a complete pre-write snapshot of every flash block and every CMFR shadow row.
+fn snapshot_flash(sess: &mut SblSession) -> Result<FlashSnapshot> {
+    let blocks = snapshot_all_blocks(sess)?;
+    let shadows = read_all_shadows(sess)?;
+    Ok(FlashSnapshot { blocks, shadows })
+}
+
+/// Verify the `RBL3` header magic and embedded `(sbl_base, flash_size)` address metadata at `sbl_base`.
+fn verify_rbl_header_at_base(sess: &mut SblSession, sbl_base: u32, flash_size: u32) -> Result<()> {
+    let hdr = sess.read_mem(sbl_base, 32)?;
+    let magic = u32::from_be_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]);
+    let hdr_base = u32::from_be_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]);
+    let hdr_size = u32::from_be_bytes([hdr[12], hdr[13], hdr[14], hdr[15]]);
+    ensure!(
+        magic == RBL_HEADER_MAGIC && hdr_base == sbl_base && hdr_size == flash_size,
+        "RBL3 header verification FAILED @0x{sbl_base:08X}: magic=0x{magic:08X} (exp 0x{RBL_HEADER_MAGIC:08X}), base=0x{hdr_base:08X} (exp 0x{sbl_base:08X}), flash_size=0x{hdr_size:08X} (exp 0x{flash_size:08X})"
+    );
+    Ok(())
+}
+
+/// Verify EVERY flash block `0..N-1` (written blocks against exact target CRC/parity or `CHECK_FF`,
+/// and every untouched block identically against `snap.blocks`) AND EVERY CMFR bank shadow row
+/// (`0..num_banks-1`) bit-for-bit against `snap.shadows`.
+fn verify_flash_integrity(
     sess: &mut SblSession,
-    exp_blk0_crc: u32,
-    exp_sh0: &[u8; 512],
+    label: &str,
+    snap: &FlashSnapshot,
+    expected: &[BlockExpect],
+    check_rbl_header: bool,
 ) -> Result<()> {
-    sess.log("Pre-hook self-test [1/4]: PING x 2 (210 ms Safety ASIC liveness)...".into());
+    let num_blocks = (sess.flash_size >> 15) as usize;
+    let num_banks = (sess.flash_size >> 18) as usize;
+    ensure!(
+        snap.blocks.len() == num_blocks && expected.len() == num_blocks,
+        "{label}: internal block-count mismatch (flash={num_blocks}, snap={}, exp={})",
+        snap.blocks.len(),
+        expected.len()
+    );
+    ensure!(
+        snap.shadows.len() == num_banks,
+        "{label}: internal shadow-bank count mismatch (flash={num_banks}, snap={})",
+        snap.shadows.len()
+    );
+
+    if check_rbl_header {
+        let sbl_base = sess.flash_size - 0x0001_0000;
+        verify_rbl_header_at_base(sess, sbl_base, sess.flash_size)?;
+    }
+
+    let mut exact_cnt = 0usize;
+    let mut erased_cnt = 0usize;
+    let mut unchanged_cnt = 0usize;
+    for blk in 0..num_blocks {
+        match expected[blk] {
+            BlockExpect::Unchanged => {
+                let (exp_crc, exp_perr) = snap.blocks[blk];
+                let (got_crc, got_perr) = sess.crc_block(blk as u8)?;
+                ensure!(
+                    got_crc == exp_crc && got_perr == exp_perr,
+                    "{label} FAIL: untouched block {blk} CHANGED! got=(0x{got_crc:08X}, perr={got_perr}), pre=(0x{exp_crc:08X}, perr={exp_perr})"
+                );
+                unchanged_cnt += 1;
+            }
+            BlockExpect::Exact { crc: exp_crc, perr: exp_perr } => {
+                let (got_crc, got_perr) = sess.crc_block(blk as u8)?;
+                ensure!(
+                    got_crc == exp_crc && got_perr == exp_perr,
+                    "{label} FAIL: block {blk} CRC/parity mismatch! got=(0x{got_crc:08X}, perr={got_perr}), exp=(0x{exp_crc:08X}, perr={exp_perr})"
+                );
+                exact_cnt += 1;
+            }
+            BlockExpect::ErasedFf => {
+                let ff = sess.check_ff(blk as u8)?;
+                ensure!(
+                    ff == 0xFFFF_FFFF,
+                    "{label} FAIL: erased block {blk} CHECK_FF failed @+0x{ff:08X}"
+                );
+                erased_cnt += 1;
+            }
+        }
+    }
+
+    for bank in 0..num_banks {
+        let got_sh = sess.read_shadow(bank as u8)?;
+        ensure!(
+            &got_sh[..] == &snap.shadows[bank][..],
+            "{label} FAIL: shadow Bank {bank} mismatch (512 B cross-check)!"
+        );
+    }
+
+    sess.log(format!(
+        "  {label}: ALL {num_blocks} blocks verified ({exact_cnt} exact, {erased_cnt} erased-FF, {unchanged_cnt} untouched) + {num_banks} shadow row(s) 512/512 B identical{}.",
+        if check_rbl_header { " + RBL3 header OK" } else { "" }
+    ));
+    Ok(())
+}
+
+/// Comprehensive 4-part Live Recovery Bootloader Self-Test executed directly against Layer 2:
+/// 1. `PING x 2` (210 ms Safety ASIC kick delta >= 20, `fault_pc == 0`, `EPEE == 1`).
+/// 2. Full-flash `CRC_BLOCK` / `CHECK_FF` verification across ALL `N` blocks (`0..N-1`) + `RBL3` header
+///    address check (when `check_rbl_header == true`), proving written blocks match and untouched blocks
+///    did not change by a single bit or parity bit.
+/// 3. `READ_SHADOW(bank)` byte-for-byte verification across ALL CMFR banks (`0..num_banks-1`),
+///    simultaneously arming `shadow_read_mask` for every bank.
+/// 4. 512 B `LOAD_BUF` roundtrip IEEE CRC-32 check.
+fn run_rbl_live_self_test(
+    sess: &mut SblSession,
+    label: &str,
+    snap: &FlashSnapshot,
+    expected: &[BlockExpect],
+    check_rbl_header: bool,
+) -> Result<()> {
+    sess.log(format!("{label} [1/4]: PING x 2 (210 ms Safety ASIC liveness)..."));
     let p1 = sess.ping()?;
     std::thread::sleep(Duration::from_millis(210));
     let p2 = sess.ping()?;
     let dk = p2.asic_kicks.wrapping_sub(p1.asic_kicks);
     sess.log(format!(
-        "  kicks {} -> {} (+{}, expect ~29-31), transport={:?}, fault_pc=0x{:08X}",
-        p1.asic_kicks, p2.asic_kicks, dk, p2.transport, p2.fault_pc
+        "  kicks {} -> {} (+{}, expect ~29-31), EPEE={}, transport={:?}, fault_pc=0x{:08X}",
+        p1.asic_kicks, p2.asic_kicks, dk, p2.epee as u8, p2.transport, p2.fault_pc
     ));
-    ensure!(dk >= 20, "Self-test FAIL: Safety ASIC kicks did not advance (+{dk})");
-    ensure!(p2.fault_pc == 0, "Self-test FAIL: unexpected fault_pc=0x{:08X}", p2.fault_pc);
+    ensure!(dk >= 20, "{label} FAIL: Safety ASIC kicks did not advance (+{dk})");
+    ensure!(p2.fault_pc == 0, "{label} FAIL: unexpected fault_pc=0x{:08X}", p2.fault_pc);
+    ensure!(p2.epee, "{label} FAIL: EPEE write-enable pin reported 0!");
 
-    sess.log("Pre-hook self-test [2/4]: CRC_BLOCK(0) against stock backup...".into());
-    let (got_b0_crc, b0_perr) = sess.crc_block(0)?;
+    let num_blocks = (sess.flash_size >> 15) as usize;
+    let num_banks = (sess.flash_size >> 18) as usize;
     sess.log(format!(
-        "  CRC_BLOCK(0): got=0x{got_b0_crc:08X}, exp=0x{exp_blk0_crc:08X}, parity_err={b0_perr}"
+        "{label} [2/4] & [3/4]: verifying ALL {num_blocks} flash blocks{} + ALL {num_banks} shadow row(s)...",
+        if check_rbl_header { " & RBL3 header" } else { "" }
     ));
-    ensure!(got_b0_crc == exp_blk0_crc, "Self-test FAIL: Block 0 CRC mismatch!");
+    verify_flash_integrity(sess, label, snap, expected, check_rbl_header)?;
 
-    sess.log("Pre-hook self-test [3/4]: READ_SHADOW(bank=0) against pre-install backup...".into());
-    let got_sh0 = sess.read_shadow(0)?;
-    ensure!(&got_sh0[..] == &exp_sh0[..], "Self-test FAIL: shadow bank 0 mismatch!");
-    sess.log("  READ_SHADOW(bank=0): 512/512 B exact match (shadow_read_mask armed for Bank 0).".into());
-
-    sess.log("Pre-hook self-test [4/4]: 512 B LOAD_BUF roundtrip...".into());
+    sess.log(format!("{label} [4/4]: 512 B LOAD_BUF roundtrip..."));
     let pat: Vec<u8> = (0..SBL_BUF_SIZE).map(|i| ((i * 37 + 0x5A) & 0xFF) as u8).collect();
     let got_crc = sess.load_buf(0, &pat)?;
     let exp_crc = ieee_crc32(&pat);
-    ensure!(got_crc == exp_crc, "Self-test FAIL: LOAD_BUF CRC mismatch!");
+    ensure!(got_crc == exp_crc, "{label} FAIL: LOAD_BUF CRC mismatch!");
     sess.log(format!("  LOAD_BUF(512 B): crc32=0x{got_crc:08X} exact match."));
-    sess.log("Pre-hook self-test: ALL 4 CHECKS PASSED!".into());
+    sess.log(format!("{label}: ALL 4 CHECKS PASSED!"));
     Ok(())
 }
 
@@ -4797,20 +5086,20 @@ pub fn sbl_install_op(
         ops::hexs(&cell_main)
     );
 
-    // Step 2: Mandatory Shadow-Row Disk Backup BEFORE any flash write
-    let sh0 = sess.read_shadow(0)?;
-    save_shadow_backup(backup_dir, 0, &sh0, sess.sink)?;
-    if flash_size > 262_144 {
-        let sh1 = sess.read_shadow(1)?;
-        save_shadow_backup(backup_dir, 1, &sh1, sess.sink)?;
+    // Step 2: Mandatory Shadow-Row Disk Backup + full pre-install block/shadow snapshot BEFORE any flash write
+    let pre_shadows = read_all_shadows(&mut sess)?;
+    for (bank, sh) in pre_shadows.iter().enumerate() {
+        save_shadow_backup(backup_dir, bank as u8, sh, sess.sink)?;
     }
-
-    // Step 3: Verify Block 0 matches backup & second-to-last block is 100% 0xFF/0x0001 (arms stl_ff_verified!)
-    let (live_b0_crc, _) = sess.crc_block(0)?;
+    let pre_blocks = snapshot_all_blocks(&mut sess)?;
     ensure!(
-        live_b0_crc == exp_blk0_crc,
-        "Live Block 0 CRC (0x{live_b0_crc:08X}) != backup Block 0 CRC (0x{exp_blk0_crc:08X})!"
+        pre_blocks[0].0 == exp_blk0_crc,
+        "Live Block 0 CRC (0x{:08X}) != backup Block 0 CRC (0x{exp_blk0_crc:08X})!",
+        pre_blocks[0].0
     );
+    let pre_snap = FlashSnapshot { blocks: pre_blocks, shadows: pre_shadows };
+
+    // Step 3: Verify second-to-last block is 100% 0xFF/0x0001 (arms stl_ff_verified!)
     let mut ff = sess.check_ff(stl_blk)?;
     let mut already_installed = false;
     if ff != 0xFFFF_FFFF {
@@ -4865,9 +5154,12 @@ pub fn sbl_install_op(
     drop(sess);
     std::thread::sleep(Duration::from_millis(40));
 
-    // Step 6: Connect to Layer 2 via real 9600-baud two-way K-line knock (no relay cycle!) & run 4-part self-test
+    // Step 6: Connect to Layer 2 via real 9600-baud two-way K-line knock (no relay cycle!) & run full 4-part self-test
     let mut rbl_sess = connect_knock(br, false, 0, 2500, kline_only, sink)?;
-    run_pre_hook_self_test(&mut rbl_sess, exp_blk0_crc, &sh0)?;
+    let num_blocks = (flash_size >> 15) as usize;
+    let mut pre_hook_exp = vec![BlockExpect::Unchanged; num_blocks];
+    pre_hook_exp[stl_blk as usize] = BlockExpect::Exact { crc: exp_stl_crc, perr: 0 };
+    run_rbl_live_self_test(&mut rbl_sess, "Pre-hook self-test", &pre_snap, &pre_hook_exp, true)?;
 
     if !hook_block0 {
         rbl_sess.log("sbl-install (--no-hook): Pre-Hook Self-Test PASSED! Leaving Block 0 100% stock and powering down.".into());
@@ -4895,7 +5187,7 @@ pub fn sbl_install_op(
     );
     let post_sh0 = rbl_sess.read_shadow(0)?;
     ensure!(
-        &post_sh0[..] == &sh0[..],
+        &post_sh0[..] == &pre_snap.shadows[0][..],
         "POST-ERASE SHADOW MISMATCH on Bank 0! Refusing to continue (backup saved on disk)."
     );
     rbl_sess.log("  Host cross-check READ_SHADOW(0): 512/512 B BIT-FOR-BIT IDENTICAL to pre-erase backup!".into());
@@ -4903,19 +5195,14 @@ pub fn sbl_install_op(
     let t_b0 = Instant::now();
     let (b0_pp, b0_pm) = prog_block_seq(&mut rbl_sess, 0, &patched_blk0, UNLOCK_BLK0_TOKEN)?;
     let exp_b0_perr = expected_blk0_perr(&patched_blk0);
-    let (got_b0_crc, b0_perr) = rbl_sess.crc_block(0)?;
     rbl_sess.log(format!(
-        "  Block 0 hooked in {:.2}s (par={b0_pp}, main={b0_pm}); CRC_BLOCK(0)=0x{got_b0_crc:08X} (exp=0x{exp_patched_b0_crc:08X}, parity_err={b0_perr}, exp={exp_b0_perr}).",
+        "  Block 0 hooked in {:.2}s (par={b0_pp}, main={b0_pm}); running full post-hook verification...",
         t_b0.elapsed().as_secs_f32()
     ));
-    ensure!(
-        got_b0_crc == exp_patched_b0_crc && b0_perr == exp_b0_perr,
-        "Patched Block 0 CRC/parity verify FAILED!"
-    );
-
-    let final_sh0 = rbl_sess.read_shadow(0)?;
-    ensure!(&final_sh0[..] == &sh0[..], "Final shadow bank 0 cross-check FAILED!");
-    rbl_sess.log("sbl-install COMPLETE: Recovery Bootloader installed, Block 0 hooked, shadow row 100% verified!".into());
+    let mut post_hook_exp = pre_hook_exp;
+    post_hook_exp[0] = BlockExpect::Exact { crc: exp_patched_b0_crc, perr: exp_b0_perr };
+    run_rbl_live_self_test(&mut rbl_sess, "Post-hook self-test", &pre_snap, &post_hook_exp, true)?;
+    rbl_sess.log("sbl-install COMPLETE: Recovery Bootloader installed, Block 0 hooked, all blocks & shadow rows 100% verified!".into());
     rbl_sess.close();
     Ok(())
 }
@@ -4987,9 +5274,10 @@ pub fn sbl_update_in_place_baud(
     let exp_crc = ieee_crc32(&full_latest);
 
     sess.log(
-        "RBL self-update: chaining Layer 2 -> Layer 1 in SRAM via 0x0E CHAIN_SRAM (no ignition cycle, Block 0 untouched)..."
+        "RBL self-update: snapshotting all flash blocks & shadow rows before chaining Layer 2 -> Layer 1 in SRAM..."
             .into(),
     );
+    let pre_snap = snapshot_flash(sess)?;
     sess.chain_to_layer1_with_baud(kline_only, post_exec_baud)?;
     let (em, ep, _) = sess.erase_block(stl_blk, 0, UNLOCK_SELF_TOKEN)?;
     let ff = sess.check_ff(stl_blk)?;
@@ -5008,16 +5296,17 @@ pub fn sbl_update_in_place_baud(
     ));
     ensure!(got_crc == exp_crc && perr == 0, "Updated Layer 2 CRC/parity verification FAILED!");
 
-    sess.log("  Issuing REBOOT(mode=1) -> reconnecting to updated Layer 2...".into());
+    sess.log("  Issuing REBOOT(mode=1) -> reconnecting to updated Layer 2 for full self-test...".into());
     sess.reboot(1)?;
     std::thread::sleep(Duration::from_millis(40));
     let mut new_sess = connect_knock(sess.br, false, 0, 2500, kline_only, sess.sink)?;
-    let p1 = new_sess.ping()?;
-    std::thread::sleep(Duration::from_millis(210));
-    let p2 = new_sess.ping()?;
-    let dk = p2.asic_kicks.wrapping_sub(p1.asic_kicks);
-    ensure!(dk >= 20 && p2.fault_pc == 0, "Updated Layer 2 liveness check failed (dk={dk}, fault=0x{:08X})", p2.fault_pc);
-    new_sess.log(format!("RBL self-update COMPLETE: updated Layer 2 live & verified (CRC=0x{exp_crc:08X}, +{dk} ASIC kicks)."));
+    let num_blocks = (cfg.flash_size >> 15) as usize;
+    let mut post_exp = vec![BlockExpect::Unchanged; num_blocks];
+    post_exp[stl_blk as usize] = BlockExpect::Exact { crc: exp_crc, perr: 0 };
+    run_rbl_live_self_test(&mut new_sess, "Post-update self-test", &pre_snap, &post_exp, true)?;
+    new_sess.log(format!(
+        "RBL self-update COMPLETE: updated Layer 2 live & verified (CRC=0x{exp_crc:08X}, all untouched blocks & shadow rows intact)."
+    ));
     let new_transport = new_sess.transport;
     new_sess.disarm();
     drop(new_sess);
@@ -5101,8 +5390,10 @@ pub fn sbl_knock_op(
             m.orig_vec0, m.orig_misr_02f8, m.sbl_base, m.flash_size / 1024
         ));
     }
-    let sh0 = sess.read_shadow(0)?;
-    sess.log(format!("  READ_SHADOW(0): sha256={}", sha256_hex(&sh0)));
+    let shadows = read_all_shadows(&mut sess)?;
+    for (bank, sh) in shadows.iter().enumerate() {
+        sess.log(format!("  READ_SHADOW({bank}): sha256={}", sha256_hex(sh)));
+    }
     let pat: Vec<u8> = (0..SBL_BUF_SIZE).map(|i| ((i * 73 + 0xA5) & 0xFF) as u8).collect();
     let got_crc = sess.load_buf(0, &pat)?;
     ensure!(got_crc == ieee_crc32(&pat), "LOAD_BUF CRC mismatch");
@@ -5167,11 +5458,16 @@ pub fn hook_block0_on_session(sess: &mut SblSession, backup_dir: &Path) -> Resul
         ops::hexs(&cell_main)
     );
 
-    // Step 4: Back up Bank 0 shadow + run full 4-part Pre-Hook Self-Test (PING x 2, CRC_BLOCK(0), READ_SHADOW(0), LOAD_BUF)
+    // Step 4: Back up ALL CMFR shadow rows + snapshot all blocks + run full 4-part Pre-Hook Self-Test
     let unit_dir = backup_dir.join(format!("unit_{live_b0_crc:08X}"));
-    let sh0 = sess.read_shadow(0)?;
-    save_shadow_backup(&unit_dir, 0, &sh0, sess.sink)?;
-    run_pre_hook_self_test(sess, live_b0_crc, &sh0)?;
+    let pre_snap = snapshot_flash(sess)?;
+    for (bank, sh) in pre_snap.shadows.iter().enumerate() {
+        save_shadow_backup(&unit_dir, bank as u8, sh, sess.sink)?;
+    }
+    let num_blocks = (flash_size >> 15) as usize;
+    let mut pre_exp = vec![BlockExpect::Unchanged; num_blocks];
+    pre_exp[stl_blk as usize] = BlockExpect::Exact { crc: rbl_st.live_crc, perr: 0 };
+    run_rbl_live_self_test(sess, "Pre-hook self-test", &pre_snap, &pre_exp, true)?;
 
     // Step 5: Read stock Block 0, verify CRC32, save a copy to disk, and build patched Block 0
     sess.log("Reading stock Block 0 via READ_MEM to construct boot hook...".into());
@@ -5192,7 +5488,7 @@ pub fn hook_block0_on_session(sess: &mut SblSession, backup_dir: &Path) -> Resul
     let patched_blk0 = patch_block0(&stock_blk0, sbl_base, flash_size)?;
     let exp_patched_crc = ieee_crc32(&patched_blk0);
 
-    // Step 6: Atomic shadow-preserving Block 0 erase + program + verify
+    // Step 6: Atomic shadow-preserving Block 0 erase + program + full post-hook self-test
     let mut prog_done = 0u32;
     (sess.sink)(Event::Progress { done: 0, total: 32768 });
     let _ = sess.read_shadow(0)?;
@@ -5203,7 +5499,7 @@ pub fn hook_block0_on_session(sess: &mut SblSession, backup_dir: &Path) -> Resul
         "Unexpected Block 0 shadow status {sh_st}"
     );
     let post_sh0 = sess.read_shadow(0)?;
-    ensure!(&post_sh0[..] == &sh0[..], "POST-ERASE SHADOW MISMATCH on Bank 0!");
+    ensure!(&post_sh0[..] == &pre_snap.shadows[0][..], "POST-ERASE SHADOW MISMATCH on Bank 0!");
 
     let (b0_pp, b0_pm) = prog_block_seq_progress(
         sess,
@@ -5213,17 +5509,13 @@ pub fn hook_block0_on_session(sess: &mut SblSession, backup_dir: &Path) -> Resul
         Some((&mut prog_done, 32768)),
     )?;
     let exp_b0_perr = expected_blk0_perr(&patched_blk0);
-    let (got_b0_crc, b0_perr) = sess.crc_block(0)?;
     sess.log(format!(
-        "  Block 0 hooked (par={b0_pp}, main={b0_pm}); CRC_BLOCK(0)=0x{got_b0_crc:08X} (exp=0x{exp_patched_crc:08X}, perr={b0_perr}, exp={exp_b0_perr})."
+        "  Block 0 hooked (par={b0_pp}, main={b0_pm}); running full post-hook self-test..."
     ));
-    ensure!(
-        got_b0_crc == exp_patched_crc && b0_perr == exp_b0_perr,
-        "Patched Block 0 CRC/parity verify FAILED!"
-    );
-    let final_sh0 = sess.read_shadow(0)?;
-    ensure!(&final_sh0[..] == &sh0[..], "Final shadow Bank 0 cross-check FAILED!");
-    sess.log("Block 0 boot hook installed and verified!".into());
+    let mut post_exp = pre_exp;
+    post_exp[0] = BlockExpect::Exact { crc: exp_patched_crc, perr: exp_b0_perr };
+    run_rbl_live_self_test(sess, "Post-hook self-test", &pre_snap, &post_exp, true)?;
+    sess.log("Block 0 boot hook installed and verified (all blocks, RBL3 & shadow rows intact)!".into());
     Ok(())
 }
 
@@ -5421,13 +5713,11 @@ where
         }
     }
 
-    // Mandatory pre-install backup on disk: shadow rows + full stock flash image (SHA-256 verified!)
+    // Mandatory pre-install backup on disk: ALL shadow rows + full stock flash image (SHA-256 verified!)
     let unit_dir = backup_dir.join(format!("unit_{live_b0_crc:08X}"));
-    let sh0 = sess.read_shadow(0)?;
-    save_shadow_backup(&unit_dir, 0, &sh0, sess.sink)?;
-    if flash_size > 262_144 {
-        let sh1 = sess.read_shadow(1)?;
-        save_shadow_backup(&unit_dir, 1, &sh1, sess.sink)?;
+    let pre_shadows = read_all_shadows(&mut sess)?;
+    for (bank, sh) in pre_shadows.iter().enumerate() {
+        save_shadow_backup(&unit_dir, bank as u8, sh, sess.sink)?;
     }
 
     sess.log(format!(
@@ -5466,6 +5756,15 @@ where
         bak_path.display(),
         flash_size / 1024
     ));
+
+    // Snapshot every flash block's pre-install `(crc32, parity_err)` before any erase/program
+    let pre_blocks = snapshot_all_blocks(&mut sess)?;
+    ensure!(
+        pre_blocks[0].0 == exp_blk0_crc,
+        "Pre-install snapshot Block 0 CRC mismatch (0x{:08X} != 0x{exp_blk0_crc:08X})!",
+        pre_blocks[0].0
+    );
+    let pre_snap = FlashSnapshot { blocks: pre_blocks, shadows: pre_shadows };
 
     // Step [2/3]: Flash Layer 2 into second-to-last block
     let mut prog_done = 0u32;
@@ -5512,13 +5811,16 @@ where
     std::thread::sleep(Duration::from_millis(40));
 
     let mut rbl_sess = connect_knock(br, false, 0, 2500, kline_only, sink)?;
-    run_pre_hook_self_test(&mut rbl_sess, exp_blk0_crc, &sh0)?;
+    let num_blocks = (flash_size >> 15) as usize;
+    let mut pre_hook_exp = vec![BlockExpect::Unchanged; num_blocks];
+    pre_hook_exp[stl_blk as usize] = BlockExpect::Exact { crc: exp_stl_crc, perr: 0 };
+    run_rbl_live_self_test(&mut rbl_sess, "Pre-hook self-test", &pre_snap, &pre_hook_exp, true)?;
 
     // First-time install hook choice (prompted ONLY now that Layer 2 is verified live in flash!)
     let do_hook = hook_override.unwrap_or_else(|| on_hook_prompt(&mut rbl_sess));
     if !do_hook {
         rbl_sess.log(
-            "Install/Update Bootloader COMPLETE (no Block 0 boot hook): Layer 2 installed & self-tested; Block 0 left 100% stock."
+            "Install/Update Bootloader COMPLETE (no Block 0 boot hook): Layer 2 installed & self-tested; all untouched blocks & shadow rows verified!"
                 .into(),
         );
         rbl_sess.close();
@@ -5538,7 +5840,7 @@ where
     );
     let post_sh0 = rbl_sess.read_shadow(0)?;
     ensure!(
-        &post_sh0[..] == &sh0[..],
+        &post_sh0[..] == &pre_snap.shadows[0][..],
         "POST-ERASE SHADOW MISMATCH on Bank 0! Refusing to continue (backup saved on disk)."
     );
 
@@ -5550,17 +5852,13 @@ where
         Some((&mut prog_done, 32768)),
     )?;
     let exp_b0_perr = expected_blk0_perr(&patched_blk0);
-    let (got_b0_crc, b0_perr) = rbl_sess.crc_block(0)?;
     rbl_sess.log(format!(
-        "  Block 0 hooked (par={b0_pp}, main={b0_pm}); CRC_BLOCK(0)=0x{got_b0_crc:08X} (exp=0x{exp_patched_b0_crc:08X}, perr={b0_perr}, exp={exp_b0_perr})."
+        "  Block 0 hooked (par={b0_pp}, main={b0_pm}); running full post-hook self-test..."
     ));
-    ensure!(
-        got_b0_crc == exp_patched_b0_crc && b0_perr == exp_b0_perr,
-        "Patched Block 0 CRC/parity verify FAILED!"
-    );
-    let final_sh0 = rbl_sess.read_shadow(0)?;
-    ensure!(&final_sh0[..] == &sh0[..], "Final shadow Bank 0 cross-check FAILED!");
-    rbl_sess.log("Install/Update Bootloader COMPLETE: Recovery Bootloader installed, Block 0 hooked, shadow row verified!".into());
+    let mut post_hook_exp = pre_hook_exp;
+    post_hook_exp[0] = BlockExpect::Exact { crc: exp_patched_b0_crc, perr: exp_b0_perr };
+    run_rbl_live_self_test(&mut rbl_sess, "Post-hook self-test", &pre_snap, &post_hook_exp, true)?;
+    rbl_sess.log("Install/Update Bootloader COMPLETE: Recovery Bootloader installed, Block 0 hooked, all blocks & shadow rows 100% verified!".into());
     rbl_sess.close();
     Ok(())
 }
@@ -5598,11 +5896,12 @@ where
 
     // Check installed Recovery Bootloader CRC/version against latest embedded image
     let rbl_st = check_rbl_status(sess)?;
-    if rbl_st.up_to_date {
+    let (exp_rbl_crc, exp_rbl_perr) = if rbl_st.up_to_date {
         sess.log(format!(
             "Flash Binary: Recovery Bootloader is up to date (CRC=0x{:08X}).",
             rbl_st.live_crc
         ));
+        (rbl_st.live_crc, rbl_st.live_perr)
     } else if rbl_st.present {
         match on_outdated(sess, rbl_st) {
             RblUpdateDecision::UpdateNow => {
@@ -5611,19 +5910,23 @@ where
                     rbl_st.live_crc, rbl_st.latest_crc
                 ));
                 sbl_update_in_place(sess, rbl_st.cfg, kline_only)?;
+                (rbl_st.latest_crc, 0)
             }
             RblUpdateDecision::ContinueWithoutUpdate => {
                 sess.log(format!(
                     "WARNING: continuing flash with older Recovery Bootloader (live=0x{:08X} perr={}, latest=0x{:08X}).",
                     rbl_st.live_crc, rbl_st.live_perr, rbl_st.latest_crc
                 ));
+                (rbl_st.live_crc, rbl_st.live_perr)
             }
             RblUpdateDecision::Cancel => {
                 sess.log("Flash Binary cancelled by user before erasing flash.".into());
                 return Ok(());
             }
         }
-    }
+    } else {
+        (rbl_st.live_crc, rbl_st.live_perr)
+    };
 
     // Match the module's current Block 0 hook state so unhooked modules stay unhooked and hooked modules keep their hook!
     let live_meta_bytes = sess.read_mem(RBL_META_ADDR, RBL_META_SIZE as u16)?;
@@ -5661,8 +5964,9 @@ where
         }
     }
 
-    // Block-diff scan across 0..N-3.
+    // Block-diff scan across 0..N-3 while capturing pre-flash snapshot of ALL N blocks & ALL shadow rows.
     let mut changed: Vec<u8> = Vec::new();
+    let mut pre_blocks: Vec<(u32, u32)> = Vec::with_capacity(num_blocks as usize);
     let mut blk0_live_crc = 0u32;
     let mut blk0_live_perr = 0u32;
     let mut blk0_target_crc = 0u32;
@@ -5672,6 +5976,7 @@ where
         let is_empty_target = slice.iter().all(|&b| b == 0xFF);
         let want_crc = ieee_crc32(slice);
         let (got_crc, perr) = sess.crc_block(blk)?;
+        pre_blocks.push((got_crc, perr));
         let ok = if blk == 0 {
             let exp_perr = expected_blk0_perr(slice);
             blk0_live_crc = got_crc;
@@ -5692,6 +5997,11 @@ where
         sess.log("Flash Binary: all application blocks already match target image (0 blocks to write)!".into());
         return Ok(());
     }
+    // Complete pre-flash snapshot with stl_blk (already checked above), last block (N-1), and all shadow rows.
+    pre_blocks.push((exp_rbl_crc, exp_rbl_perr));
+    pre_blocks.push(sess.crc_block(num_blocks - 1)?);
+    let pre_shadows = read_all_shadows(sess)?;
+    let pre_snap = FlashSnapshot { blocks: pre_blocks, shadows: pre_shadows };
     sess.log(format!("Flash Binary: {} block(s) differ: {:?}", changed.len(), changed));
 
     // Safety gate: when the Block 0 boot hook is already installed, normal calibration / custom-FW
@@ -5815,25 +6125,26 @@ where
         sess.log(format!("  PROG_BUF(0): par={pp}, main={pm}"));
     }
 
-    // Verify EVERY written block via CRC_BLOCK
+    // Comprehensive post-flash self-test: PING x 2 (210 ms ASIC liveness), RBL3 header + ALL N blocks
+    // (written blocks exact CRC/parity or CHECK_FF, untouched blocks + RBL + last block bit-for-bit
+    // unchanged), ALL shadow rows (512/512 B), and 512 B LOAD_BUF roundtrip!
+    let mut post_exp = vec![BlockExpect::Unchanged; num_blocks as usize];
     for &blk in &changed {
         let slice = &target[(blk as usize) * 32768..(blk as usize + 1) * 32768];
-        if slice.iter().all(|&b| b == 0xFF) {
-            let ff = sess.check_ff(blk)?;
-            ensure!(ff == 0xFFFF_FFFF, "Post-erase verify FAILED on empty block {blk} @+0x{ff:08X}");
+        post_exp[blk as usize] = if slice.iter().all(|&b| b == 0xFF) {
+            BlockExpect::ErasedFf
         } else {
-            let want_crc = ieee_crc32(slice);
-            let exp_perr = if blk == 0 { expected_blk0_perr(slice) } else { 0 };
-            let (got_crc, perr) = sess.crc_block(blk)?;
-            ensure!(
-                got_crc == want_crc && perr == exp_perr,
-                "Post-flash verify FAILED on block {blk}: got=0x{got_crc:08X} exp=0x{want_crc:08X} perr={perr} (exp={exp_perr})"
-            );
-        }
+            BlockExpect::Exact {
+                crc: ieee_crc32(slice),
+                perr: if blk == 0 { expected_blk0_perr(slice) } else { 0 },
+            }
+        };
     }
+    post_exp[stl_blk as usize] = BlockExpect::Exact { crc: exp_rbl_crc, perr: exp_rbl_perr };
+    run_rbl_live_self_test(sess, "Post-flash self-test", &pre_snap, &post_exp, rbl_st.present)?;
     (sess.sink)(Event::Progress { done: total_prog, total: total_prog });
     sess.log(format!(
-        "sbl-flash PASS: {} block(s) written & verified in {:.2}s!",
+        "sbl-flash PASS: {} block(s) written + full flash, RBL3 & shadow self-test verified in {:.2}s!",
         changed.len(),
         t_all.elapsed().as_secs_f32()
     ));
@@ -5953,7 +6264,10 @@ pub fn sbl_uninstall_on_session(
 
     let meta_raw = sess.read_mem(RBL_META_ADDR, RBL_META_SIZE as u16)?;
     let blk0_hooked = SblMeta::parse(&meta_raw).is_ok();
-    let sh0 = sess.read_shadow(0)?;
+    let pre_snap = snapshot_flash(sess)?;
+    let num_blocks = (flash_size >> 15) as usize;
+    let mut post_exp = vec![BlockExpect::Unchanged; num_blocks];
+    post_exp[stl_blk as usize] = BlockExpect::ErasedFf;
 
     let total_prog = if blk0_hooked { 65536u32 } else { 32768u32 };
     let mut prog_done = 0u32;
@@ -5971,14 +6285,17 @@ pub fn sbl_uninstall_on_session(
         let stock_blk0 = unpatch_block0(&hooked_blk0)?;
         let exp_stock_b0_crc = ieee_crc32(&stock_blk0);
         sess.log(format!(
-            "Delete Bootloader: reconstructed stock Block 0 (CRC32=0x{exp_stock_b0_crc:08X}). Backing up Bank 0 shadow..."
+            "Delete Bootloader: reconstructed stock Block 0 (CRC32=0x{exp_stock_b0_crc:08X}). Backing up shadow row(s)..."
         ));
 
-        save_shadow_backup(backup_dir, 0, &sh0, sess.sink)?;
+        for (bank, sh) in pre_snap.shadows.iter().enumerate() {
+            save_shadow_backup(backup_dir, bank as u8, sh, sess.sink)?;
+        }
+        let _ = sess.read_shadow(0)?;
         let (em, ep, sh_st) = sess.erase_block(0, 1, UNLOCK_BLK0_TOKEN)?;
         sess.log(format!("  ERASE_BLOCK(0): main={em}, par={ep}, shadow_st={sh_st}"));
         let post_sh0 = sess.read_shadow(0)?;
-        ensure!(&post_sh0[..] == &sh0[..], "Block 0 post-erase shadow mismatch!");
+        ensure!(&post_sh0[..] == &pre_snap.shadows[0][..], "Block 0 post-erase shadow mismatch!");
 
         let (pp, pm) = prog_block_seq_progress(
             sess,
@@ -5993,8 +6310,9 @@ pub fn sbl_uninstall_on_session(
             "  Restored stock Block 0 (par={pp}, main={pm}); CRC_BLOCK(0)=0x{got_crc:08X} (exp=0x{exp_stock_b0_crc:08X}, perr={perr}, exp={exp_b0_perr})."
         ));
         ensure!(got_crc == exp_stock_b0_crc && perr == exp_b0_perr, "Stock Block 0 verify FAILED!");
+        post_exp[0] = BlockExpect::Exact { crc: exp_stock_b0_crc, perr: exp_b0_perr };
     } else {
-        sess.log("Delete Bootloader: confirmed RBL3 present (Block 0 is already stock, no hook to remove).".into());
+        sess.log("Delete Bootloader: confirmed RBL3 present (Block 0 is already unhooked, no boot hook to remove).".into());
     }
 
     sess.log(format!(
@@ -6002,15 +6320,10 @@ pub fn sbl_uninstall_on_session(
     ));
     sess.chain_to_layer1(kline_only)?;
     let (em, ep, _) = sess.erase_block(stl_blk, 0, UNLOCK_SELF_TOKEN)?;
-    let ff = sess.check_ff(stl_blk)?;
-    sess.log(format!(
-        "  ERASE_BLOCK({stl_blk}): main={em}, par={ep}; CHECK_FF({stl_blk})=0x{ff:08X}."
-    ));
-    ensure!(ff == 0xFFFF_FFFF, "Post-uninstall CHECK_FF({stl_blk}) failed @+0x{ff:08X}!");
-    let final_sh0 = sess.read_shadow(0)?;
-    ensure!(&final_sh0[..] == &sh0[..], "Final shadow Bank 0 check FAILED!");
+    sess.log(format!("  ERASE_BLOCK({stl_blk}): main={em}, par={ep}; verifying all blocks & shadow rows..."));
+    verify_flash_integrity(sess, "Post-delete full verification", &pre_snap, &post_exp, false)?;
     (sess.sink)(Event::Progress { done: total_prog, total: total_prog });
-    sess.log("Delete Bootloader COMPLETE: Module restored to 100% factory stock + shadow intact!".into());
+    sess.log("Delete Bootloader COMPLETE: Bootloader removed (hook removed if present, application firmware untouched), all blocks & shadow rows verified!".into());
     Ok(())
 }
 
@@ -6099,8 +6412,7 @@ pub fn sbl_rbl_selftest_op(
         "Block {stl_blk} does not hold the latest verified Layer 2 image (present={}, live=0x{:08X} perr={}, latest=0x{:08X}). Run `sbl-install --no-hook` first.",
         rbl_st.present, rbl_st.live_crc, rbl_st.live_perr, rbl_st.latest_crc
     );
-    let (stock_b0_crc, _) = l1_boot.crc_block(0)?;
-    let stock_sh0 = l1_boot.read_shadow(0)?;
+    let pre_snap = snapshot_flash(&mut l1_boot)?;
     l1_boot.log(format!(
         "sbl-rbl-selftest: verified latest Layer 2 in block {stl_blk} (CRC=0x{:08X}); jumping live via REBOOT(mode=1)...",
         rbl_st.live_crc
@@ -6202,19 +6514,15 @@ pub fn sbl_rbl_selftest_op(
     // Test 5: Live 0x0E CHAIN_SRAM handoff (Layer 2 -> s1_body -> Layer 1 in SRAM, zero ignition cycle!)
     sess.log("Self-test [5/5]: Live 0x0E CHAIN_SRAM handoff (Layer 2 -> Layer 1 in SRAM, no ignition cycle)...".into());
     sess.chain_to_layer1(false)?;
-    let lp1 = sess.ping()?;
-    std::thread::sleep(Duration::from_millis(210));
-    let lp2 = sess.ping()?;
-    let ldk = lp2.asic_kicks.wrapping_sub(lp1.asic_kicks);
-    let (b0_end, _) = sess.crc_block(0)?;
-    let sh0_end = sess.read_shadow(0)?;
+    let num_blocks = (flash_size >> 15) as usize;
+    let mut end_exp = vec![BlockExpect::Unchanged; num_blocks];
+    end_exp[blk_a as usize] = BlockExpect::ErasedFf;
+    end_exp[blk_b as usize] = BlockExpect::ErasedFf;
+    end_exp[stl_blk as usize] = BlockExpect::Exact { crc: rbl_st.live_crc, perr: 0 };
+    run_rbl_live_self_test(&mut sess, "Post-CHAIN_SRAM self-test", &pre_snap, &end_exp, true)?;
     sess.log(format!(
-        "  Layer 1 post-CHAIN_SRAM: kicks {} -> {} (+{}), transport={:?}, fault_pc=0x{:08X}, blk0=0x{b0_end:08X} (untouched!), shadow0 match={}.",
-        lp1.asic_kicks, lp2.asic_kicks, ldk, lp2.transport, lp2.fault_pc, sh0_end == stock_sh0
+        "sbl-rbl-selftest: ALL 5 END-TO-END LAYER 2 CHECKS PASSED (all untouched blocks & shadow rows verified, blocks {blk_a} & {blk_b} restored to 0xFF)!"
     ));
-    ensure!(ldk >= 20 && lp2.fault_pc == 0, "Layer 1 post-CHAIN_SRAM liveness FAILED!");
-    ensure!(b0_end == stock_b0_crc && sh0_end == stock_sh0, "Block 0 or shadow 0 unexpectedly changed!");
-    sess.log("sbl-rbl-selftest: ALL 5 END-TO-END LAYER 2 CHECKS PASSED (Block 0 untouched, Blocks 4 & 5 restored to 0xFF)!".into());
     sess.close();
     Ok(())
 }
@@ -6302,6 +6610,45 @@ mod tests {
             let mut bad_stl = rom.clone();
             bad_stl[sbl_base as usize] = 0x42;
             assert!(validate_flash_image(&bad_stl).is_err());
+        }
+    }
+
+    #[test]
+    fn misr_verify_and_fix_works_across_all_mk60_variants() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().parent().unwrap();
+        let dumps = [
+            "projects/811.3_e46_non_m_mk60_full_dump.bin",
+            "projects/813.3.bin",
+            "projects/817.3_e46_m3_zcp_mk60_full_dump.bin",
+            "projects/818.3_e46_m3_mk60_full_dump.bin",
+            "projects/820.3_e46_non_m_mk60_full_dump.bin",
+            "projects/862.3_r50_mini_mk60_full_dump.bin",
+            "projects/870.3_r50_mini_mk60_full_dump.bin",
+            "projects/872.3_r50_mini_mk60.bin",
+        ];
+        for rel in dumps {
+            let p = root.join(rel);
+            if !p.exists() {
+                continue;
+            }
+            let orig = fs::read(&p).unwrap();
+            // 1) Stock dump must verify 100% OK with zero changes.
+            let mut copy = orig.clone();
+            let rep = verify_and_fix_misr(&mut copy).unwrap();
+            assert!(rep.all_ok(), "{rel}: expected all MISR ranges OK, got {rep:?}");
+            assert_eq!(copy, orig, "{rel}: clean verify should not modify bytes");
+
+            // 2) Corrupt one byte inside Range-1 (0x000..0x2F7) and one byte inside last Range-2,
+            //    verify verify_and_fix_misr detects both mismatches and fixes them cleanly!
+            let mut bad = orig.clone();
+            bad[0x010] ^= 0x01;
+            let last_start = rep.ranges.last().unwrap().start as usize;
+            bad[last_start + 8] ^= 0x80;
+            let rep_fix = verify_and_fix_misr(&mut bad).unwrap();
+            assert_eq!(rep_fix.mismatched_count(), 2, "{rel}: expected 2 mismatches");
+            // Second pass must now report 100% OK!
+            let rep_recheck = verify_and_fix_misr(&mut bad).unwrap();
+            assert!(rep_recheck.all_ok(), "{rel}: expected all OK after fix, got {rep_recheck:?}");
         }
     }
 }

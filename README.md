@@ -66,28 +66,6 @@ tools/
 ```
 
 
-## SS4 status probe (read-only)
-
-`tools/ss4_ustat_probe.py` builds a short user-mode stub for the E46 non-M
-MK60 (818.3 / 820.3). The stub starts with `mfcr r1, SS4` (`0x10A1`) so the
-privilege handler elevates, then halfword-reads SGFMUSTAT at `0x00D0001C`
-into scratch RAM and stores marker `0x55A4` for an `0xA4` readback. Stdout
-is the stub, its disassembly, and dry-run manufacturing frames (level raise,
-`0xA5` plant, `0xA6 'O'` execute, `0xA4` read). It does not open a serial
-port and it does not program flash. Bench steps and the length/sum assumptions
-are in the script docstring and in that printout.
-
-```bash
-python3 tools/ss4_ustat_probe.py
-python3 tools/ss4_ustat_probe.py --variant 820.3
-python3 tools/ss4_ustat_probe.py --check
-```
-
-The knock, framing and RAM `jsr` are the factory protocol in
-[analysis/mfg_test_cycle.md](analysis/mfg_test_cycle.md),
-[analysis/nonm_mk60_image.md](analysis/nonm_mk60_image.md) and
-[analysis/zcp_mfg_exec_path.md](analysis/zcp_mfg_exec_path.md).
-
 ## Scope
 
 - **Read-only** reverse engineering of firmware you are authorized to analyze, as a reference.

@@ -772,6 +772,235 @@ pub fn restore_nvm(br: &mut Bridge, path: &str, base: u16, sink: Sink) -> Result
 }
 
 
+/// EEPROM Block 13 address (`0x174..0x177`) used by our custom `817.3` firmware.
+/// Verified unused across all E46 MK60 images (`813.3`, `817.3`, `818.3`, `820.3`).
+pub const CUSTOM_NVM_ADDR: u16 = 0x0174;
+/// Magic byte (`0x46` = E46) marking an initialized 817.3 custom-mode EEPROM record.
+pub const CUSTOM_NVM_MAGIC: u8 = 0x46;
+
+/// Custom `817.3` driver-mode feature setting persisted at EEPROM `0x0174..0x0177`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum CustomMode {
+    Stock = 0,
+    MTrackMemory = 1,
+    DscAndMTrackMemory = 2,
+    SportMTrack = 3,
+}
+
+impl CustomMode {
+    pub const ALL: [CustomMode; 4] = [
+        CustomMode::Stock,
+        CustomMode::MTrackMemory,
+        CustomMode::DscAndMTrackMemory,
+        CustomMode::SportMTrack,
+    ];
+
+    pub fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            0 => Some(Self::Stock),
+            1 => Some(Self::MTrackMemory),
+            2 => Some(Self::DscAndMTrackMemory),
+            3 => Some(Self::SportMTrack),
+            _ => None,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Stock => "0: Off (Stock)",
+            Self::MTrackMemory => "1: M-Track Memory",
+            Self::DscAndMTrackMemory => "2: DSC + M-Track Memory",
+            Self::SportMTrack => "3: Sport-Triggered M-Track",
+        }
+    }
+}
+
+/// Decoded 4-byte record from EEPROM `0x0174..0x0177` (`[0x46, feature_mode, saved_mode, csum]`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CustomNvmRecord {
+    pub raw: [u8; 4],
+    pub valid: bool,
+    pub mode: CustomMode,
+    pub saved_mode: u8,
+}
+
+pub fn encode_custom_nvm(mode: CustomMode, saved_mode: u8) -> [u8; 4] {
+    let b0 = CUSTOM_NVM_MAGIC;
+    let b1 = mode as u8;
+    let b2 = saved_mode;
+    let b3 = !(b0 ^ b1 ^ b2);
+    [b0, b1, b2, b3]
+}
+
+pub fn decode_custom_nvm(raw: [u8; 4]) -> CustomNvmRecord {
+    let expected_csum = !(raw[0] ^ raw[1] ^ raw[2]);
+    let parsed_mode = CustomMode::from_u8(raw[1]);
+    let valid = raw[0] == CUSTOM_NVM_MAGIC && parsed_mode.is_some() && raw[3] == expected_csum;
+    CustomNvmRecord {
+        raw,
+        valid,
+        mode: if valid { parsed_mode.unwrap() } else { CustomMode::Stock },
+        saved_mode: if valid { raw[2] } else { 1 },
+    }
+}
+
+fn saved_mode_label(v: u8) -> &'static str {
+    match v {
+        0 => "DSC Off (0)",
+        1 => "DSC On (1)",
+        4 => "M-Track (4)",
+        _ => "other",
+    }
+}
+
+/// Live custom-firmware capability reply from KWP `21 46` (`61 46 'E' '4' '6' <ver> <fmode> <smode>`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CustomFwProbe {
+    pub version: u8,
+    pub live_mode: Option<CustomMode>,
+    pub live_saved_mode: u8,
+}
+
+/// Probe KWP `21 46` on an already-open K-line session to verify our custom `817.3` firmware is
+/// actually running on this module. Stock MK60s reject `21 46` with `7F 21 12`.
+fn probe_custom_fw(br: &mut Bridge) -> Result<Option<CustomFwProbe>> {
+    br.kline_tx(&kwp::read_by_lid(0x46))?;
+    let r = kline_response(br)?;
+    if r.len() >= 8 && r[0] == 0x61 && r[1] == 0x46 && &r[2..5] == b"E46" {
+        Ok(Some(CustomFwProbe {
+            version: r[5],
+            live_mode: CustomMode::from_u8(r[6]),
+            live_saved_mode: r[7],
+        }))
+    } else {
+        Ok(None)
+    }
+}
+
+/// Read the 4-byte `817.3` Custom Mode record from EEPROM `0x0174..0x0177` via KWP `0x23`,
+/// and probe KWP `21 46` to confirm whether custom firmware is installed.
+pub fn read_custom_mode(br: &mut Bridge, sink: Sink) -> Result<CustomNvmRecord> {
+    br.kline_open(9600)?;
+    open_session_unlock(br, &mut *sink)?;
+    let probe = probe_custom_fw(br)?;
+    let bytes = read_block(br, CUSTOM_NVM_ADDR, 4)?;
+    br.kline_close().ok();
+    let raw: [u8; 4] = bytes.try_into().map_err(|_| anyhow!("short 0x23 reply at 0x174"))?;
+    let rec = decode_custom_nvm(raw);
+    match probe {
+        Some(p) => sink(Event::Log(format!(
+            "Custom 817.3 FW detected via KWP 21 46 (\"E46\" v{}, live RAM: {}, saved: {}).",
+            p.version,
+            p.live_mode.map(|m| m.label()).unwrap_or("unknown"),
+            saved_mode_label(p.live_saved_mode),
+        ))),
+        None => sink(Event::Log(
+            "Custom 817.3 FW NOT detected (KWP 21 46 unsupported — stock firmware). Write Mode is blocked until custom FW is flashed.".into(),
+        )),
+    }
+    if rec.valid {
+        sink(Event::Log(format!(
+            "EEPROM 0x{:03X}..0x{:03X}: [{:02X} {:02X} {:02X} {:02X}] -> {} (saved: {}).",
+            CUSTOM_NVM_ADDR,
+            CUSTOM_NVM_ADDR + 3,
+            raw[0],
+            raw[1],
+            raw[2],
+            raw[3],
+            rec.mode.label(),
+            saved_mode_label(rec.saved_mode),
+        )));
+    } else {
+        sink(Event::Log(format!(
+            "EEPROM 0x{:03X}..0x{:03X}: [{:02X} {:02X} {:02X} {:02X}] (uninitialized / stock default -> {}).",
+            CUSTOM_NVM_ADDR,
+            CUSTOM_NVM_ADDR + 3,
+            raw[0],
+            raw[1],
+            raw[2],
+            raw[3],
+            rec.mode.label(),
+        )));
+    }
+    Ok(rec)
+}
+
+/// Write the 4-byte `817.3` Custom Mode record (`[0x46, mode, saved_mode, csum]`) to EEPROM
+/// `0x0174..0x0177` via KWP `0x3D` (level `0x7F` unlock), skipping equal bytes and verifying
+/// readback. Refuses to write unless KWP `21 46` confirms our custom `817.3` firmware is running.
+pub fn write_custom_mode(br: &mut Bridge, mode: CustomMode, sink: Sink) -> Result<CustomNvmRecord> {
+    sink(Event::Log(format!(
+        "Setting 817.3 Custom Mode @ 0x{:03X}..0x{:03X} to {}...",
+        CUSTOM_NVM_ADDR,
+        CUSTOM_NVM_ADDR + 3,
+        mode.label()
+    )));
+    reestablish_7f(br, &mut *sink)?;
+
+    // Capability gate: refuse to blindly touch EEPROM unless custom 817.3 FW answers KWP 21 46.
+    let probe = with_recovery(br, &mut *sink, 3, probe_custom_fw)?;
+    let Some(p) = probe else {
+        br.kline_close().ok();
+        anyhow::bail!(
+            "Custom 817.3 firmware not detected on this module (KWP 21 46 unsupported) — refusing to write NVM 0x{:03X}. Flash the custom 817.3 image first.",
+            CUSTOM_NVM_ADDR
+        );
+    };
+    sink(Event::Log(format!(
+        "Custom 817.3 FW verified via KWP 21 46 (\"E46\" v{}, live RAM: {}).",
+        p.version,
+        p.live_mode.map(|m| m.label()).unwrap_or("unknown"),
+    )));
+
+    let cur_vec = with_recovery(br, &mut *sink, 3, |br| read_block(br, CUSTOM_NVM_ADDR, 4))?;
+    let cur_raw: [u8; 4] = cur_vec.try_into().map_err(|_| anyhow!("short 0x23 reply at 0x174"))?;
+    let cur = decode_custom_nvm(cur_raw);
+    let saved_mode = match mode {
+        CustomMode::Stock | CustomMode::SportMTrack => 1,
+        CustomMode::MTrackMemory => {
+            if cur.valid && cur.saved_mode == 4 { 4 } else { 1 }
+        }
+        CustomMode::DscAndMTrackMemory => {
+            if cur.valid && matches!(cur.saved_mode, 0 | 1 | 4) { cur.saved_mode } else { 1 }
+        }
+    };
+    let want = encode_custom_nvm(mode, saved_mode);
+
+    let mut written = 0u32;
+    for i in 0..4 {
+        if cur_raw[i] == want[i] {
+            continue;
+        }
+        let addr = CUSTOM_NVM_ADDR + i as u16;
+        let b = want[i];
+        with_recovery(br, &mut *sink, 3, |br| write_one_3d(br, addr, b))?;
+        written += 1;
+    }
+
+    let got_vec = with_recovery(br, &mut *sink, 3, |br| read_block(br, CUSTOM_NVM_ADDR, 4))?;
+    let got_raw: [u8; 4] = got_vec.try_into().map_err(|_| anyhow!("short verify 0x23 reply at 0x174"))?;
+    br.kline_close().ok();
+
+    ensure!(
+        got_raw == want,
+        "817.3 Custom Mode verify mismatch at 0x174: wrote {:02X?}, read back {:02X?}",
+        want,
+        got_raw
+    );
+    let rec = decode_custom_nvm(got_raw);
+    sink(Event::Log(format!(
+        "817.3 Custom Mode saved ({written} byte(s) written, verified [{:02X} {:02X} {:02X} {:02X}] -> {}, saved: {}). Cycle ignition (KL15) for the new mode to take effect.",
+        got_raw[0],
+        got_raw[1],
+        got_raw[2],
+        got_raw[3],
+        rec.mode.label(),
+        saved_mode_label(rec.saved_mode),
+    )));
+    Ok(rec)
+}
+
 /// Parse a hex-byte string (`AAF18C`, `AA F1 8C`, or `0xAAF18C`) into bytes. Whitespace and a leading
 /// `0x` are ignored; the remaining hex digits must be an even count.
 pub fn parse_hex_bytes(s: &str) -> Result<Vec<u8>, String> {
@@ -6625,5 +6854,27 @@ mod tests {
             super::mfg_baud_candidates(b'0', 4800, true),
             vec![(b'5', 57_600), (b'4', 38_400), (b'3', 19_200), (b'1', 9_600), (b'0', 4_800)]
         );
+
+        // Verify 817.3 Custom Mode EEPROM Block 13 (0x174..0x177) encode/decode & checksum checks.
+        let virgin = super::decode_custom_nvm([0x00, 0x00, 0x00, 0x00]);
+        assert!(!virgin.valid);
+        assert_eq!(virgin.mode, super::CustomMode::Stock);
+        assert_eq!(virgin.saved_mode, 1);
+        for m in super::CustomMode::ALL {
+            for saved in [0u8, 1, 4] {
+                let enc = super::encode_custom_nvm(m, saved);
+                assert_eq!(enc[0], 0x46);
+                let dec = super::decode_custom_nvm(enc);
+                assert!(dec.valid);
+                assert_eq!(dec.mode, m);
+                assert_eq!(dec.saved_mode, saved);
+                // Flipping checksum bit must invalidate record -> safe fallback to Stock.
+                let mut bad = enc;
+                bad[3] ^= 1;
+                let dec_bad = super::decode_custom_nvm(bad);
+                assert!(!dec_bad.valid);
+                assert_eq!(dec_bad.mode, super::CustomMode::Stock);
+            }
+        }
     }
 }
