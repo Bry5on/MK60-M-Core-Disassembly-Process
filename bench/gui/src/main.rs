@@ -281,6 +281,7 @@ struct App {
     pending_rbl_prompt: Option<(u32, u32, Sender<rbl::RblUpdateDecision>)>,
     pending_hook_prompt: Option<Sender<bool>>,
     pending_block0_prompt: Option<(rbl::Block0ChangeInfo, Sender<bool>)>,
+    ign_prompt: Option<ops::IgnPrompt>,
     // Live Bootloader or OEM Mfg Diag session (started by "Boot to Bootloader", optionally
     // transitioned to Mfg Diag via "Boot to Mfg Diag", closed by "Exit Bootloader" / "Exit Mfg Diag"):
     // holds the session alive with quiet 5 s keepalives so ops run with zero extra ignition cycles.
@@ -408,6 +409,7 @@ impl Default for App {
             pending_rbl_prompt: None,
             pending_hook_prompt: None,
             pending_block0_prompt: None,
+            ign_prompt: None,
             rbl_cmd: None,
             rbl_label: None,
             session_kind: LiveSession::None,
@@ -682,8 +684,13 @@ impl App {
                         flash_size / 1024,
                         if hooked { "" } else { ", no hook" }
                     );
+                    let ops_list = if link.is_cable() {
+                        "Dump / Flash / Update / Delete"
+                    } else {
+                        "Dump / Flash / Update / Delete / Boot to Mfg Diag"
+                    };
                     sess.log(format!(
-                        "Bootloader session LIVE: {} KB, {tr_lbl}, CRC=0x{:08X} ({}), boot_hook={}. Dump / Flash / Update / Delete / Boot to Mfg Diag now run with zero extra ignition cycles.",
+                        "Bootloader session LIVE: {} KB, {tr_lbl}, CRC=0x{:08X} ({}), boot_hook={}. {ops_list} now run with zero extra ignition cycles.",
                         flash_size / 1024,
                         st.live_crc,
                         if st.up_to_date { "up to date" } else { "update available" },
@@ -763,10 +770,12 @@ impl App {
                                 break 'session_loop;
                             }
                             Ok(_) => {
-                                let _ = tx.send(Msg::RblOpDone(Err(
+                                let msg = if link.is_cable() {
+                                    "Command not available in Bootloader session — click \"Exit Bootloader\" first."
+                                } else {
                                     "Command not available in Bootloader session — click \"Boot to Mfg Diag\" or \"Exit Bootloader\" first."
-                                        .into(),
-                                )));
+                                };
+                                let _ = tx.send(Msg::RblOpDone(Err(msg.into())));
                             }
                             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
                                 sess.log("Bootloader channel closed — exiting Bootloader cleanly...".into());
@@ -1119,6 +1128,12 @@ impl App {
                     r.count += 1;
                 }
                 Msg::Event(Event::Ign(b)) => self.ign = Some(b),
+                Msg::Event(Event::IgnPrompt(p)) => {
+                    self.ign_prompt = match p {
+                        ops::IgnPrompt::Clear => None,
+                        other => Some(other),
+                    };
+                }
                 Msg::Status(s) => {
                     // Background poll result - update the live monitors. Don't log (it would spam).
                     self.status_inflight = false;
@@ -1230,6 +1245,7 @@ impl App {
                     }
                     self.busy = false;
                     self.current = None;
+                    self.ign_prompt = None;
                     self.kick_repaint();
                 }
                 Msg::PromptOutdatedRbl { live_crc, latest_crc, reply } => {
@@ -1246,6 +1262,7 @@ impl App {
                     self.session_kind = LiveSession::Bootloader;
                     self.busy = false;
                     self.current = None;
+                    self.ign_prompt = None;
                     self.kick_repaint();
                 }
                 Msg::MfgSessionReady { label } => {
@@ -1253,6 +1270,7 @@ impl App {
                     self.session_kind = LiveSession::MfgDiag;
                     self.busy = false;
                     self.current = None;
+                    self.ign_prompt = None;
                     self.kick_repaint();
                 }
                 Msg::RblOpDone(res) => {
@@ -1261,6 +1279,7 @@ impl App {
                     }
                     self.busy = false;
                     self.current = None;
+                    self.ign_prompt = None;
                     self.kick_repaint();
                 }
                 Msg::RblSessionEnded(res) => {
@@ -1272,6 +1291,7 @@ impl App {
                     self.session_kind = LiveSession::None;
                     self.busy = false;
                     self.current = None;
+                    self.ign_prompt = None;
                     self.kick_repaint();
                 }
             }
@@ -1283,6 +1303,108 @@ impl App {
     /// and a B/s + ETA readout. The end label tracks the real dump size (live while running, the last dump's
     /// size when idle, a sane default before the first dump). Idle when no dump is running.
     fn dump_diagram(&self, ui: &mut egui::Ui) {
+        // When an on-car ignition cycle is in progress, take over the progress bar in-place
+        // (same height & visual language, zero layout jump, no separate popup style).
+        if let Some(prompt) = self.ign_prompt.as_ref() {
+            ui.ctx().request_repaint_after(Duration::from_millis(100));
+            let amber = egui::Color32::from_rgb(245, 190, 65);
+            let amber_fill = egui::Color32::from_rgb(195, 130, 25);
+            let green = egui::Color32::from_rgb(70, 220, 130);
+            let green_fill = egui::Color32::from_rgb(42, 160, 92);
+
+            let (status_txt, status_col) = match prompt {
+                ops::IgnPrompt::TurnOff => ("action needed", amber),
+                ops::IgnPrompt::Countdown { .. } => ("waiting...", amber),
+                ops::IgnPrompt::TurnOn => ("ready!", green),
+                ops::IgnPrompt::Clear => ("idle", egui::Color32::from_rgb(130, 130, 130)),
+            };
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new("IGNITION CYCLE").weak().small());
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(egui::RichText::new(status_txt).small().color(status_col));
+                });
+            });
+            ui.add_space(4.0);
+
+            let h = 32.0;
+            let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), h), egui::Sense::hover());
+            let vis = ui.visuals();
+            let rounding = egui::Rounding::same(6.0);
+            let p = ui.painter_at(rect);
+            p.rect_filled(rect, rounding, vis.extreme_bg_color);
+
+            let (bar_text, text_col, left_lbl, right_lbl, detail) = match *prompt {
+                ops::IgnPrompt::TurnOff => {
+                    // Two-layer rounded fill gives a crisp, uniform 1.5 px border with zero stroke corner bleed.
+                    p.rect_filled(rect, rounding, amber);
+                    p.rect_filled(
+                        rect.shrink(1.5),
+                        egui::Rounding::same(4.5),
+                        egui::Color32::from_rgb(44, 34, 16),
+                    );
+                    (
+                        "TURN IGNITION OFF".to_string(),
+                        amber,
+                        "ignition ON".to_string(),
+                        "turn OFF".to_string(),
+                        "Turn the key OFF and keep it OFF until the countdown finishes so the MK60 can fully power down. Cancel with the top-bar X.".to_string(),
+                    )
+                }
+                ops::IgnPrompt::Countdown { remaining_secs, total_secs } => {
+                    let frac = if total_secs > 0 {
+                        (total_secs.saturating_sub(remaining_secs) as f32 / total_secs as f32).clamp(0.0, 1.0)
+                    } else {
+                        1.0
+                    };
+                    if frac > 0.0 {
+                        let fill = egui::Rect::from_min_size(rect.min, egui::vec2(rect.width() * frac, h));
+                        p.rect_filled(fill, rounding, amber_fill);
+                    }
+                    (
+                        format!("KEEP IGNITION OFF  —  {remaining_secs} s"),
+                        vis.strong_text_color(),
+                        "0 s".to_string(),
+                        format!("{total_secs} s"),
+                        format!("Waiting for DME relay / MK60 power-down ({remaining_secs} s remaining) — keep ignition OFF."),
+                    )
+                }
+                ops::IgnPrompt::TurnOn => {
+                    p.rect_filled(rect, rounding, green_fill);
+                    (
+                        "TURN IGNITION ON NOW".to_string(),
+                        vis.strong_text_color(),
+                        "MK60 powered down".to_string(),
+                        "turn ON".to_string(),
+                        "Ready — turn ignition ON now to enter the Recovery Bootloader.".to_string(),
+                    )
+                }
+                ops::IgnPrompt::Clear => (
+                    String::new(),
+                    vis.strong_text_color(),
+                    String::new(),
+                    String::new(),
+                    String::new(),
+                ),
+            };
+
+            p.text(
+                rect.center(),
+                egui::Align2::CENTER_CENTER,
+                bar_text,
+                egui::FontId::proportional(14.0),
+                text_col,
+            );
+
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new(left_lbl).monospace().weak().small());
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(egui::RichText::new(right_lbl).monospace().weak().small());
+                });
+            });
+            ui.label(egui::RichText::new(detail).small().color(status_col));
+            return;
+        }
+
         // Fallback end address before the first dump has reported a real total (auto-size discovers the
         // true top at dump time; this is just the initial bar scale).
         const FLASH: u32 = 0x40000;
@@ -1808,6 +1930,7 @@ impl eframe::App for App {
                     {
                         self.cancel.store(true, Ordering::Relaxed);
                         ops::request_cancel();
+                        self.ign_prompt = None;
                         self.log("Cancelling - the job will stop at its next step.");
                     }
                 }
@@ -2066,12 +2189,13 @@ impl eframe::App for App {
                 }
             }
             if rbl_on {
-                if ui
-                    .add_enabled(!self.busy, egui::Button::new("Boot to Mfg Diag").min_size(big))
-                    .on_hover_text(
-                        "Jump directly from the Recovery Bootloader into the OEM manufacturing diagnostic protocol (REBOOT mode=0 + immediate knock, zero ignition cycle) and hold the session alive for MFG EXEC.",
-                    )
-                    .clicked()
+                if !self.link.is_cable()
+                    && ui
+                        .add_enabled(!self.busy, egui::Button::new("Boot to Mfg Diag").min_size(big))
+                        .on_hover_text(
+                            "Jump directly from the Recovery Bootloader into the OEM manufacturing diagnostic protocol (REBOOT mode=0 + immediate knock, zero ignition cycle) and hold the session alive for MFG EXEC.",
+                        )
+                        .clicked()
                 {
                     self.log("Boot to Mfg Diag: jumping from Bootloader straight into OEM manufacturing diag protocol...".to_string());
                     self.send_rbl_cmd(Action::SblBootMfg, RblCmd::BootMfg);

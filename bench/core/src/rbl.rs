@@ -1393,7 +1393,8 @@ bf     rbl_warm_28
 bmaski r3, 9
 lsli   r3, 15               # 0x00FF8000 (GPT)
 movi   r1, 0
-st.h   r1, (r3, 0)
+st.h   r1, (r3, 0)          # GPTMCR = 0 (clear GPT STOP bit 15)
+st.h   r1, (r7, 0)          # QSMCR = 0 (clear QSMCM STOP bit 15 so SCI1 clocks run on all masks, incl. 0xA7A2!)
 mov    r4, r3
 addi   r4, 32
 movi   r1, 0x37             # /56 -> 250.000 kHz exact (4.000 us/tick at 14.000 MHz)
@@ -1632,6 +1633,8 @@ movi   r1, 4
 st.h   r1, (r7, 8)          # SCC1R0 = 4 (reset default)
 ld.h   r1, (r7, 12)
 ld.h   r1, (r7, 14)
+bgeni  r1, 7
+st.h   r1, (r7, 0)          # QSMCR = 0x0080 (SUPV=1, STOP=0 reset default)
 # Restore GPT reset defaults
 bmaski r3, 9
 lsli   r3, 15
@@ -1660,6 +1663,7 @@ bmaski r3, 9
 lsli   r3, 15
 movi   r1, 0
 st.h   r1, (r3, 0)
+st.h   r1, (r7, 0)          # QSMCR = 0 (clear STOP/SUPV)
 mov    r4, r3
 addi   r4, 32
 movi   r1, 0x6F
@@ -4024,8 +4028,8 @@ fn complete_knock_handshake<'a>(
     Ok(sess)
 }
 
-/// Stream `KNOCK_REQ` for up to `timeout_ms` on an already-open K-line (respecting `cancel_requested()`),
-/// returning `Some(nonce)` as soon as a valid `BLOK` challenge arrives.
+/// Stream `KNOCK_REQ` for up to `timeout_ms` on an already-open 8N1 K-line (respecting
+/// `cancel_requested()`), returning `Some(nonce)` as soon as a valid `BLOK` challenge arrives.
 fn poll_knock_challenge(
     br: &mut Bridge,
     timeout_ms: u64,
@@ -4035,9 +4039,13 @@ fn poll_knock_challenge(
     let req = build_knock_req();
     let deadline = Instant::now() + Duration::from_millis(timeout_ms);
     let poll_ms = if knock_baud < 9600 { 80 } else { 40 };
+    let mut best_rx: Vec<u8> = Vec::new();
 
     while Instant::now() < deadline {
         if ops::cancel_requested() {
+            if !best_rx.is_empty() {
+                *last_rx = best_rx;
+            }
             return Ok(None);
         }
         br.drain_ready();
@@ -4046,25 +4054,34 @@ fn poll_knock_challenge(
         last_rx.clear();
         while Instant::now() < tx_end {
             if ops::cancel_requested() {
+                if last_rx.is_empty() && !best_rx.is_empty() {
+                    *last_rx = best_rx;
+                }
                 return Ok(None);
             }
             if let Some(f) = br.poll()? {
                 if f.cmd == proto::EVT_KLINE_RX {
                     last_rx.extend_from_slice(&f.payload);
-                    if last_rx.len() >= req.len() {
-                        if let Some(n) = parse_knock_challenge(&last_rx[req.len()..]) {
-                            return Ok(Some(n));
-                        }
+                    // Scan the full RX buffer for "BLOK"+nonce+crc8 (KNOCK_REQ never contains
+                    // "BLOK"), so a stray/dropped echo byte can never shift past the challenge.
+                    if let Some(n) = parse_knock_challenge(last_rx) {
+                        return Ok(Some(n));
                     }
                 }
             }
         }
+        if last_rx.len() > best_rx.len() {
+            best_rx.clone_from(last_rx);
+        }
+    }
+    if last_rx.is_empty() && !best_rx.is_empty() {
+        *last_rx = best_rx;
     }
     Ok(None)
 }
 
 /// Perform the 3-step K-line two-way knock into an active Layer 2 Recovery Bootloader at `knock_baud`
-/// (standard is `9600`; `4800` recovers a legacy 14 MHz RFD=1 image).
+/// (standard is `9600 8N1`; `4800` recovers a legacy 14 MHz RFD=1 image).
 #[allow(clippy::too_many_arguments)]
 pub fn connect_knock_at_baud<'a>(
     br: &'a mut Bridge,
@@ -4076,7 +4093,7 @@ pub fn connect_knock_at_baud<'a>(
     sink: Sink<'a>,
 ) -> Result<SblSession<'a>> {
     br.can_close().ok();
-    br.kline_open(knock_baud)?;
+    br.kline_open_fmt(knock_baud, 1)?; // 8N1 (matches Layer 2 RBL SCI1 SCC1R1=0x000C)
     std::thread::sleep(Duration::from_millis(20));
 
     if cycle_relay {
@@ -4123,7 +4140,7 @@ fn probe_knock_nonce_auto(
         return Ok(None);
     }
     br.can_close().ok();
-    br.kline_open(9600)?;
+    br.kline_open_fmt(9600, 1)?; // 8N1 (matches Layer 2 RBL SCI1 SCC1R1=0x000C)
     std::thread::sleep(Duration::from_millis(20));
 
     let mut rx: Vec<u8> = Vec::new();
@@ -4132,7 +4149,7 @@ fn probe_knock_nonce_auto(
     if !is_cable && !auto_ign {
         let win_ms = if probe_only { 550 } else { 3000 };
         sink(Event::Log(format!(
-            "RBL knock (9600 baud): cycling KL15 relay OFF ({off_ms} ms) then ON{}...",
+            "RBL knock (9600 8N1): cycling KL15 relay OFF ({off_ms} ms) then ON{}...",
             if probe_only { " (probing for Recovery Bootloader)" } else { "" }
         )));
         br.relay_set(false)?;
@@ -4163,88 +4180,343 @@ fn probe_knock_nonce_auto(
         return Ok(None);
     }
 
+    const MIN_OFF_DEBOUNCE: Duration = Duration::from_millis(100);
+    const ONCAR_SILENT_DELAY_SECS: u64 = 2; // silent buffer before visible 10 s countdown starts
+    const ONCAR_COUNTDOWN_SECS: u64 = 10;
+    const ONCAR_TOTAL_COLD_OFF_SECS: u64 = ONCAR_SILENT_DELAY_SECS + ONCAR_COUNTDOWN_SECS;
+    const MAX_ADC_ERRS: u32 = 4;
+
     if !is_cable {
+        // Keep K-line closed while polling A5 so ignition-switch K-line noise cannot emit
+        // EVT_KLINE_RX frames concurrently with host CMD_ADC_READ traffic on ESP32-S3 TinyUSB.
+        br.kline_close().ok();
         br.relay_set(false).ok();
-        let mut last_high = br.adc_read().map(|mv| mv >= threshold_mv).unwrap_or(false);
+        let init_mv = br
+            .adc_read()
+            .context("Gauge.S A5 ADC read failed before watching ignition")?;
+        let mut last_high = init_mv >= threshold_mv;
+        let mut need_cold_wait = last_high;
+        let mut low_since: Option<Instant> = if last_high {
+            None
+        } else {
+            Some(Instant::now() - Duration::from_secs(60))
+        };
+        let mut ready_logged = !need_cold_wait;
+        let mut last_shown_rem: Option<u8> = None;
+        let mut adc_errs: u32 = 0;
+        sink(Event::Ign(last_high));
+        sink(Event::IgnPrompt(if last_high {
+            ops::IgnPrompt::TurnOff
+        } else {
+            ops::IgnPrompt::TurnOn
+        }));
         sink(Event::Log(if last_high {
-            "RBL knock (on-car): ignition is ALREADY ON — cycle OFF then ON to enter Recovery Bootloader. Watching A5...".into()
+            "RBL knock (on-car): ignition is ALREADY ON — turn OFF, wait ~10 s (until DME relay clicks off / MK60 powers down), then turn ON. Watching A5...".into()
         } else {
             "RBL knock (on-car): turn ignition ON to enter Recovery Bootloader. Watching A5...".into()
         }));
         let mut last_log = Instant::now() - Duration::from_secs(10);
         loop {
             if ops::cancel_requested() {
+                sink(Event::IgnPrompt(ops::IgnPrompt::Clear));
                 br.kline_close().ok();
                 return Ok(None);
             }
-            let mv = br.adc_read().unwrap_or(0);
+            let mv = match br.adc_read() {
+                Ok(v) => {
+                    adc_errs = 0;
+                    v
+                }
+                Err(e) => {
+                    adc_errs += 1;
+                    if adc_errs >= MAX_ADC_ERRS {
+                        sink(Event::IgnPrompt(ops::IgnPrompt::Clear));
+                        anyhow::bail!(
+                            "Gauge.S A5 ADC read failed {adc_errs} times in a row ({e}) — dongle stalled or disconnected."
+                        );
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                    continue;
+                }
+            };
             let high = mv >= threshold_mv;
-            if last_log.elapsed() >= Duration::from_secs(2) {
-                let hint = if high { "ignition ON - cycle OFF then ON" } else { "waiting for ignition ON" };
-                sink(Event::Log(format!("  A5 = {:.1} V ({hint})", (mv as f32) / 1000.0)));
-                last_log = Instant::now();
+            if high != last_high {
+                sink(Event::Ign(high));
             }
-            let rising = high && !last_high;
-            last_high = high;
-            if !rising {
+            if !high {
+                let just_dropped = last_high;
+                let t0 = *low_since.get_or_insert_with(Instant::now);
+                last_high = false;
+                if need_cold_wait {
+                    let elapsed_ms = t0.elapsed().as_millis() as u64;
+                    let adj_ms = elapsed_ms.saturating_sub(ONCAR_SILENT_DELAY_SECS * 1000);
+                    let shown_elapsed_s = adj_ms / 1000;
+                    let rem = ONCAR_COUNTDOWN_SECS.saturating_sub(shown_elapsed_s) as u8;
+                    if just_dropped {
+                        ready_logged = false;
+                        last_shown_rem = Some(ONCAR_COUNTDOWN_SECS as u8);
+                        sink(Event::IgnPrompt(ops::IgnPrompt::Countdown {
+                            remaining_secs: ONCAR_COUNTDOWN_SECS as u8,
+                            total_secs: ONCAR_COUNTDOWN_SECS as u8,
+                        }));
+                        sink(Event::Log(format!(
+                            "  A5 = {:.1} V (ignition OFF — wait ~{ONCAR_COUNTDOWN_SECS} s for DME relay / MK60 power-down...)",
+                            (mv as f32) / 1000.0
+                        )));
+                        last_log = Instant::now();
+                    } else if rem > 0 {
+                        if last_shown_rem != Some(rem) {
+                            last_shown_rem = Some(rem);
+                            sink(Event::IgnPrompt(ops::IgnPrompt::Countdown {
+                                remaining_secs: rem,
+                                total_secs: ONCAR_COUNTDOWN_SECS as u8,
+                            }));
+                            if shown_elapsed_s > 0 && shown_elapsed_s % 2 == 0 {
+                                sink(Event::Log(format!(
+                                    "  A5 = {:.1} V (ignition OFF {shown_elapsed_s} s / {ONCAR_COUNTDOWN_SECS} s — wait for DME relay click...)",
+                                    (mv as f32) / 1000.0
+                                )));
+                                last_log = Instant::now();
+                            }
+                        }
+                    } else if !ready_logged {
+                        ready_logged = true;
+                        last_shown_rem = Some(0);
+                        sink(Event::IgnPrompt(ops::IgnPrompt::TurnOn));
+                        sink(Event::Log(format!(
+                            "  A5 = {:.1} V (ignition OFF {ONCAR_COUNTDOWN_SECS} s — READY, turn ignition ON now!)",
+                            (mv as f32) / 1000.0
+                        )));
+                        last_log = Instant::now();
+                    } else if last_log.elapsed() >= Duration::from_secs(4) {
+                        sink(Event::Log(format!(
+                            "  A5 = {:.1} V (ignition OFF — READY, turn ignition ON now!)",
+                            (mv as f32) / 1000.0
+                        )));
+                        last_log = Instant::now();
+                    }
+                } else if last_log.elapsed() >= Duration::from_secs(2) {
+                    sink(Event::Log(format!("  A5 = {:.1} V (waiting for ignition ON)", (mv as f32) / 1000.0)));
+                    last_log = Instant::now();
+                }
+                std::thread::sleep(Duration::from_millis(5));
                 continue;
             }
-            sink(Event::Log("  ignition edge sensed (A5) — streaming 9600-baud RBL knock...".into()));
-            std::thread::sleep(Duration::from_millis(10));
-            if let Some(nonce) = poll_knock_challenge(br, 380, 9600, &mut rx)? {
+            if last_log.elapsed() >= Duration::from_secs(2) && last_high {
+                sink(Event::Log(format!(
+                    "  A5 = {:.1} V (ignition ON — turn OFF for ~{ONCAR_COUNTDOWN_SECS} s, then ON)",
+                    (mv as f32) / 1000.0
+                )));
+                last_log = Instant::now();
+            }
+            let off_dur = low_since.map(|t| t.elapsed());
+            let rising = !last_high
+                && off_dur.map(|d| d >= MIN_OFF_DEBOUNCE).unwrap_or(false);
+            last_high = true;
+            low_since = None;
+            last_shown_rem = None;
+            if !rising {
+                std::thread::sleep(Duration::from_millis(5));
+                continue;
+            }
+            sink(Event::IgnPrompt(ops::IgnPrompt::Clear));
+            sink(Event::Log("  ignition edge sensed (A5) — streaming 9600 8N1 RBL knock...".into()));
+            let t_open = Instant::now();
+            br.kline_open_fmt(9600, 1)?;
+            let settle_left = 10u64.saturating_sub(t_open.elapsed().as_millis() as u64);
+            if settle_left > 0 {
+                std::thread::sleep(Duration::from_millis(settle_left));
+            }
+            rx.clear();
+            if let Some(nonce) = poll_knock_challenge(br, 500, 9600, &mut rx)? {
                 return Ok(Some(nonce));
             }
-            if probe_only {
-                br.kline_close().ok();
+            let rx_hex = ops::hexs(&rx[..rx.len().min(24)]);
+            if need_cold_wait && off_dur.map(|d| d < Duration::from_secs(ONCAR_TOTAL_COLD_OFF_SECS)).unwrap_or(false) {
+                sink(Event::Log(format!(
+                    "  no BLOK reply on that cycle (ignition was only OFF {:.1} s — MK60 self-hold / DME relay likely stayed up; leave OFF until READY next time; last rx: [{rx_hex}]).",
+                    off_dur.unwrap_or_default().as_secs_f32()
+                )));
+            } else {
+                sink(Event::Log(format!(
+                    "  no BLOK reply on that cycle (last rx: [{rx_hex}])."
+                )));
+            }
+            br.kline_close().ok();
+            // If ignition was already OFF when we started (!need_cold_wait), it may have only been
+            // OFF briefly (MK60 still powered by DME relay / KL30 self-hold). Do one guided ~10 s
+            // cold-off cycle before giving up and falling back to OEM mfg.
+            if probe_only && need_cold_wait {
                 return Ok(None);
             }
-            sink(Event::Log("  no Recovery Bootloader reply on that cycle — cycle ignition OFF then ON to retry.".into()));
+            let was_quick = !need_cold_wait;
+            need_cold_wait = true;
+            ready_logged = false;
+            sink(Event::IgnPrompt(ops::IgnPrompt::TurnOff));
+            sink(Event::Log(if was_quick && probe_only {
+                format!(
+                    "  ignition may have only been OFF briefly (MK60 still powered) — turn ignition OFF, wait ~{ONCAR_COUNTDOWN_SECS} s until READY, then turn ON to retry before falling back to OEM mfg."
+                )
+            } else {
+                format!(
+                    "  turn ignition OFF for ~{ONCAR_COUNTDOWN_SECS} s, then ON to retry Recovery Bootloader knock."
+                )
+            }));
         }
     } else if auto_ign {
         let mut last_high = br.modem_lines().map(|l| l.ignition()).unwrap_or(false);
+        let mut need_cold_wait = last_high;
+        let mut low_since: Option<Instant> = if last_high {
+            None
+        } else {
+            Some(Instant::now() - Duration::from_secs(60))
+        };
+        let mut ready_logged = !need_cold_wait;
+        let mut last_shown_rem: Option<u8> = None;
+        sink(Event::Ign(last_high));
+        sink(Event::IgnPrompt(if last_high {
+            ops::IgnPrompt::TurnOff
+        } else {
+            ops::IgnPrompt::TurnOn
+        }));
         sink(Event::Log(if last_high {
-            "RBL knock (cable): ignition is ALREADY ON — cycle OFF then ON to enter Recovery Bootloader...".into()
+            "RBL knock (cable): ignition is ALREADY ON — turn OFF, wait ~10 s (until DME relay clicks off / MK60 powers down), then turn ON...".into()
         } else {
             "RBL knock (cable): turn ignition ON to enter Recovery Bootloader...".into()
         }));
         let mut last_log = Instant::now() - Duration::from_secs(10);
         loop {
             if ops::cancel_requested() {
+                sink(Event::IgnPrompt(ops::IgnPrompt::Clear));
                 br.kline_close().ok();
                 return Ok(None);
             }
             let lines = br.modem_lines().unwrap_or_default();
             let high = lines.ignition();
-            if last_log.elapsed() >= Duration::from_secs(2) {
-                let hint = if high { "ignition ON - cycle OFF then ON" } else { "waiting for ignition ON" };
+            if high != last_high {
+                sink(Event::Ign(high));
+            }
+            if !high {
+                let just_dropped = last_high;
+                let t0 = *low_since.get_or_insert_with(Instant::now);
+                last_high = false;
+                if need_cold_wait {
+                    let elapsed_ms = t0.elapsed().as_millis() as u64;
+                    let adj_ms = elapsed_ms.saturating_sub(ONCAR_SILENT_DELAY_SECS * 1000);
+                    let shown_elapsed_s = adj_ms / 1000;
+                    let rem = ONCAR_COUNTDOWN_SECS.saturating_sub(shown_elapsed_s) as u8;
+                    if just_dropped {
+                        ready_logged = false;
+                        last_shown_rem = Some(ONCAR_COUNTDOWN_SECS as u8);
+                        sink(Event::IgnPrompt(ops::IgnPrompt::Countdown {
+                            remaining_secs: ONCAR_COUNTDOWN_SECS as u8,
+                            total_secs: ONCAR_COUNTDOWN_SECS as u8,
+                        }));
+                        sink(Event::Log(format!(
+                            "  ign lines: CTS={} DSR={} CD={} RI={} (ignition OFF — wait ~{ONCAR_COUNTDOWN_SECS} s for DME relay / MK60 power-down...)",
+                            lines.cts as u8, lines.dsr as u8, lines.cd as u8, lines.ri as u8
+                        )));
+                        last_log = Instant::now();
+                    } else if rem > 0 {
+                        if last_shown_rem != Some(rem) {
+                            last_shown_rem = Some(rem);
+                            sink(Event::IgnPrompt(ops::IgnPrompt::Countdown {
+                                remaining_secs: rem,
+                                total_secs: ONCAR_COUNTDOWN_SECS as u8,
+                            }));
+                            if shown_elapsed_s > 0 && shown_elapsed_s % 2 == 0 {
+                                sink(Event::Log(format!(
+                                    "  ign lines: CTS={} DSR={} CD={} RI={} (ignition OFF {shown_elapsed_s} s / {ONCAR_COUNTDOWN_SECS} s — wait for DME relay click...)",
+                                    lines.cts as u8, lines.dsr as u8, lines.cd as u8, lines.ri as u8
+                                )));
+                                last_log = Instant::now();
+                            }
+                        }
+                    } else if !ready_logged {
+                        ready_logged = true;
+                        last_shown_rem = Some(0);
+                        sink(Event::IgnPrompt(ops::IgnPrompt::TurnOn));
+                        sink(Event::Log(format!(
+                            "  ign lines: CTS={} DSR={} CD={} RI={} (ignition OFF {ONCAR_COUNTDOWN_SECS} s — READY, turn ignition ON now!)",
+                            lines.cts as u8, lines.dsr as u8, lines.cd as u8, lines.ri as u8
+                        )));
+                        last_log = Instant::now();
+                    } else if last_log.elapsed() >= Duration::from_secs(4) {
+                        sink(Event::Log(format!(
+                            "  ign lines: CTS={} DSR={} CD={} RI={} (ignition OFF — READY, turn ignition ON now!)",
+                            lines.cts as u8, lines.dsr as u8, lines.cd as u8, lines.ri as u8
+                        )));
+                        last_log = Instant::now();
+                    }
+                } else if last_log.elapsed() >= Duration::from_secs(2) {
+                    sink(Event::Log(format!(
+                        "  ign lines: CTS={} DSR={} CD={} RI={} (waiting for ignition ON)",
+                        lines.cts as u8, lines.dsr as u8, lines.cd as u8, lines.ri as u8
+                    )));
+                    last_log = Instant::now();
+                }
+                std::thread::sleep(Duration::from_millis(5));
+                continue;
+            }
+            if last_log.elapsed() >= Duration::from_secs(2) && last_high {
                 sink(Event::Log(format!(
-                    "  ign lines: CTS={} DSR={} CD={} RI={} ({hint})",
+                    "  ign lines: CTS={} DSR={} CD={} RI={} (ignition ON — turn OFF for ~{ONCAR_COUNTDOWN_SECS} s, then ON)",
                     lines.cts as u8, lines.dsr as u8, lines.cd as u8, lines.ri as u8
                 )));
                 last_log = Instant::now();
             }
-            let rising = high && !last_high;
-            last_high = high;
+            let off_dur = low_since.map(|t| t.elapsed());
+            let rising = !last_high
+                && off_dur.map(|d| d >= MIN_OFF_DEBOUNCE).unwrap_or(false);
+            last_high = true;
+            low_since = None;
+            last_shown_rem = None;
             if !rising {
-                std::thread::sleep(Duration::from_millis(4));
+                std::thread::sleep(Duration::from_millis(5));
                 continue;
             }
-            sink(Event::Log("  ignition edge sensed — streaming 9600-baud RBL knock...".into()));
+            sink(Event::IgnPrompt(ops::IgnPrompt::Clear));
+            sink(Event::Log("  ignition edge sensed — streaming 9600 8N1 RBL knock...".into()));
             std::thread::sleep(Duration::from_millis(10));
-            if let Some(nonce) = poll_knock_challenge(br, 380, 9600, &mut rx)? {
+            br.drain_ready();
+            rx.clear();
+            if let Some(nonce) = poll_knock_challenge(br, 500, 9600, &mut rx)? {
                 return Ok(Some(nonce));
             }
-            if probe_only {
+            let rx_hex = ops::hexs(&rx[..rx.len().min(24)]);
+            if need_cold_wait && off_dur.map(|d| d < Duration::from_secs(ONCAR_TOTAL_COLD_OFF_SECS)).unwrap_or(false) {
+                sink(Event::Log(format!(
+                    "  no BLOK reply on that cycle (ignition was only OFF {:.1} s — MK60 self-hold / DME relay likely stayed up; leave OFF until READY next time; last rx: [{rx_hex}]).",
+                    off_dur.unwrap_or_default().as_secs_f32()
+                )));
+            } else {
+                sink(Event::Log(format!(
+                    "  no BLOK reply on that cycle (last rx: [{rx_hex}])."
+                )));
+            }
+            if probe_only && need_cold_wait {
                 br.kline_close().ok();
                 return Ok(None);
             }
-            sink(Event::Log("  no Recovery Bootloader reply — cycle ignition OFF then ON to retry.".into()));
+            let was_quick = !need_cold_wait;
+            need_cold_wait = true;
+            ready_logged = false;
+            sink(Event::IgnPrompt(ops::IgnPrompt::TurnOff));
+            sink(Event::Log(if was_quick && probe_only {
+                format!(
+                    "  ignition may have only been OFF briefly (MK60 still powered) — turn ignition OFF, wait ~{ONCAR_COUNTDOWN_SECS} s until READY, then turn ON to retry before falling back to OEM mfg."
+                )
+            } else {
+                format!(
+                    "  turn ignition OFF for ~{ONCAR_COUNTDOWN_SECS} s, then ON to retry Recovery Bootloader knock."
+                )
+            }));
         }
     } else {
         sink(Event::Log(if probe_only {
-            "RBL knock (cable): probing 9600-baud Recovery Bootloader (cycle ignition ON if installed)...".into()
+            "RBL knock (cable): probing 9600 8N1 Recovery Bootloader (cycle ignition ON if installed)...".into()
         } else {
-            "RBL knock (cable): streaming 9600-baud knock — cycle ignition OFF then ON...".into()
+            "RBL knock (cable): streaming 9600 8N1 knock — cycle ignition OFF then ON...".into()
         }));
         let win_ms = if probe_only { 1500 } else { 60_000 };
         if let Some(nonce) = poll_knock_challenge(br, win_ms, 9600, &mut rx)? {
@@ -4448,6 +4720,52 @@ pub fn connect_rbl_or_ram_jump<'a>(
     );
 }
 
+/// Shared OEM mfg knock loop immediately after `REBOOT(mode=0)` (0 ms jump straight to `orig_vec0`):
+/// configures `baud`/`fmt` (`4800 8N1`), drops macOS FTDI latency to `1 ms` on K+DCAN cables, waits
+/// the remaining ~20 ms boot settle, then streams `mfg_knock_window` across a `220 ms` window with
+/// full `cable_resolve_ack` quiet-settle handling (so a `0x64` ACK gets the full 300 ms listen for
+/// `'j'`/`'i'`). Returns `(Some(accepted_rx), last_rx)` on entry or `(None, last_rx)` on miss.
+fn knock_mfg_after_reboot(
+    br: &mut Bridge,
+    baud: u32,
+    fmt: u8,
+    sel: u8,
+    sink: Sink,
+) -> Result<(Option<Vec<u8>>, Vec<u8>)> {
+    let t0 = Instant::now();
+    br.can_close().ok();
+    br.kline_open_fmt(baud, fmt)?;
+    ops::mfg_tune_cable_latency(br, sink);
+    let settle_rem = 20u64.saturating_sub(t0.elapsed().as_millis() as u64);
+    if settle_rem > 0 {
+        std::thread::sleep(Duration::from_millis(settle_rem));
+    }
+    br.drain_ready();
+
+    const GAP: Duration = Duration::from_millis(18);
+    let deadline = Instant::now() + Duration::from_millis(220);
+    let mut best_rx: Vec<u8> = Vec::new();
+    while Instant::now() < deadline {
+        if ops::cancel_requested() {
+            return Ok((None, best_rx));
+        }
+        let seq = ops::mfg_knock_window(br, sel, GAP);
+        if seq.len() > best_rx.len() {
+            best_rx = seq.clone();
+        }
+        if seq.iter().any(|&b| b == 0x6A || b == 0x69) {
+            return Ok((Some(seq), best_rx));
+        }
+        if seq.contains(&0x64) {
+            if let Some(win) = ops::cable_resolve_ack(br, &seq, sink) {
+                return Ok((Some(win), best_rx));
+            }
+            let _ = br.kline_reset();
+        }
+    }
+    Ok((None, best_rx))
+}
+
 /// Jump directly from an already-open Layer 2 `SblSession` into the OEM manufacturing diagnostic
 /// protocol with zero ignition cycle: sends `REBOOT(mode=0)` (jumping straight to stock `orig_vec0`
 /// with pristine 14 MHz `SYNCR`), opens K-line at 4800 8N1, streams the OEM `@ 01 02 <sel>` knock,
@@ -4465,15 +4783,12 @@ pub fn boot_to_mfg_on_session(mut sess: SblSession<'_>) -> Result<u32> {
     let br: &mut Bridge = &mut *sess.br;
     let sink: Sink = &mut *sess.sink;
 
-    br.can_close().ok();
-    br.kline_open_fmt(4800, 1)?;
-    std::thread::sleep(Duration::from_millis(20));
-    br.drain_ready();
-    let rx = ops::mfg_knock_window(br, try_sel, Duration::from_millis(18));
-    if !rx.iter().any(|&b| b == 0x6A || b == 0x69) {
+    let (accepted, last_rx) = knock_mfg_after_reboot(br, 4800, 1, try_sel, sink)?;
+    if accepted.is_none() {
         br.kline_close().ok();
         anyhow::bail!(
-            "OEM mfg knock after REBOOT(mode=0) was not accepted (module resumed normal app with ignition still ON)."
+            "OEM mfg knock after REBOOT(mode=0) was not accepted (last rx: [{}]; module resumed normal app with ignition still ON).",
+            ops::hexs(&last_rx[..last_rx.len().min(24)])
         );
     }
     if !ops::mfg_switch_and_verify_baud(br, try_sel, 4800, post_baud, 1, sink) {
@@ -4489,7 +4804,7 @@ pub fn boot_to_mfg_on_session(mut sess: SblSession<'_>) -> Result<u32> {
 /// Deterministic OEM mfg entry on modules that have Layer 2 Recovery Bootloader installed:
 /// knocks into Layer 2 -> sends `REBOOT(mode=0)` (0 ms jump straight to `orig_vec0` with pristine
 /// 14 MHz `SYNCR`, bypassing the 180 ms cold-boot knock window!) -> switches to `4800 8N1` -> waits
-/// `+30 ms` -> streams the OEM `@ 01 02 <sel>` knock. Returns `Ok(Some(rx))` if OEM mfg accepted.
+/// `~20 ms` -> streams the OEM `@ 01 02 <sel>` knock. Returns `Ok(Some(rx))` if OEM mfg accepted.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn try_enter_mfg_via_rbl(
     br: &mut Bridge,
@@ -4502,7 +4817,7 @@ pub(crate) fn try_enter_mfg_via_rbl(
     sink: Sink,
 ) -> Result<Option<Vec<u8>>> {
     sink(Event::Log(
-        "mfg entry: checking for installed Recovery Bootloader (REBOOT(0) -> +30 ms OEM mfg handoff)...".into(),
+        "mfg entry: checking for installed Recovery Bootloader (REBOOT(0) -> OEM mfg handoff)...".into(),
     ));
     let Some(mut sess) = connect_knock_auto(br, auto_ign, off_ms, threshold_mv, true, true, sink)? else {
         return Ok(None);
@@ -4512,15 +4827,15 @@ pub(crate) fn try_enter_mfg_via_rbl(
     sess.disarm();
     drop(sess);
 
-    br.kline_open_fmt(baud, fmt)?;
-    std::thread::sleep(Duration::from_millis(20));
-    br.drain_ready();
-    let rx = ops::mfg_knock_window(br, sel, Duration::from_millis(18));
-    if rx.iter().any(|&b| b == 0x6A || b == 0x69) {
+    let (accepted, last_rx) = knock_mfg_after_reboot(br, baud, fmt, sel, sink)?;
+    if let Some(rx) = accepted {
         sink(Event::Log("  mfg entry via RBL REBOOT(mode=0): ACCEPTED!".into()));
         Ok(Some(rx))
     } else {
-        sink(Event::Log("  mfg entry via RBL REBOOT(mode=0): no OEM accept.".into()));
+        sink(Event::Log(format!(
+            "  mfg entry via RBL REBOOT(mode=0): no OEM accept (last rx: [{}]).",
+            ops::hexs(&last_rx[..last_rx.len().min(24)])
+        )));
         br.kline_close().ok();
         if !auto_ign && !br.kind().is_cable() {
             br.relay_set(false).ok();

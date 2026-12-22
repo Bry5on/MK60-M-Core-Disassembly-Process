@@ -2910,7 +2910,7 @@ pub(crate) fn upload_stage2_into_bridge_baud(
 
     std::thread::sleep(Duration::from_millis(20));
     if let Some(new_baud) = post_exec_baud {
-        br.kline_open(new_baud)?;
+        br.kline_open_fmt(new_baud, 1)?; // 8N1 (matches Layer 1 SBL SCI1 SCC1R1=0x000C)
         std::thread::sleep(Duration::from_millis(15));
     }
 
@@ -3531,7 +3531,7 @@ impl<'a> SblSession<'a> {
             return Ok(false);
         }
         std::thread::sleep(Duration::from_millis(15));
-        self.br.kline_open(baud)?;
+        self.br.kline_open_fmt(baud, 1)?; // 8N1 (matches SBL/RBL SCI1 SCC1R1=0x000C)
         std::thread::sleep(Duration::from_millis(15));
         self.br.drain_ready();
         self.br.kline_tx(&[0x55])?;
@@ -3547,9 +3547,9 @@ impl<'a> SblSession<'a> {
                 }
             }
         }
-        // Wait for MCU 200 ms revert timeout and restore 9600
+        // Wait for MCU 200 ms revert timeout and restore 9600 8N1
         std::thread::sleep(Duration::from_millis(120));
-        self.br.kline_open(9600)?;
+        self.br.kline_open_fmt(9600, 1)?;
         Ok(false)
     }
 

@@ -65,7 +65,7 @@ set from one source:
    optional `Fast dump over CAN` on Gauge.S).
 3. **`FLASH`** — `Install/Update Bootloader` (backs up full stock flash + all CMFR shadow rows to
    `~/.e46-mk60-tool/mk60_backups` before any write, installs & self-tests Layer 2, prompts for
-   optional Block 0 boot hook), `Boot to Bootloader` / `Boot to Mfg Diag` / `Exit Mfg Diag` /
+   optional Block 0 boot hook), `Boot to Bootloader` / `Boot to Mfg Diag` *(Gauge.S only)* / `Exit Mfg Diag` *(Gauge.S only)* /
    `Exit Bootloader`, `Flash Binary` (block-diff flash with Block 0 change gate, optional
    `Fast flash over CAN`, and full post-flash self-test across all blocks + all shadow rows).
 

@@ -11,6 +11,19 @@ use anyhow::{anyhow, ensure, Result};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+/// Live on-car ignition-cycle guidance emitted while waiting for a cold-boot knock.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IgnPrompt {
+    /// Ignition is currently ON — prompt the user to turn it OFF so the MK60 can power down.
+    TurnOff,
+    /// Ignition is OFF and counting down (`remaining_secs` = `total_secs..=1`).
+    Countdown { remaining_secs: u8, total_secs: u8 },
+    /// Countdown finished (or ignition was already OFF on entry) — prompt the user to turn ON now.
+    TurnOn,
+    /// Dismiss the popup (rising edge sensed, cancelled, or operation finished).
+    Clear,
+}
+
 /// A progress/log event emitted during an operation.
 #[derive(Debug, Clone)]
 pub enum Event {
@@ -23,6 +36,8 @@ pub enum Event {
     /// Ignition/KL15 state changed (relay energised or dropped), so the UI can reflect it live
     /// even while a long op holds the port and the idle status poll is suspended.
     Ign(bool),
+    /// Live on-car ignition-cycle countdown popup state for GUI front-ends.
+    IgnPrompt(IgnPrompt),
 }
 
 /// Where [`Event`]s go. The CLI prints them; the GUI sends them to its render thread.
@@ -5619,8 +5634,13 @@ fn mfg_read_reply_raw_with_timeout(
 /// window-open jitter, rather than firing once. The ignition state is primed from the current line so an
 /// already-on key isn't read as a fresh edge. Returns the entry reply with the K-line left OPEN on success,
 /// None on cancel. Cancellation is the global `cancel_requested()`.
-fn mfg_enter_cable(br: &mut Bridge, _first_delay: u64, sel: u8, auto_ign: bool, sink: Sink) -> Result<Option<Vec<u8>>> {
-    br.kline_open_fmt(4800, 1)?; // 4800 8N1
+/// Best-effort FTDI latency-timer check/tuning for K+DCAN cable OEM mfg knocks (must be called
+/// AFTER `kline_open_fmt`, since macOS VCP resets/holds latency on port config).
+#[allow(unused_variables)]
+pub(crate) fn mfg_tune_cable_latency(br: &Bridge, sink: Sink) {
+    if !br.kind().is_cable() {
+        return;
+    }
     // macOS: the VCP driver pins the FTDI latency timer at 16 ms, which makes the knock's selection byte miss
     // the module's ~130 ms window (echo round-trip ~13 ms). Drop it to 1 ms via an EP0 control transfer AFTER
     // the port is configured (the Apple driver blocks claiming an interface, but accepts this device-level
@@ -5658,6 +5678,11 @@ fn mfg_enter_cable(br: &mut Bridge, _first_delay: u64, sel: u8, auto_ign: bool, 
             }
         }
     }
+}
+
+fn mfg_enter_cable(br: &mut Bridge, _first_delay: u64, sel: u8, auto_ign: bool, sink: Sink) -> Result<Option<Vec<u8>>> {
+    br.kline_open_fmt(4800, 1)?; // 4800 8N1
+    mfg_tune_cable_latency(br, sink);
     const GAP: Duration = Duration::from_millis(18); // one-byte mailbox: >= 1 tick (15-20 ms), per the recipe
 
     if auto_ign {
@@ -5842,7 +5867,7 @@ fn cable_stream_knock(br: &mut Bridge, sel: u8, gap: Duration) -> Vec<u8> {
 /// module's reply and knocks it back out of state 2/3. Logs the full raw window (knock + settle) so a refusal
 /// is SEEN, not guessed: 0x6E 'n' = wrong selection digit, 0x63 'c' = refused, silence = the sel missed the
 /// ~130 ms window. Returns Some(window) only on a real accept.
-fn cable_resolve_ack(br: &mut Bridge, knock_seq: &[u8], sink: Sink) -> Option<Vec<u8>> {
+pub(crate) fn cable_resolve_ack(br: &mut Bridge, knock_seq: &[u8], sink: Sink) -> Option<Vec<u8>> {
     let mut window = knock_seq.to_vec();
     if let Ok(x) = kline_capture_raw(br, Duration::from_millis(30), Duration::from_millis(300)) {
         window.extend_from_slice(&x);
@@ -5879,12 +5904,26 @@ fn mfg_enter_oncar(
     sink: Sink,
 ) -> Result<Option<Vec<u8>>> {
     br.relay_set(false).ok(); // the car drives KL15, not us
-    if br.kline_open_fmt(baud, fmt).is_err() {
-        sink(Event::Log("mfg on-car entry: could not open the K-line on the dongle (CMD_KLINE_OPEN failed). Is the Gauge.S still responding? Try Ping.".into()));
-        return Ok(None);
-    }
+    // Keep K-line CLOSED while watching A5 so ignition-switch glitches on the K-line cannot
+    // emit EVT_KLINE_RX frames concurrently with host CMD_ADC_READ traffic on ESP32-S3 TinyUSB.
+    br.kline_close().ok();
     // Prime: if the key is already on, ask the operator to cycle it so we catch a real rising edge.
-    let mut last_high = br.adc_read().map(|mv| mv >= threshold_mv).unwrap_or(false);
+    let init_mv = match br.adc_read() {
+        Ok(v) => v,
+        Err(e) => {
+            sink(Event::Log(format!("mfg on-car entry: A5 ADC read failed ({e}). Is the Gauge.S still responding? Try Ping.")));
+            return Ok(None);
+        }
+    };
+    let mut last_high = init_mv >= threshold_mv;
+    let mut low_since: Option<Instant> = if last_high {
+        None
+    } else {
+        Some(Instant::now() - Duration::from_secs(1))
+    };
+    let mut adc_errs: u32 = 0;
+    const MIN_OFF_DEBOUNCE: Duration = Duration::from_millis(100);
+    const MAX_ADC_ERRS: u32 = 4;
     sink(Event::Log(if last_high {
         "mfg on-car entry: ignition is ALREADY ON - cycle it (OFF, then ON) to arm the knock. Watching A5...".into()
     } else {
@@ -5906,28 +5945,60 @@ fn mfg_enter_oncar(
             br.kline_close().ok();
             return Ok(None);
         }
-        let mv = br.adc_read().unwrap_or(0);
+        let mv = match br.adc_read() {
+            Ok(v) => {
+                adc_errs = 0;
+                v
+            }
+            Err(e) => {
+                adc_errs += 1;
+                if adc_errs >= MAX_ADC_ERRS {
+                    anyhow::bail!(
+                        "Gauge.S A5 ADC read failed {adc_errs} times in a row ({e}) — dongle stalled or disconnected."
+                    );
+                }
+                std::thread::sleep(Duration::from_millis(10));
+                continue;
+            }
+        };
         let high = mv >= threshold_mv;
         if last_log.elapsed() >= Duration::from_secs(2) {
             let hint = if high { "ignition ON - cycle OFF then ON" } else { "waiting for ignition ON" };
             sink(Event::Log(format!("  A5 = {:.1} V ({hint})", a5_volts(mv))));
             last_log = Instant::now();
         }
-        let rising = high && !last_high;
-        last_high = high;
+        if !high {
+            low_since.get_or_insert_with(Instant::now);
+            last_high = false;
+            std::thread::sleep(Duration::from_millis(5));
+            continue;
+        }
+        let rising = !last_high
+            && low_since
+                .map(|t| t.elapsed() >= MIN_OFF_DEBOUNCE)
+                .unwrap_or(false);
+        last_high = true;
+        low_since = None;
         if !rising {
-            continue; // tight poll - the dongle's adc_read is fast and precise
+            std::thread::sleep(Duration::from_millis(5));
+            continue;
         }
         let lead = order[lead_i % order.len()];
         lead_i += 1;
         // Quiet settle FIRST, then stream. The module software-reboots on the KL15 edge and needs ~1 tick +
         // init to bring its diagnostic state up before it will match the knock; knocking during that brings
         // nothing (and the early bytes can wedge its UART), which is why knocking immediately got zero acks.
-        // So wait `lead` ms with the line quiet, THEN stream the knock across the rest of the window so we
-        // don't have to hit one exact instant - the dongle's TX seats the selection on the ack.
+        // So open K-line cleanly here, wait the remainder of `lead` ms with the line quiet, THEN stream the
+        // knock across the rest of the window so we don't have to hit one exact instant.
         sink(Event::Log(format!("  ignition edge sensed (A5); +{lead} ms settle, then streaming the knock.")));
-        if lead > 0 {
-            std::thread::sleep(Duration::from_millis(lead));
+        let t_edge = Instant::now();
+        if br.kline_open_fmt(baud, fmt).is_err() {
+            sink(Event::Log("mfg on-car entry: could not open the K-line on the dongle (CMD_KLINE_OPEN failed). Is the Gauge.S still responding? Try Ping.".into()));
+            return Ok(None);
+        }
+        let rem = lead.saturating_sub(t_edge.elapsed().as_millis() as u64);
+        if rem > 0 {
+            std::thread::sleep(Duration::from_millis(rem));
         }
         let deadline = Instant::now() + Duration::from_millis(200);
         while Instant::now() < deadline {
@@ -5950,6 +6021,7 @@ fn mfg_enter_oncar(
                 let _ = br.kline_reset(); // clear any desync before the next window
             }
         }
+        br.kline_close().ok(); // keep K-line closed again while waiting for the next ignition cycle
         sink(Event::Log(format!("  no acceptance at +{lead} ms; cycle the ignition again (next: +{} ms).", order[lead_i % order.len()])));
     }
 }

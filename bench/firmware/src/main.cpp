@@ -376,6 +376,13 @@ static void kline_knock(uint8_t sel, uint8_t gap_ms, uint8_t sel_reps) {
   }
 }
 static void kline_poll() {
+  if (!kl_up || !Serial2.available()) return;
+#if ARDUINO_USB_CDC_ON_BOOT
+  // Hold off USB-CDC IN writes while host OUT packets are actively arriving (<2 ms since last RX byte)
+  // so Core 1 never invokes tud_cdc_n_write_flush() concurrently with Core 0 handling DWC2 OUT packets.
+  // UART2's 1024 B RX ring safely absorbs K-line bytes during the 2 ms hold (~22 B at 109375 Bd).
+  if ((uint32_t)(micros() - last_usb_rx_us) < 2000) return;
+#endif
   // Cap each EVT_KLINE_RX at 56 bytes (56 + 6 = 62 B <= 64 B TinyUSB bulk packet) so one frame
   // always fits a single USB-CDC TX packet; the host concatenates EVT_KLINE_RX payloads transparently.
   uint8_t p[56]; uint16_t n = 0;

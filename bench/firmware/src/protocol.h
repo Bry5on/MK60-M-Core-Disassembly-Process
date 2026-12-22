@@ -4,7 +4,7 @@
 // Frame: SYNC(0x55) | CMD | LEN(u16 LE) | PAYLOAD | CRC16(LE, CCITT-FALSE over CMD+LEN+PAYLOAD)
 
 #define PROTO_SYNC 0x55
-#define FW_VER     0x001A // 0x001A: 4 ms USB-OUT quiet guard in can_poll() (eliminates TinyUSB Core-0/1 race even unfiltered)
+#define FW_VER     0x001B // 0x001B: 2 ms USB-OUT quiet guard in kline_poll() (eliminates TinyUSB Core-0/1 race on K-line too)
 
 // host -> dongle
 #define CMD_PING        0x01
