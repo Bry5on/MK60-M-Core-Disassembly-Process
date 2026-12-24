@@ -50,6 +50,7 @@ struct AsmExample {
     loop_mode: bool,
     sink: LoopSink,
     args: &'static str,
+    is_custom: bool,
     source: &'static str,
 }
 
@@ -112,6 +113,7 @@ const ASM_EXAMPLES: &[AsmExample] = &[
         loop_mode: false,
         sink: LoopSink::SaveBin,
         args: "",
+        is_custom: false,
         source: include_str!("../../examples/asm/flash_discriminators.asm"),
     },
     AsmExample {
@@ -119,6 +121,7 @@ const ASM_EXAMPLES: &[AsmExample] = &[
         loop_mode: false,
         sink: LoopSink::SaveBin,
         args: "",
+        is_custom: false,
         source: include_str!("../../examples/asm/flash_size_probe.asm"),
     },
     AsmExample {
@@ -126,6 +129,7 @@ const ASM_EXAMPLES: &[AsmExample] = &[
         loop_mode: true,
         sink: LoopSink::SaveBin,
         args: "0x00000000, 0x000000FF",
+        is_custom: false,
         source: include_str!("../../examples/asm/dump_range.asm"),
     },
     AsmExample {
@@ -133,6 +137,7 @@ const ASM_EXAMPLES: &[AsmExample] = &[
         loop_mode: true,
         sink: LoopSink::Sweep,
         args: "0x00EFFA00, 0x00EFFA1E, 0x2, 0x0",
+        is_custom: false,
         source: include_str!("../../examples/asm/sweep.asm"),
     },
     AsmExample {
@@ -140,6 +145,7 @@ const ASM_EXAMPLES: &[AsmExample] = &[
         loop_mode: false,
         sink: LoopSink::SaveBin,
         args: "",
+        is_custom: true,
         source: DEFAULT_EXEC_SCAFFOLD,
     },
 ];
@@ -361,6 +367,7 @@ struct App {
     status_inflight: bool, // a status-poll worker is currently holding the port
     status_at: Instant,    // last status poll
     kwp_bytes: String,
+    exec_example_idx: usize,  // selected preset in ASM_EXAMPLES (multiline editor only shown when is_custom)
     exec_routine: String,     // mfg exec-routine: routine source - M-CORE assembly or raw hex (auto-detected)
     exec_no_mailbox: bool,    // mfg exec: skip mailbox setup (no r5=MBOX, no data buffer, no read-back) - raw exec
     exec_verbose: bool,       // mfg exec (single): log the full per-frame K/L/K/O staging transcript
@@ -441,15 +448,15 @@ impl Default for App {
             status_inflight: false,
             status_at: Instant::now() - Duration::from_secs(10),
             kwp_bytes: "1A 94".into(),
-            // default routine = a mailbox routine scaffold. mfg exec (mailbox setup on) prepends `r5 = MBOX`,
-            // so this runs with r5 = the mailbox: it elevates via the SS4 gate, loads the args, sets up the
-            // STATUS/COUNT outputs, leaves the main logic as a `<Fill me in>` placeholder, then de-elevates.
-            exec_routine: DEFAULT_EXEC_SCAFFOLD.into(),
+            // Default to the first built-in read-only routine so MFG EXEC stays compact and immediately runnable;
+            // choosing "Blank Scaffold (Custom)" reveals the multiline M-CORE ASM / hex editor.
+            exec_example_idx: 0,
+            exec_routine: ASM_EXAMPLES[0].source.into(),
             exec_no_mailbox: false,
             exec_verbose: false,
-            exec_loop: false,
-            exec_loop_sink: LoopSink::SaveBin,
-            exec_args: "0x00000000, 0x000000FF".into(),
+            exec_loop: ASM_EXAMPLES[0].loop_mode,
+            exec_loop_sink: ASM_EXAMPLES[0].sink,
+            exec_args: ASM_EXAMPLES[0].args.into(),
             scan_ms: "3000".into(),
             nvm_restore_base: "0x000".into(),
             fast_dump_can: false,
@@ -2928,10 +2935,35 @@ impl eframe::App for App {
             ui.separator();
             ui.add_space(4.0);
             ui.label(egui::RichText::new("MFG EXEC").weak().small());
+            let selected_example = &ASM_EXAMPLES[self.exec_example_idx];
+            ui.horizontal(|ui| {
+                ui.label("Routine:");
+                ui.add_enabled_ui(mfg_action_ok, |ui| {
+                    egui::ComboBox::from_id_salt("exec_example")
+                        .width(ui.available_width())
+                        .selected_text(selected_example.label)
+                        .show_ui(ui, |ui| {
+                            for (i, ex) in ASM_EXAMPLES.iter().enumerate() {
+                                if ui.selectable_label(self.exec_example_idx == i, ex.label).clicked()
+                                    && i != self.exec_example_idx
+                                {
+                                    self.exec_example_idx = i;
+                                    self.exec_routine = ex.source.to_string();
+                                    self.exec_loop = ex.loop_mode;
+                                    self.exec_loop_sink = ex.sink;
+                                    self.exec_args = ex.args.to_string();
+                                    self.exec_no_mailbox = false;
+                                }
+                            }
+                        })
+                        .response
+                        .on_hover_text("Choose a built-in read-only M-CORE routine from bench/examples/asm/ (auto-sets Loop/Data/Args), or select Blank Scaffold (Custom) to enter custom assembly or hex.");
+                });
+            });
             ui.horizontal(|ui| {
                 ui.add_enabled(mfg_action_ok, egui::Checkbox::new(&mut self.exec_loop, "Loop"))
                     .on_hover_text("Re-exec a self-advancing routine until it flags DONE: the host writes the args once (arg0 = initial cursor, arg1 = end), then loops { exec, drain this pass's data } - the routine owns and advances its own cursor; the host never rewrites it. Loop is a LOOPER, not a dumper: what happens to each pass's data is the Data selector's job. Unchecked = a single exec (one window) that reads the whole mailbox back.");
-                ui.add_enabled(mfg_action_ok, egui::TextEdit::singleline(&mut self.exec_args).desired_width(230.0).font(egui::TextStyle::Monospace))
+                ui.add_enabled(mfg_action_ok, egui::TextEdit::singleline(&mut self.exec_args).desired_width(230.0).font(egui::TextStyle::Monospace).hint_text("Mailbox Args"))
                     .on_hover_text("Mailbox args, comma-separated 0x-hex words -> arg0..arg3 at MBOX+0x00..0x0F, read by the routine from (r5,0)/(r5,4)/(r5,8)/(r5,12). Used in BOTH modes. Single-exec: all four are plain inputs (0-4 words; empty = none). Loop mode: arg0 = initial cursor (the routine advances it in place), arg1 = end address, arg2/arg3 = optional extras (e.g. a step). The data buffer (START/END) is derived in-routine (START = MBOX+0x18), so you never type it. At most 4 words; every arg must be 0xXXXX or the run is refused.");
                 if self.exec_loop {
                     ui.add_enabled_ui(mfg_action_ok, |ui| {
@@ -2950,33 +2982,14 @@ impl eframe::App for App {
                     });
                 }
             });
-            ui.horizontal(|ui| {
+            if ASM_EXAMPLES[self.exec_example_idx].is_custom {
                 ui.label(egui::RichText::new("Routine (M-CORE ASM or Hex Bytes)").small().weak());
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.add_enabled_ui(mfg_action_ok, |ui| {
-                        egui::ComboBox::from_id_salt("exec_example")
-                            .selected_text("Load Example...")
-                            .show_ui(ui, |ui| {
-                                for ex in ASM_EXAMPLES {
-                                    if ui.selectable_label(false, ex.label).clicked() {
-                                        self.exec_routine = ex.source.to_string();
-                                        self.exec_loop = ex.loop_mode;
-                                        self.exec_loop_sink = ex.sink;
-                                        self.exec_args = ex.args.to_string();
-                                        self.exec_no_mailbox = false;
-                                    }
-                                }
-                            })
-                            .response
-                            .on_hover_text("Load a built-in read-only M-CORE routine from bench/examples/asm/ (also sets Loop/Data/Args to match).");
-                    });
-                });
-            });
-            ui.add_enabled(mfg_action_ok, egui::TextEdit::multiline(&mut self.exec_routine)
-                .desired_rows(8)
-                .desired_width(f32::INFINITY)
-                .code_editor())
-                .on_hover_text("M-CORE assembly (newline/';'-separated, '#' = comment) OR raw hex - auto-detected. With mailbox setup (default): the host prepends `r5 = MBOX`, so on entry r5 points at your mailbox - read args (arg0..arg3) from (r5,0..12), derive the data buffer (START = MBOX+0x18), write payload to START, set STATUS=0x55 and COUNT in the header; the host reads it back. With No Mailbox Setup: the code runs verbatim and r5 is not set. Either way keep r0/r2/r15 intact (the 'O' handler checks r2 != 0), use r1/r3-r14 as scratch, end in `jmp r15` (00 CF). Runs ARBITRARY code at the 'O' handler's privilege; the example routine elevates via the SS4 gate. A routine that doesn't return can HANG it (KL30 to recover).");
+                ui.add_enabled(mfg_action_ok, egui::TextEdit::multiline(&mut self.exec_routine)
+                    .desired_rows(8)
+                    .desired_width(f32::INFINITY)
+                    .code_editor())
+                    .on_hover_text("M-CORE assembly (newline/';'-separated, '#' = comment) OR raw hex - auto-detected. With mailbox setup (default): the host prepends `r5 = MBOX`, so on entry r5 points at your mailbox - read args (arg0..arg3) from (r5,0..12), derive the data buffer (START = MBOX+0x18), write payload to START, set STATUS=0x55 and COUNT in the header; the host reads it back. With No Mailbox Setup: the code runs verbatim and r5 is not set. Either way keep r0/r2/r15 intact (the 'O' handler checks r2 != 0), use r1/r3-r14 as scratch, end in `jmp r15` (00 CF). Runs ARBITRARY code at the 'O' handler's privilege; the example routine elevates via the SS4 gate. A routine that doesn't return can HANG it (KL30 to recover).");
+            }
             ui.horizontal(|ui| {
                 ui.add_enabled(mfg_action_ok && !self.exec_loop, egui::Checkbox::new(&mut self.exec_no_mailbox, "No Mailbox Setup"))
                     .on_hover_text("Mailbox setup (default, unchecked): the host discovers this routine's mailbox, passes its address in r5 on entry, fills the derived data-buffer bounds (START/END), runs the routine, then reads the mailbox back - a STATUS/COUNT/PSR header plus COUNT bytes of payload from the data buffer. Check to run the routine RAW: no r5=MBOX, no data buffer, no read-back. Loop mode always sets up the mailbox, so this is ignored there.");
