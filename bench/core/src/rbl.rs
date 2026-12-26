@@ -6822,6 +6822,133 @@ pub fn sbl_uninstall_auto_op(
     Ok(())
 }
 
+/// Read-only CMFR shadow-row dumper (`dump-shadow`, zero flash writes).
+///
+/// Entry behavior:
+/// - Default (`skip_rbl_knock = false`): tries the 9600-baud Layer 2 boot-hook knock first; if no
+///   hook answers, enters OEM mfg mode and either jumps to an unhooked Layer 2 RBL or bootstraps
+///   transient Layer 1 in SRAM (works on 100% stock modules with no bootloader installed too).
+/// - With `--no-rbl` (`skip_rbl_knock = true`): skips the RBL knock and enters OEM mfg mode directly
+///   (saves one ignition cycle on stock or unhooked modules).
+///
+/// Automatically checks `flash_size` (`256 KB` -> 1 CMFR bank: Bank 0; `512 KB` -> 2 CMFR banks:
+/// Bank 0 + Bank 1), reads each bank's shadow row twice back-to-back to verify 512/512 B
+/// consistency, and writes `shadow_bank<N>.bin` into `out_dir`.
+///
+/// Output file format (`shadow_bank0.bin`, and `shadow_bank1.bin` on 512 KB parts — 512 bytes each):
+/// - `0x000..0x0FF` (256 B): CMFR main shadow row (`SIE=1` read at `0x000000` for Bank 0,
+///   `0x040000` for Bank 1; erased bytes read `0xFF`).
+/// - `0x100..0x1FF` (256 B): CMFR parity shadow row (`128 ×` big-endian `u16` from `SIE=1` read at
+///   `0x100000` for Bank 0, `0x140000` for Bank 1; bit 0 is the stored parity bit where `1` = erased
+///   and `0` = programmed).
+/// This matches the exact 512 B format written by automatic backups and consumed by `prog_shadow`.
+#[allow(clippy::too_many_arguments)]
+pub fn sbl_dump_shadow_op(
+    br: &mut Bridge,
+    out_dir: &Path,
+    off_ms: u64,
+    threshold_mv: u16,
+    auto_ign: bool,
+    kline_only: bool,
+    skip_rbl_knock: bool,
+    sink: Sink,
+) -> Result<()> {
+    let knock_nonce = if skip_rbl_knock {
+        sink(Event::Log(
+            "dump-shadow (--no-rbl): skipping RBL knock and entering OEM manufacturing mode directly..."
+                .into(),
+        ));
+        None
+    } else {
+        let n = probe_knock_nonce_auto(br, auto_ign, off_ms, threshold_mv, true, sink)?;
+        if n.is_none() {
+            if ops::cancel_requested() {
+                return Ok(());
+            }
+            log_no_hook_entering_mfg(br, auto_ign, "dump CMFR shadow rows via SRAM SBL", sink);
+        }
+        n
+    };
+
+    let mut sess = if let Some(nonce) = knock_nonce {
+        complete_knock_handshake(br, nonce, 9600, kline_only, sink)?
+    } else {
+        br.can_close().ok();
+        if ops::mfg_enter(br, off_ms, threshold_mv, 40, 4, b'0', 4800, 1, auto_ign, sink)?.is_none() {
+            if !auto_ign && !br.kind().is_cable() {
+                br.relay_set(false).ok();
+                sink(Event::Ign(false));
+            }
+            if ops::cancel_requested() {
+                return Ok(());
+            }
+            anyhow::bail!("dump-shadow: could not enter OEM manufacturing mode.");
+        }
+        std::thread::sleep(Duration::from_millis(200));
+        let flash_size = ops::detect_flash_top(br, "dump-shadow auto-size", sink);
+        ensure!(
+            flash_size == 262_144 || flash_size == 524_288,
+            "dump-shadow: unsupported flash size {} KB (expected 256 KB or 512 KB CMFR module)",
+            flash_size / 1024
+        );
+        if has_rbl3_on_live_mfg(br, flash_size) {
+            jump_to_rbl_on_live_mfg(br, flash_size, kline_only, sink)?
+        } else {
+            sink(Event::Log(
+                "dump-shadow: no Recovery Bootloader installed — launching transient Layer 1 in SRAM (read-only, zero flash writes)...".into(),
+            ));
+            SblSession::connect_transient_on_live_mfg(br, flash_size, kline_only, sink)?
+        }
+    };
+
+    let num_banks = (sess.flash_size >> 18).max(1) as u8;
+    sess.log(format!(
+        "dump-shadow: detected {} KB flash -> {num_banks} CMFR bank(s) ({}). Reading each 512 B shadow row x 2...",
+        sess.flash_size / 1024,
+        if num_banks > 1 { "Bank 0 + Bank 1" } else { "Bank 0" }
+    ));
+
+    fs::create_dir_all(out_dir)
+        .with_context(|| format!("create output directory {}", out_dir.display()))?;
+
+    for bank in 0..num_banks {
+        let sh_a = sess.read_shadow(bank)?;
+        let sh_b = sess.read_shadow(bank)?;
+        ensure!(
+            sh_a == sh_b,
+            "dump-shadow FAIL: Bank {bank} shadow row inconsistent across back-to-back READ_SHADOW!"
+        );
+        let out_path = out_dir.join(format!("shadow_bank{bank}.bin"));
+        fs::write(&out_path, &sh_a)
+            .with_context(|| format!("write {}", out_path.display()))?;
+
+        let non_ff_main = sh_a[..256].iter().filter(|&&b| b != 0xFF).count();
+        let non_erased_par = sh_a[256..512]
+            .chunks_exact(2)
+            .filter(|c| (u16::from_be_bytes([c[0], c[1]]) & 1) == 0)
+            .count();
+        sess.log(format!(
+            "  Shadow Bank {bank}: 512/512 B verified -> {} (sha256={}, main_programmed={non_ff_main}/256 B, parity_0={non_erased_par}/128 hw)",
+            out_path.display(),
+            sha256_hex(&sh_a)
+        ));
+        for row in 0..16usize {
+            let off = row * 16;
+            let chunk = &sh_a[off..off + 16];
+            if chunk.iter().any(|&b| b != 0xFF) {
+                sess.log(format!("    main +0x{off:02X}: {}", ops::hexs(chunk)));
+            }
+        }
+    }
+
+    sess.log(format!(
+        "dump-shadow COMPLETE: saved {num_banks} shadow row file(s) to {} (zero flash writes).",
+        out_dir.display()
+    ));
+    sess.close();
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

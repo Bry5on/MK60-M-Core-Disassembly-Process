@@ -456,6 +456,31 @@ enum Cmd {
         #[arg(long, default_value_t = 10000)]
         threshold_mv: u16,
     },
+    /// Read-only dump of all CMFR shadow rows (Bank 0 on 256 KB; Bank 0 + Bank 1 on 512 KB).
+    ///
+    /// Works on hooked RBL, unhooked RBL, and 100% stock modules via transient Layer 1 SRAM SBL
+    /// (zero flash writes). Reads each bank twice to verify 512/512 B consistency and writes
+    /// `shadow_bank0.bin` (plus `shadow_bank1.bin` on 512 KB parts).
+    ///
+    /// File format (512 bytes per bank):
+    ///   0x000..0x0FF (256 B): CMFR main shadow row (SIE=1 @ bank base 0x000000 / 0x040000)
+    ///   0x100..0x1FF (256 B): CMFR parity shadow row (128 x BE u16 @ bank base | 0x100000; bit 0 = parity, 1=erased, 0=programmed)
+    #[command(name = "dump-shadow")]
+    DumpShadow {
+        /// Output directory for shadow_bank{0,1}.bin (defaults to current working directory).
+        #[arg(long, default_value = ".")]
+        out_dir: String,
+        /// Skip the 9600-baud RBL knock and enter OEM manufacturing mode directly (saves one ignition cycle on stock or unhooked modules).
+        #[arg(long)]
+        no_rbl: bool,
+        /// Use fast 500 kbps CAN (Gauge.S only); defaults to off (stepped-up K-line).
+        #[arg(long)]
+        can: bool,
+        #[arg(long, default_value_t = 500)]
+        off_ms: u64,
+        #[arg(long, default_value_t = 10000)]
+        threshold_mv: u16,
+    },
     /// Offline: verify and fix MK60 MISR-32 check words in a .bin image (no hardware needed).
     #[command(name = "fix-checksum")]
     FixChecksum {
@@ -967,6 +992,18 @@ fn main() -> Result<()> {
                 threshold_mv,
                 ext_edge,
                 kline_only,
+                &mut log,
+            )?;
+        }
+        Cmd::DumpShadow { out_dir, no_rbl, can, off_ms, threshold_mv } => {
+            rbl::sbl_dump_shadow_op(
+                &mut br,
+                std::path::Path::new(&out_dir),
+                off_ms,
+                threshold_mv,
+                ext_edge,
+                !can,
+                no_rbl,
                 &mut log,
             )?;
         }
