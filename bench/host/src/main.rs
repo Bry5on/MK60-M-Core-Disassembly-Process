@@ -458,7 +458,7 @@ enum Cmd {
     },
     /// Read-only dump of all CMFR shadow rows (Bank 0 on 256 KB; Bank 0 + Bank 1 on 512 KB).
     ///
-    /// Works on hooked RBL, unhooked RBL, and 100% stock modules via transient Layer 1 SRAM SBL
+    /// Works on hooked RBL, unhooked RBL, and 100% stock modules via transient SRAM SBL
     /// (zero flash writes). Reads each bank twice to verify 512/512 B consistency and writes
     /// `shadow_bank0.bin` (plus `shadow_bank1.bin` on 512 KB parts).
     ///

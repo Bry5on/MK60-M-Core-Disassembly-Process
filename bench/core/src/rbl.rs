@@ -6827,7 +6827,7 @@ pub fn sbl_uninstall_auto_op(
 /// Entry behavior:
 /// - Default (`skip_rbl_knock = false`): tries the 9600-baud Layer 2 boot-hook knock first; if no
 ///   hook answers, enters OEM mfg mode and either jumps to an unhooked Layer 2 RBL or bootstraps
-///   transient Layer 1 in SRAM (works on 100% stock modules with no bootloader installed too).
+///   the transient SRAM SBL (works on 100% stock modules with no bootloader installed too).
 /// - With `--no-rbl` (`skip_rbl_knock = true`): skips the RBL knock and enters OEM mfg mode directly
 ///   (saves one ignition cycle on stock or unhooked modules).
 ///
@@ -6895,7 +6895,7 @@ pub fn sbl_dump_shadow_op(
             jump_to_rbl_on_live_mfg(br, flash_size, kline_only, sink)?
         } else {
             sink(Event::Log(
-                "dump-shadow: no Recovery Bootloader installed — launching transient Layer 1 in SRAM (read-only, zero flash writes)...".into(),
+                "dump-shadow: no Recovery Bootloader installed — launching transient SRAM SBL (read-only, zero flash writes)...".into(),
             ));
             SblSession::connect_transient_on_live_mfg(br, flash_size, kline_only, sink)?
         }

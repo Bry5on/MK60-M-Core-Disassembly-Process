@@ -98,6 +98,7 @@ K+DCAN), `--on-car` (Gauge.S watches A5 for manual key-on instead of toggling re
 ```bash
 # Dumping & flashing (same code paths as the GUI)
 e46-mk60-tool dump-binary --out mk60.bin                  # Layer 2-first dump (K-line; add --can on Gauge.S)
+e46-mk60-tool dump-shadow [--out-dir dir] [--no-rbl]      # Read-only dump of all CMFR shadow rows (Bank 0 / Bank 1)
 e46-mk60-tool sbl-install-auto                            # Install / update Recovery Bootloader (with backup + hook prompt)
 e46-mk60-tool sbl-boot                                    # Boot into Recovery Bootloader & print status
 e46-mk60-tool sbl-self-test [--can]                       # Read-only 4-part + 32 KB LOAD_BUF stress test (0 flash writes)
