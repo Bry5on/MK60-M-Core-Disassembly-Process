@@ -232,7 +232,7 @@ address,kind,old_name,new_name,confidence,source,basis
 0003BDE4,function,FUN_0003bde4,can_hw_mailbox_status,[I],818.3 listing (CAN layer / vehicle model),reads mailbox +0x81 command/status and controller word +0x20
 0003BA58,function,FUN_0003ba58,can_hw_mailbox_irq_mask,[I],818.3 listing (CAN layer / vehicle model),sets or clears a mailbox bit in the enable/mask words at base+0x0E and +0x22
 0003BBAC,function,FUN_0003bbac,can_hw_mailbox_abort,[I],818.3 listing (CAN layer / vehicle model),writes command nibble 0xC0 to mailbox +0x81
-0001C064,function,FUN_0001c064,can_veh_net_task,[C],818.3 listing (CAN layer / vehicle model),"10 ms vehicle-bus state machine: bus-off >29 posts 0xA0002, calls RX poll setup 0x1C4CC, clears status 0x1C8AE"
+0001C064,function,FUN_0001c064,can_veh_net_task,[C],818.3 listing (CAN layer / vehicle model),"7 ms vehicle-bus state machine: bus-off >29 posts 0xA0002, calls RX poll setup 0x1C4CC, clears status 0x1C8AE"
 0001C1D8,function,FUN_0001c1d8,can_veh_timeout_and_txcount,[C],818.3 listing (CAN layer / vehicle model),counts down can_rx_timeout_ctr[0..8] and runs type-4/0x44 handlers; increments can_tx_period_ctr
 0001C2E4,function,FUN_0001c2e4,can_veh_tx_scheduler,[C],818.3 listing (CAN layer / vehicle model),"walks the 3 TX records; when the period counter reaches record byte 6, packs via 0x1C40A and sends via 0x1568C"
 0001C40A,function,FUN_0001c40a,can_veh_tx_pack_signal,[C],818.3 listing (CAN layer / vehicle model),"signal types 0 getter, 1 RAM word, 2 call with frame buffer, 3 constant, 4 reload RX timeout; inserts via 0x1C684"
@@ -349,7 +349,7 @@ address,kind,old_name,new_name,confidence,source,basis
 00400EC4,label,,tcs_slip_term_ref,[?],818.3 listing (DSC Active / AYC activation),subtracted from tcs_slip_term_max in dsc_active_153_flag_update
 00400EE4,label,,tcs_phase_ticks,[?],818.3 listing (DSC Active / AYC activation),byte counter; < 13 allows TCS-branch set at 3/4 threshold
 00400508,label,,alt_brake_hold_flags,[?],818.3 listing (DSC Active / AYC activation),bit0 set with 0x400932 bit0 by yaw_ctrl_alt_brake_hold
-0003D15C,label,,cal_ayc_os_release_ticks,[C],818.3 listing (DSC Active / AYC activation),25: OS release when ayc_os_onoff_counter < -25 -> 26 ticks = 0.26 s at 10 ms
+0003D15C,label,,cal_ayc_os_release_ticks,[C],818.3 listing (DSC Active / AYC activation),25: OS release when ayc_os_onoff_counter < -25 -> 26 ticks = 0.182 s at 7 ms
 0003D160,label,,cal_ayc_os_entry_ticks_short,[C],818.3 listing (DSC Active / AYC activation),"5 ticks (when |0x400954|>=4571, already active, or 0x400F60 bit0)"
 0003D16A,label,,cal_ayc_os_entry_ticks_long,[C],818.3 listing (DSC Active / AYC activation),35 ticks normal fresh entry
 0003D16C,label,,cal_ayc_os_entry_ticks_steer,[C],818.3 listing (DSC Active / AYC activation),17 ticks when 0x400938 large with same sign as 0x400934

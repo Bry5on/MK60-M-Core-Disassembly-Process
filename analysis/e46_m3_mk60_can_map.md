@@ -12,21 +12,21 @@ Addresses below are 818.3 unless a ZCP twin is named. Confidence: **[C]** confir
 
 | Bus | Controller base | Role | Frames |
 |---|---|---|---|
-| Vehicle (powertrain / chassis) | `0xFFFC80` **[C]** | 3 TX + 9 RX | TX `0x153`, `0x1F0`, `0x1F3` every 10 ms. RX `0x316`, `0x329`, `0x1F5`, `0x43F`, `0x43D`, `0x235`, `0x615`, `0x613`, `0x610`. **No `0x545`** in this image. |
+| Vehicle (powertrain / chassis) | `0xFFFC80` **[C]** | 3 TX + 9 RX | TX `0x153`, `0x1F0`, `0x1F3` every 7 ms (~143 Hz). RX `0x316`, `0x329`, `0x1F5`, `0x43F`, `0x43D`, `0x235`, `0x615`, `0x613`, `0x610`. **No `0x545`** in this image. |
 | Sensor (private) | `0x7FFC80` **[C]** | 1 TX + 3 RX | TX `0x002` (2-byte wake / sync, flags `0x88`). RX `0x130`, `0x131`, `0x132` from the yaw / ay cluster, timeout 14 ticks. |
 
 The vehicle controller is a Motorola TouCAN (MCR / ESTAT / IMASK / IFLAG, and TIMER at base+`0x0A` read after a mailbox access to unlock the buffer), not a generic FlexCAN block. Its register block is `0xFFFC80`..`0xFFFCA7` and its 16 mailboxes are `0xFFFD00`..`0xFFFDFF` **[C]** (`e46_mk60_clock_touscan_nvm.md` §1).
 
 The sensor instance is programmed from its own header (`0x3F7CD`) and its own sample point (71.4 %, vehicle bus 64.3 %; see bit timing below). `can_controller_init` (`0x158B4`) takes a bus index and selects the base, with a per-bus state byte at `0x401134` / `0x401136`. Live hardware bringup later confirmed `0x7FFC80` is a true independent **TouCAN B** controller (sensor bus on dual-CAN E46, primary bus on single-CAN R50 `862.3`; see `docs/mk60-bootloader-design.md`) **[C]**.
 
-The 10 ms body runs the vehicle-bus task and a separate sensor-bus task. A tick is that 10 ms body **[C]** as the design assumption used everywhere in this map; the hardware timer was not re-traced for this note.
+The 7 ms body runs the vehicle-bus task and a separate sensor-bus task. A tick is that 7.000 ms body **[C]** (28 MHz / 112 GPT prescaler = 4.000 µs/tick; the 8-phase GPT ISR sums to 1,750 ticks = 7.000 ms, 142.86 Hz).
 
 Message records are 12 bytes:
 
 - bytes 0..3 identifier (big-endian)
 - byte 4 DLC
 - byte 5 flags (`0x08` = TX; `0x01` / `0x02` / `0x06` / `0x88` also occur and are only partly decoded **[I]**)
-- byte 6 TX period in 10 ms ticks
+- byte 6 TX period in 7 ms ticks
 - byte 7 RX timeout in ticks
 - bytes 8..9 not decoded **[?]**
 - byte 10 signal count, byte 11 first list index
@@ -56,7 +56,7 @@ Acceptance / enable bits are in controller words at **base+`0x0E`** and **base+`
 
 `can_hw_mailbox_ram_test` (`0x3B9C0`) walks each mailbox data window with `0xAA` then `0x55`. Failure becomes fault **0xA0001** (bus 1) or **0xA0100** (bus 2) in `can_controller_init`.
 
-**Interrupts vs poll.** `isr_can_vec40` (`0x15B10`) **[C]** is the vehicle-bus TouCAN ISR. It reads IMASK `0xFFFCA2` (+`0x22`), IFLAG `0xFFFCA4` (+`0x24`; the IFLAG role is **[I]**) and the +`0x0E` word `0xFFFC8E`, clears serviced flag bits by read-AND-writeback, and updates RAM `0x401138` (`e46_m3_mk60_818_3_vector_isr_map.md` §5). It does not run the packer or the unpacker. The 10 ms tasks remain the protocol pump: they poll mailbox status through `can_mailbox_xfer` / `can_hw_status_decode` (`0x3BAE0` reads **base+`0x20`** / ESTAT, including bus-off). `0xFFFA1x` and `0xFFFB20` are QSPI (status and TX RAM), not CAN. Which interrupt-controller source enables vector 40 is still open.
+**Interrupts vs poll.** `isr_can_vec40` (`0x15B10`) **[C]** is the vehicle-bus TouCAN ISR. It reads IMASK `0xFFFCA2` (+`0x22`), IFLAG `0xFFFCA4` (+`0x24`; the IFLAG role is **[I]**) and the +`0x0E` word `0xFFFC8E`, clears serviced flag bits by read-AND-writeback, and updates RAM `0x401138` (`e46_m3_mk60_818_3_vector_isr_map.md` §5). It does not run the packer or the unpacker. The 7 ms tasks remain the protocol pump: they poll mailbox status through `can_mailbox_xfer` / `can_hw_status_decode` (`0x3BAE0` reads **base+`0x20`** / ESTAT, including bus-off). `0xFFFA1x` and `0xFFFB20` are QSPI (status and TX RAM), not CAN. Which interrupt-controller source enables vector 40 is still open.
 
 TX path: scheduler `0x1C2E4` → packer `0x1C40A` → `0x1568C` / `can_hw_tx_write` (`0x3B878`). RX path: poll `0x1C4CC` → `can_mailbox_xfer` + `can_hw_rx_read` (`0x3B8C8`) → unpacker `0x1C594` → setter.
 
@@ -77,7 +77,7 @@ TX path: scheduler `0x1C2E4` → packer `0x1C40A` → `0x1568C` / `can_hw_tx_wri
 
 ## Vehicle-bus TX
 
-All three frames are DLC 8, period 1 tick (10 ms), flags `0x08`.
+All three frames are DLC 8, period 1 tick (7 ms, ~143 Hz), flags `0x08`.
 
 ### 0x153 — DSC status / torque request (21 signals)
 
@@ -86,7 +86,7 @@ All three frames are DLC 8, period 1 tick (10 ms), flags `0x08`.
 | 0.0 | 1 | `0x1D994` | `can_153_torque_flags` `0x400788` bit 0 — positive torque request **[C]** |
 | 0.1 | 1 | `0x1D9BA` | `0x400788` bit 1 — negative / drag request **[C]** |
 | 0.2 | 1 | `0x1D884` | `can_mdm_status_gate` `0x400EB4` bit 6 and `tcs_status_eb6` bits 4..5 clear **[C]** |
-| 0.3 | 1 | `0x1DA10` `can_153_get_dsc_active` | `0x400EB5` bit 2, whose only writer is `dsc_active_153_flag_update` (`0x383A8`). Outside TCS it is `(dsc_active_flags 0x400932 & 3) != 0` **[C]**, meaning an AYC yaw controller (OS or US) or the torque-path flag is active. During TCS (`0x400EB6` bit 0) it is a self-latched TCS flag. This is a controller state, not valve activity. It stays on through hysteresis (hold bar = 0.5 × entry bar) plus a 26-tick (0.26 s) release counter; see `e46_m3_mk60_dsc_active_dwell.md` **[C]** |
+| 0.3 | 1 | `0x1DA10` `can_153_get_dsc_active` | `0x400EB5` bit 2, whose only writer is `dsc_active_153_flag_update` (`0x383A8`). Outside TCS it is `(dsc_active_flags 0x400932 & 3) != 0` **[C]**, meaning an AYC yaw controller (OS or US) or the torque-path flag is active. During TCS (`0x400EB6` bit 0) it is a self-latched TCS flag. This is a controller state, not valve activity. It stays on through hysteresis (hold bar = 0.5 × entry bar) plus a 26-tick (0.182 s) release counter; see `e46_m3_mk60_dsc_active_dwell.md` **[C]** |
 | 0.4 | 1 | `0x1D498` | `0x40092C` bit 0. Likely the brake-light switch **[I]** |
 | 0.5 | 1 | `0x1D4DE` | lamp arbiter **[I]** (the decompiler lost the id) |
 | 0.6 | 1 | `0x1D4B0` | lamp arbiter **[I]** |
@@ -128,9 +128,9 @@ Spare capacity: byte 2 and byte 6 are unused, plus scattered bits (the 818.3 lis
 
 ## Vehicle-bus RX
 
-Timeouts are in 10 ms ticks. There is **no `0x545`** record.
+Timeouts are in 7 ms ticks. There is **no `0x545`** record.
 
-### 0x316 — DME, DLC 8, timeout 71 (710 ms), 8 signals, flags `0x02`
+### 0x316 — DME, DLC 8, timeout 71 (497 ms), 8 signals, flags `0x02`
 
 | Byte.bit | Width | Setter | 818.3 effect |
 |---|---|---|---|
@@ -155,7 +155,7 @@ Timeouts are in 10 ms ticks. There is **no `0x545`** record.
 
 The module does **not** unpack `0x329` byte 1 (coolant), byte 2 (ambient pressure) or byte 6 (a public brake bit). Those may still appear in a vehicle-bus log; they are not DSC inputs.
 
-### 0x1F5 — steering-angle sensor, DLC 8, timeout 14 (140 ms), flags `0x00`
+### 0x1F5 — steering-angle sensor, DLC 8, timeout 14 (98 ms), flags `0x00`
 
 | Byte.bit | Width | Setter | Effect |
 |---|---|---|---|
@@ -180,9 +180,9 @@ Same gear / bit 3 when `trans_type` is 6; otherwise `0x1D212` posts **0xC0002**.
 
 Only with variant `0x36`: byte 0 bits 4..5, setter `0x1D012`, timer `0x40078F`.
 
-### 0x615 — instrument cluster (ICL3), DLC 8, timeout 142 (1.42 s)
+### 0x615 — instrument cluster (ICL3), DLC 8, timeout 142 (994 ms)
 
-The receive record’s period field is 28 (280 ms). That is the table’s TX-period slot and is not necessarily the expected RX period. Public E46 CAN documentation names this frame **ICL3**, sent by the **instrument cluster** (Kombi / IKE, not IHKA) at **200 ms**. Byte 1 bit 1 is **LV_TOW** (trailer operation mode). Byte 1 bit 2 is interior night lighting.
+The receive record’s period field is 28 (196 ms). That is the table’s TX-period slot and matches the public **200 ms** period of **ICL3**, sent by the **instrument cluster** (Kombi / IKE, not IHKA). Byte 1 bit 1 is **LV_TOW** (trailer operation mode). Byte 1 bit 2 is interior night lighting.
 
 This image unpacks **only byte 1 bit 1**. `can_rx_615_mdm_bit` (`0x1D470`) calls `coding_feature_get(3)` (`0x3B158`). Only if that returns 1 — `coding_feature3_bit` (`0x3B57C`), bit 9 of the halfword at `0x401016+0x14` (`coding_word_plus14` `0x40102A`) — does it write the extracted bit into `can_615_mdm_input` (`0x400726`) bit 0 and clear bit 7 of `can_615_timeout_flag` (`0x400729`). If feature 3 is not set, the CAN bit is ignored.
 
@@ -204,7 +204,7 @@ The catalog names `can_rx_615_mdm_bit` / `can_615_mdm_input` predate this trace;
 
 Bytes 0..1 → `0x400794` unless `0xFFFF` (invalid bit 7 of `0x40079D`). Timeout `0x1DD9E` posts **0xB0004**.
 
-### 0x610 — identity / IKE, DLC 8, flags `0x01`, timeout 28 (280 ms)
+### 0x610 — identity / IKE, DLC 8, flags `0x01`, timeout 28 (196 ms)
 
 Whole-frame setter `can_rx_610_ident` (`0x1D3D6`, type 2): the first frame after power-up is latched into `0x400798`… (five bytes, first compared on its high nibble only). Later frames that differ set a flag in `0x40079D`. The latch is primed at init from EEPROM block 6, so this is an identity check against a stored value **[C]**. Timeout `0x1DD64` re-arms the mailbox up to five times, then posts **0xB0004** and **0xB0002**.
 
@@ -269,7 +269,7 @@ Layouts, identifiers, periods, timeouts and the (field−1) bit-timing recipe ma
 ## Open questions
 
 - Message-record bytes 8..9, and flag bits other than `0x08`.
-- Which interrupt-controller source enables vector 40. `isr_can_vec40` is the vehicle TouCAN ISR; pack and unpack stay on the 10 ms poll.
+- Which interrupt-controller source enables vector 40. `isr_can_vec40` is the vehicle TouCAN ISR; pack and unpack stay on the 7 ms poll.
 - Which RX frames own the `0xA0010` slots (`fault_a0010_set_748` / `fault_a0010_latch_748`) and the extra `0xA0008` thunk `fault_report_thunk_1dd14`. The `0x316` / `0x329` posters of `0xA0008` are already named.
 - Physical meaning of `0x153` status bits 0.5..0.7, 7.2, 7.4, 7.6, 7.7, and of `0x40092C` bit 0 as brake (still **[I]**).
 - 0.044 vs 0.04375 deg/count on `0x1F5`; the `0x1F3` longitudinal LSB remains **[I]**.

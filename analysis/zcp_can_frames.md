@@ -2,13 +2,13 @@
 
 2026-11-17
 
-The E46 MK60 speaks on two CAN controllers through one table-driven layer: on the vehicle bus (controller registers at 0xFFFC80) it transmits three frames, 0x153, 0x1F0 and 0x1F3, every tick of the 10 ms task and receives nine, 0x316, 0x329, 0x1F5, 0x43F, 0x43D, 0x235, 0x615, 0x613 and 0x610; on a second controller (0x7FFC80) it runs a private sensor bus on which it sends one two-byte frame 0x002 and receives 0x130, 0x131 and 0x132 from the yaw-rate and lateral-acceleration sensor cluster. Every frame is described by a 12-byte message record, a list of 4-byte signal placements, and an 8-byte signal entry per signal that names a getter routine (transmit), a setter routine or a RAM word (receive). The tables are byte for byte the same in the ZCP and the non-M images, 0x270 apart in the data section, and the getters and setters of the status frame are the same procedures; what the frames carry therefore does not distinguish the two cars. This document lists each frame, each signal's position and the routine or variable behind it, the receive timeouts and the faults they raise. Projects: `projects/817.3_e46_m3_zcp_mk60` (ZCP, the addresses given first) and `projects/820.3_E46_non_m_mk60` (non-M, in brackets); both read-only.
+The E46 MK60 speaks on two CAN controllers through one table-driven layer: on the vehicle bus (controller registers at 0xFFFC80) it transmits three frames, 0x153, 0x1F0 and 0x1F3, every tick of the 7 ms task (~143 Hz) and receives nine, 0x316, 0x329, 0x1F5, 0x43F, 0x43D, 0x235, 0x615, 0x613 and 0x610; on a second controller (0x7FFC80) it runs a private sensor bus on which it sends one two-byte frame 0x002 and receives 0x130, 0x131 and 0x132 from the yaw-rate and lateral-acceleration sensor cluster. Every frame is described by a 12-byte message record, a list of 4-byte signal placements, and an 8-byte signal entry per signal that names a getter routine (transmit), a setter routine or a RAM word (receive). The tables are byte for byte the same in the ZCP and the non-M images, 0x270 apart in the data section, and the getters and setters of the status frame are the same procedures; what the frames carry therefore does not distinguish the two cars. This document lists each frame, each signal's position and the routine or variable behind it, the receive timeouts and the faults they raise. Projects: `projects/817.3_e46_m3_zcp_mk60` (ZCP, the addresses given first) and `projects/820.3_E46_non_m_mk60` (non-M, in brackets); both read-only.
 
 ## The layer
 
 | Element | ZCP | Non-M | What it is |
 |---|---|---|---|
-| CAN task | 0x1C16C, called from the 10 ms body 0x18116 (and its test-mode twin 0x1819E) | 0x1BF54, from 0x17F42 | runs the receive-timeout and transmit scheduler every tick |
+| CAN task | 0x1C16C, called from the 7 ms body 0x18116 (and its test-mode twin 0x1819E) | 0x1BF54, from 0x17F42 | runs the receive-timeout and transmit scheduler every tick |
 | Network state byte | 0x400751 (bits 0..2 state, bit 3 re-init, bit 4 bus up, bit 6 transmit inhibit, bit 7 fault) | not re-read | state 0 brings the controller up through 0x159E4, 1 is running (transmit 0x1C470, receive 0x1C658), 2 is quiet, 7 counts bus-off recoveries in 0x400779 (0x1C874) |
 | Bus state poll | 0x1C1F0, through 0x156C4 reading the controller status word (0x3BF9C) | 0x1BFD8 | raises fault 0xA0002 when the bus-off counter passes 29 |
 | Transmit scheduler | 0x1C470 over message records 0..2; timeout countdown 0x1C364 | 0x1C24C; 0x1C140 | sends a record when its counter 0x400769[i] reaches record byte 6 (1 for all three), i.e. every tick; the counters stop while bit 6 of 0x400751 is set |
@@ -21,7 +21,7 @@ The E46 MK60 speaks on two CAN controllers through one table-driven layer: on th
 | Signal table | 0x3E3C0, 8 bytes × 65 | 0x3DED4 | byte 0 type, byte 1 timeout reload (slots 0..8), word at +4 getter, setter or RAM address |
 | KWP input/output control | 0x31306 (is output n forced?), 0x31370 (forced value), flags 0x401230/0x401232, values 0x40122C.. | 0x30492, 0x304FC | a tester can force the reported value of output ids 0..12; the getters marked *IO n* below honour it |
 
-Ticks are the 10 ms task period, taken from the existing documents; the three transmit frames go out every tick and the receive timeouts are 0x47 = 71 ticks (710 ms) for the engine and gearbox frames, 14 (140 ms) for the steering angle, 0x8E = 142 (1.4 s) for 0x615/0x613 and 28 (280 ms) for 0x610.
+Ticks are the 7.000 ms task period (28 MHz / 112 GPT prescaler = 4.000 µs/tick, 8-phase ISR summing to 1,750 ticks = 7.000 ms, 142.86 Hz); the three transmit frames go out every tick and the receive timeouts are 0x47 = 71 ticks (497 ms) for the engine and gearbox frames, 14 (98 ms) for the steering angle, 0x8E = 142 (994 ms) for 0x615/0x613 and 28 (196 ms) for 0x610.
 
 ## Transmitted frames on the vehicle bus
 
@@ -138,7 +138,7 @@ The identifiers are consistent with the publicly documented E46 powertrain-bus a
 
 ## The sensor bus
 
-The second controller instance is driven by 0x34A28 (non-M 0x33BC4, both called from the 10 ms body), with its own state byte 0x400EBA, bus-off counter 0x400EBC (fault 0xA0200 past 14), scheduler 0x34CD4 (one transmit record), receive poll 0x34EAE (records 1..3), timeout slots 0x34B84 and tables at 0x3FE11 (records), 0x3FE41 (lists) and 0x3FED0 (signals); non-M 0x3F671, 0x3F6A1, 0x3F730. The ported name `cluster_sensor_get` 0x35078 (0x34214), identical to the E9x M3's by signature, reads the six words this bus delivers, which places it: this is the DSC sensor cluster, the yaw-rate and lateral-acceleration unit, on a private bus.
+The second controller instance is driven by 0x34A28 (non-M 0x33BC4, both called from the 7 ms body), with its own state byte 0x400EBA, bus-off counter 0x400EBC (fault 0xA0200 past 14), scheduler 0x34CD4 (one transmit record), receive poll 0x34EAE (records 1..3), timeout slots 0x34B84 and tables at 0x3FE11 (records), 0x3FE41 (lists) and 0x3FED0 (signals); non-M 0x3F671, 0x3F6A1, 0x3F730. The ported name `cluster_sensor_get` 0x35078 (0x34214), identical to the E9x M3's by signature, reads the six words this bus delivers, which places it: this is the DSC sensor cluster, the yaw-rate and lateral-acceleration unit, on a private bus.
 
 | Id | DLC | Direction | Content |
 |---|---|---|---|
@@ -168,7 +168,7 @@ The fault word is (latch index << 16) | bit, posted through 0x32F94 into the lat
 
 ## Non-M comparison
 
-The twelve vehicle-bus message records, the sensor-bus records, lists and signal table, and the 0x153 signal list are byte for byte identical between the two images (verified by decoding both); the getters and setters are the same routines at addresses shifted by the image's layout, and the ones checked (0x1DDE0/0x1DB2E, the sensor setters) decompile the same. The 0x1F0, 0x1F3 and receive lists were decoded for the ZCP and their non-M routine addresses taken from the non-M signal table at the same indices, not re-read; the non-M task, scheduler and control-function addresses come from the non-M 10 ms body's call list and the pool words that name the non-M tables; the CAN control function 0x1CA78 (non-M 0x1C854) is one of the restructured functions of the ZCP, so the torque-request arithmetic may differ in detail between the builds.
+The twelve vehicle-bus message records, the sensor-bus records, lists and signal table, and the 0x153 signal list are byte for byte identical between the two images (verified by decoding both); the getters and setters are the same routines at addresses shifted by the image's layout, and the ones checked (0x1DDE0/0x1DB2E, the sensor setters) decompile the same. The 0x1F0, 0x1F3 and receive lists were decoded for the ZCP and their non-M routine addresses taken from the non-M signal table at the same indices, not re-read; the non-M task, scheduler and control-function addresses come from the non-M 7 ms body's call list and the pool words that name the non-M tables; the CAN control function 0x1CA78 (non-M 0x1C854) is one of the restructured functions of the ZCP, so the torque-request arithmetic may differ in detail between the builds.
 
 ## What is not pinned
 
@@ -176,7 +176,6 @@ The twelve vehicle-bus message records, the sensor-bus records, lists and signal
 - The physical meaning and units of the 0x1F3 words 0x4009A0, 0x40096A, 0x40098E and of the six sensor-cluster words; the speed scaling of 0x1F0 and 0x153 (× 4 / 25 of the wheel-block speed) in km/h.
 - *(Resolved Dec 2026: `0x7FFC80` is a true independent **TouCAN B** controller — sensor bus on E46, primary bus on single-CAN R50 `862.3`; see `docs/mk60-bootloader-design.md`.)*
 - The meaning of 0x400EE4..0x400EE7, 0x400954, 0x400959, 0x40095A and the other control-state bits reported in 0x153 byte 0 and 7; they are reported as found.
-- The tick period (10 ms assumed) and so the absolute timeouts.
 
 ## Method and provenance
 

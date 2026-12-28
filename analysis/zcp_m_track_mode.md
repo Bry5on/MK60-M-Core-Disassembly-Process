@@ -38,7 +38,7 @@ Modes 5, 6 and 7 appear in the predicates but in no transition table and no writ
 
 ## The state machine and its tables
 
-The per-channel state machine (ZCP 0x21AF2, non-M 0x2174E, *proposed* `driver_mode_button_sm`) is run once per tick of the control dispatcher (ZCP 0x210F8, non-M 0x20D58, called from the 10 ms body 0x18116 / 0x17F42), for every enabled channel. It first reads the channel's button through a per-channel reader (ZCP 0x21D8C, non-M 0x219DC) that returns 1 pressed, 0 released, or −1 when the input block is invalid; a −1 forces the channel's state to its stored mode byte. Then it runs the states:
+The per-channel state machine (ZCP 0x21AF2, non-M 0x2174E, *proposed* `driver_mode_button_sm`) is run once per tick of the control dispatcher (ZCP 0x210F8, non-M 0x20D58, called from the 7 ms body 0x18116 / 0x17F42), for every enabled channel. It first reads the channel's button through a per-channel reader (ZCP 0x21D8C, non-M 0x219DC) that returns 1 pressed, 0 released, or −1 when the input block is invalid; a −1 forces the channel's state to its stored mode byte. Then it runs the states:
 
 | State | Meaning | Transition |
 |---|---|---|
@@ -51,7 +51,7 @@ The per-channel state machine (ZCP 0x21AF2, non-M 0x2174E, *proposed* `driver_mo
 | 6 | timed state after a long hold | stuck-button monitor, then table (rows at 499/500 ticks) |
 | 7 | re-entry | pressed → 4, released → 2, both restoring the saved counter |
 
-A table row is 32 bytes: channel, required state (8 = any), next state, required mode (15 = any), new mode (15 = keep), required sub (3 = any), new sub (3 = keep), and a 16-bit counter threshold; the row fires when the channel, state, mode, sub and counter all match and the row's enable byte is set. The lookup routine (ZCP 0x219F0 over 37 rows at 0x3E9F8, non-M 0x21654 over 22 rows at 0x3E4B4) then calls a validity check (ZCP 0x21DF0, non-M 0x21A20) whose every path returns 1, so the row always applies, and publishes the new pair. Ticks are the dispatcher period, taken as 10 ms from the existing documents; 21 ticks is then the press-recognition debounce, 358 about 3.6 s, 500 about 5 s, 1431 about 14 s.
+A table row is 32 bytes: channel, required state (8 = any), next state, required mode (15 = any), new mode (15 = keep), required sub (3 = any), new sub (3 = keep), and a 16-bit counter threshold; the row fires when the channel, state, mode, sub and counter all match and the row's enable byte is set. The lookup routine (ZCP 0x219F0 over 37 rows at 0x3E9F8, non-M 0x21654 over 22 rows at 0x3E4B4) then calls a validity check (ZCP 0x21DF0, non-M 0x21A20) whose every path returns 1, so the row always applies, and publishes the new pair. Ticks are the 7.000 ms dispatcher period (28 MHz / 112 GPT prescaler, 8-phase ISR summing to 1,750 ticks); 21 ticks is ~147 ms (press-recognition debounce), 358 is ~2.5 s, 500 is ~3.5 s, and 1431 is ~10.0 s.
 
 **Non-M channel 0 (the DSC button), 14 rows.** Rows 0 to 3 are enabled only when bit 6 of the coding word 0x401018 is set; rows 4 to 9 only when it is clear (enable table built at init by 0x21B54 from the getter 0x3B782); rows 10 to 13 always.
 
@@ -99,7 +99,7 @@ Called from the dispatcher 0x210F8 immediately after the state machine, and from
 1. Compares the current mode and sub of channel 2 and channel 0 against the four bytes 0x4008CB..0x4008CE saved at its last run. If none changed it returns.
 2. Writes a change code into 0x4008CF: 1 when a mode changed on either channel, 2 when only a sub changed, 3 when only a sub changed and the previous run also saw only a sub change.
 3. On a sub-only change (code 2): if channel 2's sub is unchanged (so the DSC button is mid-press) and channel 0 is not in mode 2, it disables channel 2 for this press; if channel 2's sub changed and channel 2 is not in mode 2, it disables channel 0 and copies channel 2's mode and sub into channel 0. The two buttons cannot act on the same press.
-4. On a mode change (codes 1 and 3): re-enables channel 2 according to the coding bit (bit 6 of 0x40105A) and channel 0 unconditionally. If channel 2's mode changed: a change to mode 2 (the 14 s hold) flips channel 0 between modes 0 and 1 with swapped sub; any other change copies channel 2's mode and sub into channel 0 and publishes. If channel 0's mode changed: when either channel is in mode 2 or 3, and channel 2 is at 4, channel 0 is forced to (4, 2); otherwise channel 2 is set to (0, 1) or (1, 0) after channel 0; in the normal case channel 0's new mode and sub are copied into channel 2 and published. A channel-0 state 6 with the DSC button released is reset to state 2 on the way.
+4. On a mode change (codes 1 and 3): re-enables channel 2 according to the coding bit (bit 6 of 0x40105A) and channel 0 unconditionally. If channel 2's mode changed: a change to mode 2 (the 10 s hold) flips channel 0 between modes 0 and 1 with swapped sub; any other change copies channel 2's mode and sub into channel 0 and publishes. If channel 0's mode changed: when either channel is in mode 2 or 3, and channel 2 is at 4, channel 0 is forced to (4, 2); otherwise channel 2 is set to (0, 1) or (1, 0) after channel 0; in the normal case channel 0's new mode and sub are copied into channel 2 and published. A channel-0 state 6 with the DSC button released is reset to state 2 on the way.
 5. Saves the four values for the next run.
 
 The effect is one effective mode in channel 0, which is the channel every predicate reads: the M button moves channel 2 between 1 and 4 (and from 0 to 4), the sync copies it into channel 0; the DSC button moves channel 0 between 1 and 0 (and from 4 to 0), and the sync copies that into channel 2 so the M button's next press starts from the right place. Pressing the M button while DSC is off turns both DSC and the M mode on at once (rows 32 and 33), and pressing the DSC button in M track mode turns DSC off (rows 6 and 7). Those two edges are inferred from the tables and the sync, not observed on a car.
@@ -144,9 +144,8 @@ An OEM mfg RAM write (`0xA5`) cannot make it stick either: exiting mfg runs a re
 ## What is not pinned
 
 - The physical pin behind 0x40063D bit 0 and whether the M button LED is driven from this ECU at all: the lamp arbiter ids 4 and 0xC have no reader found, and the output image 0x400613 was followed only to the port writer 0x18BA0.
-- The meaning of mode 2 (14 s hold on either button, 5 s long) and the transient state 6: a service or calibration entry is the obvious guess, not shown.
+- The meaning of mode 2 (10 s hold on either button, 3.5 s long) and the transient state 6: a service or calibration entry is the obvious guess, not shown.
 - The identity of channel 1 (modes 8..14, coded feature 3, state machine 0x22440 / 0x21DAC over the 0x2C1A2 subtree's state at 0x400D43..0x400D45): a second optional driver function with its own button, present in both builds.
-- The tick period: 10 ms is taken from the existing documents, not re-measured; the thresholds in seconds scale with it.
 - Whether the fault 0xC2000 and the 0x153 bit reach the cluster or a tester as a visible code or signal.
 - The exact control differences inside the restructured traction functions beyond the branches listed; the ZCP doc's subtree table is the map for that.
 

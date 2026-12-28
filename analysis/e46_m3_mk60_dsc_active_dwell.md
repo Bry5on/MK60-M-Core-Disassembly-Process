@@ -2,17 +2,17 @@
 
 2026-11-20. This traces the `0x153` byte 0 bit 3 that Gauge.S logs as "DSC Active" (the 818.3 image) back to its writer, its thresholds and its timers, then checks it against a 100 Hz Gauge.S drive log with five brake-only DSC events. Companion documents: `e46_m3_mk60_can_map.md`, `e46_m3_dataset10_vs_zcp.md`, `e46_m3_mk60_mtrack_mode4.md`, `e46_m3_mk60_818_3_function_names.md`. This is not a procedure for writing a BIN, a car, or a bus.
 
-Confidence: **[C]** confirmed in the 818.3 listing; **[I]** inferred; **[?]** open. Times assume the 10 ms control tick used throughout this map **[I]**. The 100 Hz log fits that tick (see the validation below).
+Confidence: **[C]** confirmed in the 818.3 listing; **[I]** inferred; **[?]** open. Control-task times use the confirmed **7.000 ms** tick (28 MHz / 112 GPT prescaler = 4.000 µs/tick, 8-phase ISR summing to 1,750 ticks = 7.000 ms, 142.86 Hz) **[C]**.
 
 ## Short answer
 
 The 0x153 "DSC Active" bit is held on by **both** two suspected mechanisms (hysteresis and a timed hold), plus an entry debounce. There is **no fixed minimum on-time**.
 
 1. **Hysteresis [C].** The oversteer (OS) controller switches on against the entry bar `0x40042A` (set A 4.00 °/s, tapered with speed), but it stays on against a separate **hold bar `0x40042E`** (set A 2.00 °/s with the same taper, so exactly **0.5 × the entry bar**). At 60–68 mph that is 3.26 vs 1.63 °/s.
-2. **Release timer [C].** Once the error is below the hold bar, an up/down counter has to fall from 0 to below **−25** (cal `0x3D15C` = 25). That takes **26 net ticks, 0.26 s**, before the controller drops. A tick back above the hold bar adds +1, so chatter around the hold bar stretches it.
-3. **Entry debounce [C].** On the way in, the same counter has to count **up** to N net ticks above the entry bar. N is **35** normally (`0x3D16A`, 0.35 s), **17** when the steer-side term `0x400938` is large in the same direction (`0x3D16C`, 0.17 s), **5** in fast-rate or re-entry cases (`0x3D160`, 0.05 s), or **114** when `0x400344 > 0`.
+2. **Release timer [C].** Once the error is below the hold bar, an up/down counter has to fall from 0 to below **−25** (cal `0x3D15C` = 25). That takes **26 net ticks, 0.182 s**, before the controller drops. A tick back above the hold bar adds +1, so chatter around the hold bar stretches it.
+3. **Entry debounce [C].** On the way in, the same counter has to count **up** to N net ticks above the entry bar. N is **35** normally (`0x3D16A`, 0.245 s), **17** when the steer-side term `0x400938` is large in the same direction (`0x3D16C`, 0.119 s), **5** in fast-rate or re-entry cases (`0x3D160`, 0.035 s), or **114** (`0.798 s`) when `0x400344 > 0`.
 
-The ~0.95 s events are not a minimum-dwell timer. They are about 0.4 s above the entry bar, plus about 0.4 s in the hysteresis band, plus the 0.26 s release timer.
+The ~0.95 s events are not a minimum-dwell timer. They are about 0.4 s above the entry bar, plus about 0.4 s in the hysteresis band, plus the ~0.18 s release timer.
 
 ## Signal chain
 
@@ -44,7 +44,7 @@ The bit therefore means **"AYC yaw controller (OS or US) active, or the torque-p
 | Hard reset | `0x400480 < 1081`, `0x400931` bit 4, `0x4005AE` bit 1, `0x400DFA` bit 5 or `0x400464` bit 4 → all AYC state cleared at once | [C] logic, [I] meaning |
 | Fresh-entry speed gate | `0x400480 < 1441` blocks a new entry | [C] |
 
-**US controller (bit 1)** uses its own counter `ayc_us_onoff_counter` `0x40045A`. It has entry bar `0x40042C` (`0x3D150` = 3.00 °/s), hold bar `0x400430` (`0x3D154` = 1.50 °/s), entry N **15** (`0x3D14C`, when `0x40034D` bit 2) or **5** (`0x3D14A`), and release at counter ≤ **−1** (`0x3D148`). That gives only about 0.02 s of release delay. It also feeds DSC Active through `0x400932` bit 0 **[C]**.
+**US controller (bit 1)** uses its own counter `ayc_us_onoff_counter` `0x40045A`. It has entry bar `0x40042C` (`0x3D150` = 3.00 °/s), hold bar `0x400430` (`0x3D154` = 1.50 °/s), entry N **15** (`0x3D14C`, when `0x40034D` bit 2) or **5** (`0x3D14A`), and release at counter ≤ **−1** (`0x3D148`). That gives only about 0.007–0.014 s of release delay. It also feeds DSC Active through `0x400932` bit 0 **[C]**.
 
 ## Check against the 2026-11-20 log
 
@@ -58,11 +58,11 @@ Method: the same offline `r_ref` (dataset 10, non-ZCP), mode-1 bar and hold = 0.
 | 4 | 3:18:52.4 | 0.95 s | 0.22 s | 0.76 s | 0.39 / 0.36 / 0.01 s | **0.19 s** |
 | 5 | 3:19:23.1 | 0.99 s | 0.12 s | 0.74 s | 0.27 / 0.43 / 0.04 s | **0.25 s** |
 
-- **Release timer.** Events 1, 4 and 5 fall 0.19–0.33 s after the error last leaves the hold band, which matches the 0.26 s timer. Event 2's 0.61 s fits the up/down counter: error chattering around the hold bar puts ticks back. Event 3 dropped while our modelled error was still just above hold, so either our offline `r_ref` runs slightly high in that left-hander or a hard-reset input fired **[?]**.
+- **Release timer.** Events 1, 4 and 5 fall 0.19–0.33 s after the error last leaves the hold band, which matches the 0.182 s timer (with chatter around the hold bar extending events 1 and 5 slightly). Event 2's 0.61 s fits the up/down counter: error chattering around the hold bar puts ticks back. Event 3 dropped while our modelled error was still just above hold, so either our offline `r_ref` runs slightly high in that left-hander or a hard-reset input fired **[?]**.
 - **Hysteresis.** In the long sweepers the hysteresis band is what stretches the bit. On events 1 and 2, 4.4–4.5 s of the window is error between 0.5 × bar and the bar, where a single-threshold model would already have released.
-- **Entry.** The bit sets 0.12–0.50 s after our error first crosses the bar, which fits the 17- or 35-tick debounce plus the firmware's own filtering of the error.
+- **Entry.** The bit sets 0.12–0.50 s after our error first crosses the bar, which fits the 17-tick (0.119 s) or 35-tick (0.245 s) debounce plus the firmware's own filtering of the error.
 - **Simulation.** Re-running the firmware state machine on the log (entry N = 17, hold = 0.5 × bar, release at < −25) reproduced 4 of 5 events, with on/off edges within about ±0.1 s on events 1, 4 and 5. It missed event 2 entirely (our modelled error spends too few net ticks over the bar before the real onset) and over-ran event 3's tail (see above). With N = 5 it catches all 5 but adds 2 short false events.
-- **Short events.** There is no ~1 s minimum. A 0.95 s event is about 0.2 s debounce, plus about 0.4 s over the bar, plus about 0.4 s in the hysteresis band, plus about 0.2–0.26 s release timer.
+- **Short events.** There is no ~1 s minimum. A 0.95 s event is about 0.12–0.25 s debounce, plus about 0.4 s over the bar, plus about 0.4 s in the hysteresis band, plus about 0.18 s release timer.
 
 ## Earlier log checks from the same drive
 
@@ -74,13 +74,12 @@ Method: the same offline `r_ref` (dataset 10, non-ZCP), mode-1 bar and hold = 0.
 ## What this means for Gauge.S
 
 - Treat 0x153 b0.3 as **"AYC controller active"**, not hydraulic activity.
-- A faithful predictor needs: entry against the bar with a 0.17–0.35 s up-count, hold against 0.5 × bar, and release 0.26 s after the error stays below 0.5 × bar. The existing "hold = bar × 0.5" latch is the hysteresis half. Adding a 26-sample release delay at 100 Hz (or 3 samples at 10 Hz) covers the timer half.
+- A faithful predictor needs: entry against the bar with a 0.12–0.25 s up-count (17–35 ticks at 7 ms), hold against 0.5 × bar, and release 0.18 s (26 ticks at 7 ms) after the error stays below 0.5 × bar. The existing "hold = bar × 0.5" latch is the hysteresis half. Adding an 18-sample release delay at 100 Hz (or 2 samples at 10 Hz) covers the timer half.
 
 ## Still open
 
 - Exact identity of `0x400954`, `0x400344`, and the TCS inputs `0x400EBA` / `0x400EC4` / `0x400EE4` **[?]** (`0x400936` `yaw_os_error_abs` and `0x400938` `yaw_err_rate` were later confirmed `[C]` in `e46_m3_mk60_818_3_dsc_walkthrough.md`).
 - Whether `yaw_ctrl_alt_brake_hold` (`0x12438`) can hold `0x400932` bit 0 past the AYC release (task order) **[?]**.
-- Hardware tick of the yaw task: assumed 10 ms, consistent with the log **[I]**.
 
 ## Method and provenance
 

@@ -94,7 +94,7 @@ Then the tail of `mfg_rx_service` computes a call target from a halfword *inside
 Descriptor is RAM (~0x401060) and the offset is added positive, so **the call always lands in RAM** — the
 firmware executes code out of a buffer whose address we know and can fill (via `0xA5` writes, or the
 long-frame `K`/`L`/`Q` commands that build that buffer). It is reached by **`0xA6 'O'`** (runs
-`mfg_rx_service` with r13 = 0x80) [doc]; `mfg_rx_service` is also called from the 10 ms cycle with 0x82
+`mfg_rx_service` with r13 = 0x80) [doc]; `mfg_rx_service` is also called from the 7 ms cycle with 0x82
 (xref 0x1AF00 [dis]).
 
 Gating before the `jsr` (not fully pinned) [dis]: a flag byte **0x4006ED** (bit 7) and a control byte at

@@ -62,7 +62,7 @@ The control algorithms, the CAN layer and the diagnostic stack were rewritten or
 
 ## The factory protocol on this unit
 
-The E46 image runs the manufacturing protocol documented in `mfg_test_cycle.md` state for state. It re-arms on every ignition-on by re-booting itself, and the knock window is the same 130 ms.
+The E46 image runs the manufacturing protocol documented in `mfg_test_cycle.md` state for state. It re-arms on every ignition-on by re-booting itself, and the knock window is the same >13-tick threshold (~98 ms at E46's 7.000 ms tick, vs. ~130 ms on the 10 ms E9x MK60e5).
 
 | Element | E46 (this image) | E9x M3 |
 |---|---|---|
@@ -74,22 +74,22 @@ The E46 image runs the manufacturing protocol documented in `mfg_test_cycle.md` 
 | Framed mode | classes 0xA0 to 0xA6, same checksum frame check (0x1B74C), reply tags `i r e f c` | same |
 | Access levels | 0 to 4 in the low three bits of 0x4006F9 (`ecu_mode_ge` ported), level 1 at state 4, level 3 needs `16`, level 4 needs `33` | levels in the top three bits of 0x400A11 |
 | Command table | 30 slots at 0x3DC44, 28 populated, `mfg_cmd_dispatch` (0x1BE10) | 30 slots at 0xD7750, 26 populated |
-| 130 ms rule | window flag bit 1 of 0x4005BE, counter 0x4005BC > 13, state < 3 resets to state 9 | same |
+| Knock window rule | window flag bit 1 of 0x4005BE, counter 0x4005BC > 13 (~98 ms at 7.000 ms/tick), state < 3 resets to state 9 | same (>13 ticks, ~130 ms at 10 ms/tick) |
 | State 5 wait | counter > 40 | same |
-| Reduced test-mode task | 10 ms body 0x17F42 switches to 0x17FCA when `ecu_mode_ge(3)` | same |
+| Reduced test-mode task | 7 ms body 0x17F42 switches to 0x17FCA when `ecu_mode_ge(3)` | same (10 ms body on E9x) |
 
 The divisor ratio is the one hardware tell: `f_sys = 28 MHz`, giving `28,000,000 / (32 × 182) ≈ 4,808 Bd` default knock baud (settled in `e46_mk60_clock_touscan_nvm.md`).
 
-**How the window re-arms: a software re-boot at ignition-on.** The session start (0x1AC84) is called only from the application initialisation 0x16BCE, and the window counter 0x4005BC is only ever incremented. What makes the window recur is the 10 ms body: every tick it tests a restart-request bit (bit 0 of 0x4005BE, helper 0x16D08) and, when set, zeroes RAM 0x400300..0x401800 (0x166DA) and re-runs the whole initialisation through 0x166F0, which arms the protocol, refills the stack with 0xA5A5 and parks in `br .` at 0x16720. That loop is the normal idle loop: the cold boot (reset vector 0x14DE0, then 0x14E70 and 0x15CDC) ends in an identical one, the image has no `wait`, `doze` or `stop` instruction, and all work runs from the timer interrupt 0x17B5C, whose phase 0 calls the scheduler and the 10 ms body. So after the restart the tick, the counter and the state machine are live, and the restart is a re-boot that skips the reset vector. The 4 KB `0xA5A5` file from the first dump attempt was a snapshot of that refilled stack.
+**How the window re-arms: a software re-boot at ignition-on.** The session start (0x1AC84) is called only from the application initialisation 0x16BCE, and the window counter 0x4005BC is only ever incremented. What makes the window recur is the 7 ms body: every tick (7.000 ms, from the 8-phase GPT ISR summing to 1,750 ticks at 28 MHz / 112 = 4 µs/tick) it tests a restart-request bit (bit 0 of 0x4005BE, helper 0x16D08) and, when set, zeroes RAM 0x400300..0x401800 (0x166DA) and re-runs the whole initialisation through 0x166F0, which arms the protocol, refills the stack with 0xA5A5 and parks in `br .` at 0x16720. That loop is the normal idle loop: the cold boot (reset vector 0x14DE0, then 0x14E70 and 0x15CDC) ends in an identical one, the image has no `wait`, `doze` or `stop` instruction, and all work runs from the timer interrupt 0x17B5C, whose phase 0 calls the scheduler and the 7 ms body. So after the restart the tick, the counter and the state machine are live, and the restart is a re-boot that skips the reset vector. The 4 KB `0xA5A5` file from the first dump attempt was a snapshot of that refilled stack.
 
-The request bit is raised in the power-state routine 0x18A64 on the falling edge of bit 7 of 0x40063B, after that bit has been set for ten ticks. 0x40063B is part of a status block that 0x16E0C reads from the system ASIC over SPI, so the bit is a raw ASIC signal. Its sense is taken as "terminal 15 off": the E5 derives its hardware ignition input as the inverted ASIC status bit, the bench unit answers the knock after a KL15 rising edge, and re-arming a 130 ms window at ignition-off would serve no purpose. The restart therefore fires on the KL15 rising edge, about one tick after it, and the 130 ms budget runs from then plus the initialisation time. The ten-tick transition into the debounced state also calls the session reset (0x1A06E) when the protocol is not armed, which re-initialises the serial channel.
+The request bit is raised in the power-state routine 0x18A64 on the falling edge of bit 7 of 0x40063B, after that bit has been set for ten ticks (~70 ms). 0x40063B is part of a status block that 0x16E0C reads from the system ASIC over SPI, so the bit is a raw ASIC signal. Its sense is taken as "terminal 15 off": the E5 derives its hardware ignition input as the inverted ASIC status bit, the bench unit answers the knock after a KL15 rising edge, and re-arming a ~98 ms window at ignition-off would serve no purpose. The restart therefore fires on the KL15 rising edge, about one tick (~7 ms) after it, and the ~98 ms budget runs from then plus the initialisation time. The ten-tick transition into the debounced state also calls the session reset (0x1A06E) when the protocol is not armed, which re-initialises the serial channel.
 
 **Differences from the E5.**
 
-- No 70 ms rule: the E5 resets the session when no knock byte has matched by counter 7; the E46 state-1 handler has no such check, so the only deadline is the 130 ms one.
+- No 7-tick rule: the E5 resets the session when no knock byte has matched by counter 7 (70 ms on E5); the E46 state-1 handler has no such check, so the only deadline is the >13-tick (~98 ms) window.
 - Level 2 is free: the E5 gates it behind `op_mode_request(8)`; the E46 sets bit 5 of the session flags 0x4005CE and moves on. Levels 3 and 4 call the mode-request helper 0x18EB0 with 3 or 0x33 before the `16` / `33` check, then mask interrupts and run the control reset 0x1BB20.
 - Selection refusal reads bit 0 of 0x4005CE, which the session code derives from level < 3 and the vehicle-state bytes 0x400DD0 and 0x400DDC; the E5 reads the operating-mode manager. Same purpose, different source; the E46 semantics are not pinned.
-- Idle timeout 180 instead of 125, decremented every eighth tick: about 14.4 s against 10 s (0x1BA90 reloads, 0x1B9EA counts).
+- Idle timeout 180 instead of 125, decremented every eighth tick: both produce ~10 s (180 × 8 × 7 ms = 10.08 s on E46 against 125 × 8 × 10 ms = 10.0 s on E5; 0x1BA90 reloads, 0x1B9EA counts).
 - The serial pacing values are shifted left 2 instead of 4, so the gap timer runs on a different clock, consistent with the different peripheral map.
 - Slots 7 and 8 of the command table, empty in the E5, hold a request-arbitration routine (0x1DE38, which the cycle also calls every tick with (0,1,0), the counterpart of the E5's `module_method_dispatch(0,2,0)`) and a three-byte status getter (0x1E0B2). Class 0xA6 carries sub-commands `M O K L Q` beside `Z`; class 0xA4 lacks the E5's `S` and `H`.
 

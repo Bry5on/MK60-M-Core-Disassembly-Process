@@ -49,7 +49,7 @@ The `_is_mdm` predicate (`0x209FE`) is true for driver modes 4 or 7 on **channel
 - `can_153_torque_b1` (`0x400786`) is the third packed byte (byte 6 on the wire).
 - Idle / no request writes `0xFF / 0 / 0` into the three bytes and clears the flags **[I]** (same behaviour as the public ZCP write-up; the 818.3 packer decomp is call-heavy, but the byte destinations are direct writes).
 
-Those four RAM locations are the *only* producers of the `0x153` torque bytes and of bits 0..1 of byte 0. The getters `can_153_get_torque_b3` / `b4` / `b6` and `can_153_get_tq_flag_pos` / `neg` just copy them onto the bus every 10 ms. The full byte/bit layout of `0x153` is in `e46_m3_mk60_can_map.md`.
+Those four RAM locations are the *only* producers of the `0x153` torque bytes and of bits 0..1 of byte 0. The getters `can_153_get_torque_b3` / `b4` / `b6` and `can_153_get_tq_flag_pos` / `neg` just copy them onto the bus every 7 ms (~143 Hz). The full byte/bit layout of `0x153` is in `e46_m3_mk60_can_map.md`.
 
 There is **no `_is_mdm` test in the packer**. Engine-torque requests move because the TCS RAM that feeds `0x38E06` moves when the slip targets move. Byte 7 bit 1 of the same frame is the MDM **status** announcement (`can_153_mdm_status_bit` `0x1DC54`), not a torque byte and not an input.
 

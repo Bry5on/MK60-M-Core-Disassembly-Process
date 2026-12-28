@@ -56,7 +56,7 @@ One of the re-based slots was decompiled in detail. The accumulator at 0x400B32 
 
 The constants this subtree reads from ROM also moved: this image keeps a 16-word parameter block at 0x3EBC4 (50, 90, 50, 150, 70, 13000, 16500, 2, 150, 127, −127, 25, 10, 10, 10, 10 …) that its functions address word by word; the ZCP has those values as immediates and its 0x3F248 table is sixteen words of 300 where this image's 0x3EC14 is the same sixteen words of 300 (the table test in 0x3092A is unchanged).
 
-### 1.3 The fault manager (10 ms body → 0x328EE → 0x32FC8)
+### 1.3 The fault manager (7 ms body → 0x328EE → 0x32FC8)
 
 | Non-ZCP address | ZCP address | What differs |
 |---|---|---|
