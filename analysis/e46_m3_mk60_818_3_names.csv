@@ -466,7 +466,7 @@ address,kind,old_name,new_name,confidence,source,basis
 0003AAA4,function,FUN_0003aaa4,status_pack_ecc,[I],818.3 listing (orphan map),"[inbound jsri_pool ref=0x03A634 pool@0x3A6D4] jsri [0x3A6D4]=0x3AAA4 in leaf_calc_3a628;  alternate entry into the following body at 0x3AAA6 (fall-through, no ret/jmp); the +2 address is not a separate catalog function; companion packer into 0x400ECC(+1); uses _is_off 0x209CA; mirrors into 0x400EB4 bit6; entry corrected from 0x0003AAA6 (leading lrw prologue)"
 000056D0,function,FUN_000056d0,channel_status_305,[I],818.3 listing (orphan map),"[inbound bsr ref=0x0057CA] bsr 0x56D0 in channel_305_dispatch;  alternate entry into the following body at 0x56D2 (fall-through, no ret/jmp); the +2 address is not a separate catalog function; reads current_channel 0x400644 and speed 0x401038; writes 0x400305; calls channel helpers 0x5CDE/0x5D46/0x5A7E/0x5DEC; entry corrected from 0x000056D2 (leading lrw prologue)"
 000042CA,function,FUN_000042ca,channel_cmd_adjust,[I],818.3 listing (orphan map),"[DEAD none_dead] vestigial superseded copy; mirrors the channel-cmd path via 0x421E/0x3A98 (channel_calc_dispatch_421e / curve_interp). NO static inbound found. Searched: direct bsr/jsri; jsri/lrw through pool holding exact addr; all 32-bit word occurrences incl +-1/+-2 (no table/vector/pointer-init entry); PC-relative br/bt/bf/jmpi; fall-through from preceding body (blocked by ret); near-base lrw+addi computed path. Address never appears as a word anywhere, so no RAM/computed pointer can load it -> dead/vestigial code, NOT pointer residue. No KWP route (no 0x34/0x36 or exec service) and no EOL strings; curve_interp_s16 via 0x3A98; adjusts channel+0x38 countdown and channel+0x35 mode 0x1F..0x23; may write 0x401052+1=0xFF."
-0000304E,function,FUN_0000304e,channel_bank_fsm,[I],818.3 listing (orphan map),"[inbound jsri_pool ref=0x023A5E pool@0x23ACC] jsri [0x23ACC]=0x304E in wheel_post_frame;  alternate entry into the following body at 0x3050 (fall-through, no ret/jmp); the +2 address is not a separate catalog function; FSM on 0x40103C bits 2..3; walks channel bank 0x401700 stride 0x40 via current_channel 0x400644; writes 0x40103D; entry corrected from 0x00003050 (leading lrw prologue)"
+0000304E,function,FUN_0000304e,abs_decel_estimator,[C],818.3 listing (ABS low-mu analysis),formerly channel_bank_fsm. Vehicle deceleration estimator (called from wheel_post_frame); produces signed 8-bit ax_est at 0x40103D from 0x40109E/30 or front-ABS decel 0x401042; exact opcode match to ZCP 817.3 0x00304E.
 0000A038,function,FUN_0000a038,channel_bank_scan_clear,[I],818.3 listing (orphan map),"[inbound jsri_pool ref=0x020F1C pool@0x21040] jsri [0x21040]=0xA038 in task_dispatch_alt;  alternate entry into the following body at 0xA03A (fall-through, no ret/jmp); the +2 address is not a separate catalog function; walks bank 0x401700..+0xC0; clears/sets status bits on 0x401035 gated by 0x40092C/0x401074/0x401082; entry corrected from 0x0000A03A (leading lrw prologue)"
 00001BD8,function,FUN_00001bd8,setpoint_corr_calc,[I],818.3 listing (orphan map),"[inbound bsr ref=0x001D28] bsr 0x1BD8 in channel_calc_1d24;  alternate entry into the following body at 0x1BDA (fall-through, no ret/jmp); the +2 address is not a separate catalog function; math-only; piecewise thresholds on 0x40103D/0x401048/0x401072/speed 0x401038; returns signed correction in r2; entry corrected from 0x00001BDA (leading lrw prologue)"
 00011528,function,FUN_00011528,channel_yaw_state_update,[I],818.3 listing (orphan map),"[inbound jsri_pool ref=0x010010 pool@0x1036C] jsri [0x1036C]=0x11528 in channel_set_fffc;  alternate entry into the following body at 0x1152A (fall-through, no ret/jmp); the +2 address is not a separate catalog function; no callees; updates 0x400328/0x400349/0x4007CC/0x40090E/0x40093E/0x400970 from current_channel 0x400644 and yaw/status bits; entry corrected from 0x0001152A (leading lrw prologue)"
@@ -524,7 +524,7 @@ address,kind,old_name,new_name,confidence,source,basis
 0001A230,function,FUN_0001a230,fault_bits_spread_6b4,[I],818.3 listing (high-yield decode),spreads bit mask (r2) across 0x4006B4[] halfword array over signed index range from r2/r3 (both directions)
 00008278,function,FUN_00008278,channel_control_aggregate,[I],818.3 listing (AYC/control body decode),top orchestrator: calls ~15 subs + curve_interp_s16 + pedal_at_most; drives channel bank 0x401700 + control block 0x401034-0x4010D8 + 0x4005B2; const 0x3CEC0
 0000032C,function,FUN_0000032c,control_state_update_main,[I],818.3 listing (AYC/control body decode),calls 0x351C/0x9AB6; R/W control block 0x401034-0x401130 + 0x400302/0x4005AE-BA + channel bank 0x401700 (twin of 0x660)
-00000660,function,FUN_00000660,control_state_update_alt,[I],818.3 listing (AYC/control body decode),near-twin of 0x32C: calls 0x351C/0x9AB6; same control-block + 0x401700 touch set (second variant/axle)
+00000660,function,FUN_00000660,abs_vref_update,[C],818.3 listing (ABS low-mu analysis),formerly control_state_update_alt. ABS vehicle reference speed (vref 0x401038) update; contains low-mu fall-rate throttling at 0x000ACC (-8 step) and 0x000B5C (-16 step vs normal -31); exact opcode match to ZCP 817.3 0x000660.
 00006B64,function,FUN_00006b64,slip_ref_compute,[I],818.3 listing (AYC/control body decode),abs_sat16; 0x400300/0x4005AC + control block 0x401034-0x4010D8 + channel bank; const 0x3CD18
 00006614,function,FUN_00006614,channel_calc_6614,[I],818.3 listing (AYC/control body decode),calls 0x6B1C/0x8158; 0x400300 + control block 0x401035-0x401106
 0000961A,function,FUN_0000961a,channel_state_calc_961a,[I],818.3 listing (AYC/control body decode),no callees; control block 0x401035-0x4010E4 + 0x400918/0x400931 + channel bank
@@ -539,19 +539,19 @@ address,kind,old_name,new_name,confidence,source,basis
 00001D24,function,FUN_00001d24,channel_calc_1d24,[I],818.3 listing (AYC/control body decode),calls 0x1BD8/0x2196; control block 0x401035-0x4010E4 + channel bank
 00002958,function,FUN_00002958,channel_state_calc_2958,[I],818.3 listing (AYC/control body decode),no callees; control block 0x401035-0x4010B8 + 0x400918 + channel bank
 00009094,function,FUN_00009094,channel_calc_9094,[I],818.3 listing (AYC/control body decode),abs_sat16; 0x400300/0x400920/0x400931 + control block + channel bank
-0000A110,function,FUN_0000a110,curve_apply_a110,[I],818.3 listing (AYC/control body decode),curve_interp_s16; const 0x3CEC0 (same table as 0x8278); control block 0x401035-0x4010E4
+0000A110,function,FUN_0000a110,abs_lowmu_slip_target_curve,[I],818.3 listing (ABS low-mu analysis),formerly curve_apply_a110. Pressure/slip target curve consumer (0x00A15C/0x00A1D2/0x00A24C/0x00A42A read low-mu flags to adjust curve from 0x3CEC0); exact opcode match to ZCP 817.3 0x00A110.
 000061C4,function,FUN_000061c4,channel_305_calc_61c4,[I],818.3 listing (AYC/control body decode),calls 0x63EA/0x6B1C/0x8158; 0x400300/0x400305 + control block + 0x401100/0x401102
 00004006,function,FUN_00004006,control_calc_4006,[I],818.3 listing (AYC/control body decode),no callees; control block 0x401038-0x401100 + 0x401740 + channel bank
 000019CC,function,FUN_000019cc,channel_state_calc_19cc,[I],818.3 listing (AYC/control body decode),no callees; 0x40093A/0x40093E/0x400931/0x400932 + control block + channel bank
 0000A368,function,FUN_0000a368,channel_curve_proc,[I],818.3 listing (AYC/control body decode),curve_interp_s16 + abs_sat16; 5 curve tables 0x3CDA2/B8/CE/E4/FA; 0x400474 + control block (fp over-extends past end)
 00005FE8,function,FUN_00005fe8,channel_305_calc_5fe8,[I],818.3 listing (AYC/control body decode),no callees; 0x400300/0x400305 + control block; const 0x3CD82
 00007D68,function,FUN_00007d68,curve_apply_7d68,[I],818.3 listing (AYC/control body decode),calls 0x3250 + curve_interp_s16; consts 0x3CD2C/0x3CE26/0x3CE3C; 0x4007E8 + control block
-000038CA,function,FUN_000038ca,channel_calc_38ca,[I],818.3 listing (AYC/control body decode),calls 0x2198/0x36B8/0x385C; control block 0x401036-0x4010D0 + channel bank
+000038CA,function,FUN_000038ca,abs_lowmu_axle_latch,[C],818.3 listing (ABS low-mu analysis),"formerly channel_calc_38ca. Axle/vehicle low-mu aggregator (sole caller 0x0015EC); invokes abs_lowmu_wheel_detect and abs_lowmu_wheel_exit, latches both-front low-mu (0x401043 b4 and 0x401060 b1/b4/b5) in Block A (0x00396E, ax_est > -75) and Block B (0x0039E0, ax_est > -50); exact opcode match to ZCP 817.3 0x0038CA."
 00003B50,function,FUN_00003b50,control_calc_3b50,[I],818.3 listing (AYC/control body decode),no callees; 0x401038 + 0x401106 (2 inbound)
 0000273C,function,FUN_0000273c,control_state_dispatch_273c,[I],818.3 listing (AYC/control body decode),calls control_state_update_main(0x32C)+0x140C/0x2660/0x26CA/0x2C08; control block + channel bank + 0x4007E9
-00002D94,function,FUN_00002d94,channel_calc_2d94,[I],818.3 listing (AYC/control body decode),calls 0x2D6C; 0x400303/0x400304 + 0x40103C-0x40103D + 0x40109E-0x4010A2 + channel bank
+00002D94,function,FUN_00002d94,abs_front_decel_est,[C],818.3 listing (ABS low-mu analysis),formerly channel_calc_2d94. Front-wheel ABS deceleration estimator writing 0x401042 via abs_decel_delta_v_calc (0x002D6C); exact opcode match to ZCP 817.3 0x002D94.
 00005394,function,FUN_00005394,yaw_calc_5394,[I],818.3 listing (AYC/control body decode),calls 0x54BE; 0x401048/0x401052 + control block 0x4010BA-0x401106
-00002ECC,function,FUN_00002ecc,channel_calc_2ecc,[I],818.3 listing (AYC/control body decode),no callees; 0x400304 + 0x40103C-0x40103E + 0x40109E + channel bank
+00002ECC,function,FUN_00002ecc,abs_wheel_accel_avg,[C],818.3 listing (ABS low-mu analysis),formerly channel_calc_2ecc. Averages filtered wheel acceleration (wheel+0x20/+0x1E) across valid wheels into 0x40109E; exact opcode match to ZCP 817.3 0x002ECC.
 0000351C,function,FUN_0000351c,channel_helper_351c,[I],818.3 listing (AYC/control body decode),no callees; control block 0x401035-0x401082 + channel bank (shared helper of 0x32C/0x660)
 00009AB6,function,FUN_00009ab6,channel_helper_9ab6,[I],818.3 listing (AYC/control body decode),calls 0x9A68; 0x4005AC/B0 + control block + channel bank (shared helper of 0x32C/0x660)
 0002A68C,function,FUN_0002a68c,ayc_actuator_compute,[I],818.3 listing (AYC/control body decode),jump table; interp_linear_xy+abs_sat16+clamp_sym16+fault_report_latch+fault_latched(0x32B48); AYC curves 0x3EA84/8A/90/94; writes 0x400AD4-0x400AF2 actuator block
@@ -816,17 +816,17 @@ address,kind,old_name,new_name,confidence,source,basis
 0000F276,function,FUN_0000f276,dsc_curve_calc_f276,[I],818.3 listing (batch 9 decode),abs_sat16+0x181A2+clamp_s16+interp_linear_xy; state block 0x400337-0x40049C; curves 0x3D14E+
 0000D824,function,FUN_0000d824,dsc_iir_calc_d824,[I],818.3 listing (batch 9 decode),abs_sat16+clamp_s16+iir_blend_q8; 0x400480/4AE-4B2
 0000D69A,function,FUN_0000d69a,inverse_single_track_model,[I],818.3 listing (DSC vehicle-model walkthrough),formerly dsc_iir_calc_d69a. Inverse single-track model (in ayc_obs_wrapper@0xD2E4): 0x400470 = 2·(0x400922·T[0x3D432]/0x400480) + T[0x3D416]·0x400970/128 (steer implied by measured yaw and a_y); 0x4004A6 = |δ 0x400950| − |0x400470|.
-000036B8,function,FUN_000036b8,channel_calc_36b8,[I],818.3 listing (batch 9 decode),abs_sat16; control block 0x401043-0x4010D0
+000036B8,function,FUN_000036b8,abs_lowmu_wheel_detect,[C],818.3 listing (ABS low-mu analysis),"formerly channel_calc_36b8. Per-wheel low-mu detector (sole caller 0x0038F0 in abs_lowmu_axle_latch); sets wheel+0x15 bits 0/1/2/4 when in ABS, |ay 0x400920| < 35, v > 10 km/h, hang_cnt 0x4010C6[w] >= 10/14 with low re-accel (wheel+0x37 < 24, +0x38 < 16) or sustained wheel+0x2F >= 42 & 0x4010D0[w] >= 6; exact opcode match to ZCP 817.3 0x0036B8."
 00004392,function,FUN_00004392,channel_calc_4392,[I],818.3 listing (batch 9 decode),no callees; control block 0x401038-0x4010B8 + channel bank
 00004924,function,FUN_00004924,channel_calc_4924,[I],818.3 listing (batch 9 decode),0x3B50+0x81BE; control block 0x401052/74/0x4010D0
-000014C0,function,FUN_000014c0,channel_dispatch_14c0,[I],818.3 listing (batch 9 decode),jump table; 6 callees incl yaw_corr_gate_flag(0x7290); control block 0x401035-0x4010D8 + channel bank
+000014C0,function,FUN_000014c0,abs_ctrl_loop_main,[C],818.3 listing (ABS low-mu analysis),formerly channel_dispatch_14c0. ABS main per-tick control dispatch; calls abs_lowmu_axle_latch (0x0038CA) at 0x0015EC; exact opcode match to ZCP 817.3 0x0014C0.
 00003DA8,function,FUN_00003da8,channel_calc_3da8,[I],818.3 listing (batch 9 decode),no callees; control block 0x401036-0x401100 + channel bank
-00002198,function,FUN_00002198,channel_calc_2198,[I],818.3 listing (batch 9 decode),no callees (callee of channel_calc_1fec); control block 0x401035-082 + channel bank
+00002198,function,FUN_00002198,abs_lowmu_awd_ax_override,[C],818.3 listing (ABS low-mu analysis),formerly channel_calc_2198. AWD longitudinal-G override of low-mu flags (0x401043 b4 and FL/FR+0x15 b0) gated on 0x401074 b4 (inactive on E46 M3); exact opcode match to ZCP 817.3 0x002198.
 00005AFE,function,FUN_00005afe,channel_calc_5afe,[I],818.3 listing (batch 9 decode),0x5A7E; 0x400305 + control block 0x401035-0x401106
 000054C0,function,FUN_000054c0,channel_calc_54c0,[I],818.3 listing (batch 9 decode),no callees; control block 0x401048-0x401106
 00007C2C,function,FUN_00007c2c,channel_dispatch_7c2c,[I],818.3 listing (batch 9 decode),sub-dispatcher: 5 callees (0x74F4/77D4/7840/7BA6/8084); control block + channel bank
 00007952,function,FUN_00007952,channel_curve_calc_7952,[I],818.3 listing (batch 9 decode),0x7934+curve_interp_s16; 0x4007B6/CC + 0x401074/0x401100; consts 0x3CF62/78
-00007F38,function,FUN_00007f38,channel_curve_calc_7f38,[I],818.3 listing (batch 9 decode),0x3250+curve_interp_s16; control block + channel bank; consts 0x3CD2C/0x3CE26/3C
+00007F38,function,FUN_00007f38,abs_front_reapply_hold_b,[I],818.3 listing (ABS low-mu analysis),formerly channel_curve_calc_7f38. Front pressure reapply/hold timer consumer (0x007FAA reads low-mu flags and adds +5 ticks hold); exact opcode match to ZCP 817.3 0x007F38.
 000018B4,function,FUN_000018b4,channel_calc_18b4,[I],818.3 listing (batch 9 decode),no callees; 0x400644 + 0x4010C4/D0
 0002559C,function,FUN_0002559c,yaw_offset_comp,[C],818.3 listing (DSC vehicle-model walkthrough),"formerly yaw_actuator_calc_2559c. Yaw offset compensation: 0x400978 = clamp(0x400976 − 0x40097A/10, ±31415); this is the 0x1F3 yaw (can_1f3_get_yaw@0x1DA1A)."
 00025442,function,FUN_00025442,yaw_actuator_calc_25442,[I],818.3 listing (batch 9 decode),abs_sat16+clamp_sym16; 0x400974-0x4009C1 + 0x4009F1 gate (sibling of 0x2559C)
@@ -842,8 +842,8 @@ address,kind,old_name,new_name,confidence,source,basis
 0000421E,function,FUN_0000421e,channel_calc_dispatch_421e,[I],818.3 listing (batch 10 decode),dispatcher: 8 channel-calc callees (0x3A98/3B50/4006/4854/4AAC/4E20/54C0/81BE); control block 0x401043-074
 0000D21A,function,FUN_0000d21a,channel_dispatch_d21a,[I],818.3 listing (batch 10 decode),mixed dispatcher: 0x3320+fault_gate_calc_d0a8+0xD19A+asic subs 0x198E4/1994E/19A3C; 0x401074/8E
 00002570,function,FUN_00002570,channel_dispatch_2570,[I],818.3 listing (batch 10 decode),jump table; channel_dispatch_14c0+0x23CE+0x26CA; control block + channel bank
-000024BC,function,FUN_000024bc,channel_dispatch_24bc,[I],818.3 listing (batch 10 decode),jump table; same callee set as 0x2570 (0x14C0+0x23CE+0x26CA); control block + channel bank (sibling)
-0000140C,function,FUN_0000140c,hyd_plant_entry_140c,[I],818.3 listing (batch 10 decode),hyd_plant_main(0xA8E4)+0x1028+0x23CC+0x8278; control block 0x40105C-0x4010B8 + channel bank
+000024BC,function,FUN_000024bc,abs_ctrl_exit_cleanup,[C],818.3 listing (ABS low-mu analysis),formerly channel_dispatch_24bc. ABS exit cleanup; clears low-mu latch flags and resets low-mu vref timer 0x401044 on full brake release; exact opcode match to ZCP 817.3 0x0024BC.
+0000140C,function,FUN_0000140c,abs_ctrl_loop_entry,[C],818.3 listing (ABS low-mu analysis),formerly hyd_plant_entry_140c. ABS control loop entry; copies FL/FR wheel+0x15 bit 2 into 0x401061 (0x40105C+5) bit 2 at 0x00141E; exact opcode match to ZCP 817.3 0x00140C.
 0000D57E,function,FUN_0000d57e,dsc_iir_calc_d57e,[I],818.3 listing (batch 10 decode),abs_sat16+clamp_s16+iir_blend_q8; 0x400470-4AC; curves 0x3D416/432/4F6/512
 0000D3C8,function,FUN_0000d3c8,dsc_rate_calc_d3c8,[I],818.3 listing (batch 10 decode),abs_sat16+clamp_s16+iir_blend_q8+rate_limit_step16+0x2991C; 0x400472-4BC + 0x4004F3; curves 0x3D44E+
 0000D4CC,function,FUN_0000d4cc,dsc_iir_calc_d4cc,[I],818.3 listing (batch 10 decode),clamp_s16+iir_blend_q8 (callee of dsc_iir_calc_112b0); 0x400480 + coding 0x40100E; curves 0x3D44E+
@@ -852,7 +852,7 @@ address,kind,old_name,new_name,confidence,source,basis
 00012136,function,FUN_00012136,dsc_curve_calc_12136,[I],818.3 listing (batch 10 decode),no callees; 0x40044E-464 + channel bank
 00011D34,function,FUN_00011d34,dsc_calc_11d34,[I],818.3 listing (batch 10 decode),0x136AC+clamp_s16+0x20974; 0x400350/44E + 0x4007C0-7E4; const 0x3D00A
 00008F18,function,FUN_00008f18,channel_calc_8f18,[I],818.3 listing (batch 10 decode),no callees; control block 0x4010B8-0x4010D0
-00003378,function,FUN_00003378,channel_calc_3378,[I],818.3 listing (batch 10 decode),no callees; 0x40105C/082
+00003378,function,FUN_00003378,abs_awd_ax_band_classify,[C],818.3 listing (ABS low-mu analysis),formerly channel_calc_3378. Classifies AWD longitudinal-G 0x401082 into small/large bands (hysteresis 22/19 and 46/44) for abs_lowmu_awd_ax_override; exact opcode match to ZCP 817.3 0x003378.
 0000CFA8,function,FUN_0000cfa8,channel_calc_cfa8,[I],818.3 listing (batch 10 decode),no callees; 0x401128/130
 000055FC,function,FUN_000055fc,channel_calc_55fc,[I],818.3 listing (batch 10 decode),no callees; control block 0x40103D-0x4010D0
 00004854,function,FUN_00004854,channel_calc_4854,[I],818.3 listing (batch 10 decode),no callees (callee of dispatch 0x421E); 0x4010D0
@@ -865,7 +865,7 @@ address,kind,old_name,new_name,confidence,source,basis
 00003F1C,function,FUN_00003f1c,channel_calc_3f1c,[I],818.3 listing (batch 10 decode),no callees; control block 0x401036-0x4010D0
 0000346C,function,FUN_0000346c,channel_calc_346c,[I],818.3 listing (batch 10 decode),no callees; control block 0x401038-082 + channel bank
 00005D46,function,FUN_00005d46,channel_calc_5d46,[I],818.3 listing (batch 10 decode),no callees; 0x400305 + control block
-0000288C,function,FUN_0000288c,channel_calc_288c,[I],818.3 listing (batch 10 decode),no callees; control block 0x401035-074
+0000288C,function,FUN_0000288c,abs_vref_slope_decel_est,[C],818.3 listing (ABS low-mu analysis),formerly channel_calc_288c. Secondary vref-slope deceleration estimator writing 0x401048 every 4 ticks; exact opcode match to ZCP 817.3 0x00288C.
 00003D22,function,FUN_00003d22,channel_calc_3d22,[I],818.3 listing (batch 10 decode),no callees; control block 0x401035-0x401100 + channel bank
 0000D19A,function,FUN_0000d19a,channel_calc_d19a,[I],818.3 listing (batch 10 decode),0x215FC; 0x401051
 000063EA,function,FUN_000063ea,channel_calc_63ea,[I],818.3 listing (batch 10 decode),self-loop+0x6B1C+0x8158; 0x400300/305 + control block + channel bank
@@ -913,13 +913,13 @@ address,kind,old_name,new_name,confidence,source,basis
 00002C08,function,FUN_00002c08,channel_calc_2c08,[I],818.3 listing (batch 11 decode),no callees; control block 0x40104C-074 + channel bank
 00003324,function,FUN_00003324,channel_calc_3324,[I],818.3 listing (batch 11 decode),no callees; control block 0x40105C/082
 00003664,function,FUN_00003664,channel_calc_3664,[I],818.3 listing (batch 11 decode),no callees; control block 0x401035/082
-0000385C,function,FUN_0000385c,channel_calc_385c,[I],818.3 listing (batch 11 decode),no callees; 0x4010D0
+0000385C,function,FUN_0000385c,abs_lowmu_wheel_exit,[C],818.3 listing (ABS low-mu analysis),formerly channel_calc_385c. Per-wheel low-mu exit / high-mu recovery (sole caller 0x0038F2 in abs_lowmu_axle_latch); clears wheel+0x15 bits 0/1/4 when wheel+0x37 > 62 (front) or > 50 (rear); exact opcode match to ZCP 817.3 0x00385C.
 0000901E,function,FUN_0000901e,channel_calc_901e,[I],818.3 listing (batch 11 decode),no callees; 0x400644/918
 00009A68,function,FUN_00009a68,channel_calc_9a68,[I],818.3 listing (batch 11 decode),no callees; 0x401036/066 + channel bank
 0000CF34,function,FUN_0000cf34,channel_calc_cf34,[I],818.3 listing (batch 11 decode),no callees; 0x401038 + 0x4010E4
 00005CDE,function,FUN_00005cde,channel_calc_5cde,[I],818.3 listing (batch 11 decode),no callees; 0x400305 + control block 0x401035-0x401106
 000065B2,function,FUN_000065b2,channel_calc_65b2,[I],818.3 listing (batch 11 decode),no callees; 0x400305
-000077D4,function,FUN_000077d4,channel_curve_calc_77d4,[I],818.3 listing (batch 11 decode),curve_interp_s16; control block + 0x4010C6; curves 0x3CEF6/F12
+000077D4,function,FUN_000077d4,abs_front_reapply_hold_a,[I],818.3 listing (ABS low-mu analysis),formerly channel_curve_calc_77d4. Front pressure reapply/hold timing consumer (0x0077F4 reads low-mu flags and forces front return value 12); exact opcode match to ZCP 817.3 0x0077D4.
 00000FE8,function,FUN_00000fe8,channel_calc_fe8,[I],818.3 listing (batch 11 decode),no callees; 0x40092C + 0x40105C/072
 00032022,function,FUN_00032022,nvm_commit_block_32022,[I],818.3 listing (batch 11 decode),"[inbound dispatch_table ref=0x031870 KWP_svc_table@0x3ED28 rec@0x03ED64 stride0xC] handler ptr in KWP service table; walker nvm_seq_dispatch_31758 loads base 0x3ED28 (lrw@0x31864), index*0xC, ld.w rec[0], jsr r7 @0x031870; nvm_commit_write(0x15F5E); NVM seq 0x4011B9/E4/E7/E8; consts 0x3EDF0-0x3EE08"
 000321CC,function,FUN_000321cc,nvm_commit_block_321cc,[I],818.3 listing (batch 11 decode),"[inbound dispatch_table ref=0x031870 KWP_svc_table@0x3ED28 rec@0x03EDAC stride0xC] handler ptr in KWP service table; walker nvm_seq_dispatch_31758 loads base 0x3ED28 (lrw@0x31864), index*0xC, ld.w rec[0], jsr r7 @0x031870; nvm_commit_write(0x15F5E)+0x1C7A2/80E; NVM seq 0x4011B9/E4/E5/E8; consts 0x3EE10/18"
@@ -1081,7 +1081,7 @@ address,kind,old_name,new_name,confidence,source,basis
 000023D2,function,FUN_000023d2,ret_stub_23d2,[I],818.3 listing (batch 14 tiny-stub sweep),bare return stub (no-op/empty hook)
 00002930,function,FUN_00002930,leaf_calc_2930,[I],818.3 listing (batch 14 tiny-stub sweep),leaf calc (2 instr)
 00002C80,function,FUN_00002c80,control_set_2c80,[I],818.3 listing (batch 14 tiny-stub sweep),"setter: writes 0x401050,0x401074"
-00002D6C,function,FUN_00002d6c,leaf_calc_2d6c,[I],818.3 listing (batch 14 tiny-stub sweep),leaf calc (20 instr)
+00002D6C,function,FUN_00002d6c,abs_decel_delta_v_calc,[C],818.3 listing (ABS low-mu analysis),"formerly leaf_calc_2d6c. Helper computing ((v_front_max - v_entry) * 4) / delta_ticks clamped to [-128, 0] for abs_front_decel_est (0x002D94); exact opcode match to ZCP 817.3 0x002D6C."
 0000324C,function,FUN_0000324c,leaf_calc_324c,[I],818.3 listing (batch 14 tiny-stub sweep),leaf calc (2 instr)
 00003250,function,FUN_00003250,control_set_3250,[I],818.3 listing (batch 14 tiny-stub sweep),setter: writes 0x40105C
 0000331C,function,FUN_0000331c,leaf_calc_331c,[I],818.3 listing (batch 14 tiny-stub sweep),leaf calc (2 instr)
@@ -1181,7 +1181,7 @@ address,kind,old_name,new_name,confidence,source,basis
 000251A8,function,FUN_000251a8,leaf_calc_251a8,[I],818.3 listing (batch 14 tiny-stub sweep),"leaf calc (11 instr) [calls 0x251BE,0x25208,0x25442,0x2559C]"
 00025A48,function,FUN_00025a48,leaf_calc_25a48,[I],818.3 listing (batch 14 tiny-stub sweep),"leaf calc (18 instr) [calls 0x25A6C,0x25FD8,0x26258,0x26480]"
 00028E7C,function,FUN_00028e7c,code_altentry_28e7c,[I],818.3 listing (batch 14 tiny-stub sweep),2-byte fall-through / alternate entry point into following function
-000295D8,function,FUN_000295d8,yaw_set_295d8,[I],818.3 listing (batch 14 tiny-stub sweep),"setter: writes 0x400968,0x4009DE [calls 0x29606,0x29824]"
+000295D8,function,FUN_000295d8,abs_lat_accel_update,[I],818.3 listing (ABS low-mu analysis),formerly yaw_set_295d8. Updates lateral accel signal 0x400920 (from 0x400968) consumed by abs_lowmu_wheel_detect straight-line gate; exact opcode match to ZCP 817.3 0x029B00.
 0002991C,function,FUN_0002991c,leaf_calc_2991c,[I],818.3 listing (batch 14 tiny-stub sweep),leaf calc (9 instr)
 000299A8,function,FUN_000299a8,control_set_299a8,[I],818.3 listing (batch 14 tiny-stub sweep),"setter: writes 0x401038 [calls 0x181E4(clamp_s16),0x299C0]"
 000299C0,function,FUN_000299c0,leaf_calc_299c0,[I],818.3 listing (batch 14 tiny-stub sweep),leaf calc (12 instr) [calls 0x2991C]
@@ -1297,3 +1297,19 @@ address,kind,old_name,new_name,confidence,source,basis
 00400470,label,,steer_implied_inverse,[C],818.3 listing (DSC vehicle-model walkthrough),"Steer angle implied by measured yaw and a_y, written by inverse_single_track_model@0xD69A."
 004004A6,label,,steer_residual_inverse,[C],818.3 listing (DSC vehicle-model walkthrough),"|δ 0x400950| − |0x400470|; compared in ayc_yaw_ctrl_activation (understeer-side entry, 14.41 < v < 100 km/h)."
 00401014,label,,coding_steer_set,[C],818.3 listing (DSC vehicle-model walkthrough),Coding record byte 13 & 7 (coding_k_ds_unpack@0x3B5D8); selects the steering-ratio curve set k for steer_ratio_convert.
+00400920,label,DAT_00400920,abs_lat_accel_ay,[C],818.3 listing (ABS low-mu analysis),"Lateral acceleration used by abs_lowmu_wheel_detect straight-line gate (|ay| < 35, or < 50 with 0x401043 b5/b6); maps from ZCP 817.3 0x400948 (-0x28)."
+00400968,label,DAT_00400968,abs_lat_accel_src,[I],818.3 listing (ABS low-mu analysis),Lateral acceleration source read by abs_lat_accel_update (0x0295D8); maps from ZCP 817.3 0x400990 (-0x28).
+00401038,label,DAT_00401038,abs_vref_speed,[C],818.3 listing (ABS low-mu analysis),ABS vehicle reference speed vref (0.01 km/h per LSB); fall step throttled to -8/-16 during low-mu latch; maps from ZCP 817.3 0x401068 (-0x30).
+0040103C,label,DAT_0040103c,abs_decel_est_state,[C],818.3 listing (ABS low-mu analysis),"Deceleration estimator FSM state bits (bits 3:2 front-ABS decel tracking, bits 1:0 phase); maps from ZCP 817.3 0x40106C (-0x30)."
+0040103D,label,DAT_0040103d,abs_ax_est,[C],818.3 listing (ABS low-mu analysis),"Signed 8-bit estimated vehicle deceleration [-128, 0] written by abs_decel_estimator (0x00304E) and compared against -75/-50 in abs_lowmu_axle_latch; maps from ZCP 817.3 0x40106D (-0x30)."
+00401042,label,DAT_00401042,abs_front_ax_est,[C],818.3 listing (ABS low-mu analysis),Front-wheel ABS deceleration estimate written by abs_front_decel_est (0x002D94); maps from ZCP 817.3 0x401072 (-0x30).
+00401043,label,DAT_00401043,abs_lowmu_axle_flags,[C],818.3 listing (ABS low-mu analysis),"Low-mu axle flags (bit 4 = both-front low-mu latch set by abs_lowmu_axle_latch 0x0038CA, bits 5/6 = lateral-g threshold modifiers); maps from ZCP 817.3 0x401073 (-0x30)."
+00401044,label,DAT_00401044,abs_lowmu_vref_timer,[C],818.3 listing (ABS low-mu analysis),Low-mu vref -8 fall-rate phase timer (reset on ABS exit at 0x002532); maps from ZCP 817.3 0x401074 (-0x30).
+00401048,label,DAT_00401048,abs_vref_slope_decel,[C],818.3 listing (ABS low-mu analysis),Secondary vref-slope deceleration estimate written every 4 ticks by abs_vref_slope_decel_est (0x00288C); maps from ZCP 817.3 0x401078 (-0x30).
+0040105C,label,DAT_0040105c,abs_lowmu_global_base,[C],818.3 listing (ABS low-mu analysis),"Base of global ABS/low-mu flag block (+4 = 0x401060 low-mu global flags, +5 = 0x401061 front-copy flags); maps from ZCP 817.3 0x40108C (-0x30)."
+00401060,label,DAT_00401060,abs_lowmu_global_flags,[C],818.3 listing (ABS low-mu analysis),"Global low-mu flags (0x40105C+4; bits 1, 4, 5 latched by abs_lowmu_axle_latch); maps from ZCP 817.3 0x401090 (-0x30)."
+00401061,label,DAT_00401061,abs_lowmu_front_copy_flags,[C],818.3 listing (ABS low-mu analysis),Global front low-mu mirror flags (0x40105C+5; bit 2 copied from FL/FR wheel+0x15 bit 2 at 0x00141E); maps from ZCP 817.3 0x401091 (-0x30).
+00401074,label,DAT_00401074,abs_awd_override_cfg_flags,[C],818.3 listing (ABS low-mu analysis),AWD longitudinal-G low-mu override config flags (bit 4 gates abs_lowmu_awd_ax_override 0x002198; unconditionally cleared on E46 M3); maps from ZCP 817.3 0x4010A4 (-0x30).
+004010C6,label,DAT_004010c6,abs_lowmu_hang_cnt,[C],818.3 listing (ABS low-mu analysis),Per-wheel [4] slow-recovery hang tick counter (low nibble >= 10/14 triggers wheel+0x15 b4 in abs_lowmu_wheel_detect); maps from ZCP 817.3 0x4010F6 (-0x30).
+004010D0,label,DAT_004010d0,abs_lowmu_sustained_cnt,[C],818.3 listing (ABS low-mu analysis),Per-wheel [4] sustained low-mu counter/flags (bits 3:1 >= 6 with wheel+0x2F >= 42 sets wheel+0x15 b0/b1); maps from ZCP 817.3 0x401100 (-0x30).
+00401700,label,DAT_00401700,abs_wheel_rec_fl,[C],818.3 listing (ABS low-mu analysis),"Per-wheel ABS state record array base (4 x 0x40 B: FL 0x401700, FR 0x401740, RL 0x401780, RR 0x4017C0; +0x15 low-mu flags b0/1/2/4, +0x18 speed 0.01 km/h, +0x2F sustained ctr, +0x37/+0x38 peak re-accel); identical address in ZCP 817.3."
