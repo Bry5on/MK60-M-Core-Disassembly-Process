@@ -324,3 +324,33 @@ Block 0 is **never touched** until the Recovery Bootloader is already sitting in
 | 10 | Every `PROG_BUF` verifies SRAM buffer CRC32 before enabling `EHV`; post-operation verification checks **all `N` blocks** (`CRC_BLOCK` `parity_err == 0` for written Blocks `>= 1`, `parity_err == 2` for Block 0, `CHECK_FF == 0xFFFFFFFF` for erased empty blocks, and unchanged `(crc32, parity_err)` for every untouched block including `stl_blk` and `N-1`) plus all CMFR bank shadow rows. | Host + MCU SBL |
 | 11 | **Universal `0x000002FC..0x000002FF` Parity-Test Cell Preservation:** Pre-install verifies `main@0x2FC == FFFFFFFF`, `par@0x1002FC == (1,1)`, and `CRC_BLOCK(0)` `perr == 2` before touching flash; `RBL_HV_KERN_ASM` preserves `0x0001` odd parity at `0x001002FC` & `0x001002FE` on every Block 0 write (`sbl-install-auto`, `sbl-flash`, `sbl-uninstall`). | Host + MCU `RBL_HV_KERN_ASM` |
 | 12 | **Hooked Block 0 Change Gate & Flash-Only Hook Install:** `sbl-flash` / `Flash Binary` pauses before erasing anything and requires explicit confirmation whenever Block 0 differs on an already-hooked module (highlighting `orig_vec[0]` changes); `Install Boot Hook` communicates strictly with a verified flash-resident Layer 2 (never Layer 1 in SRAM) so Block 0 can never be hooked to a missing bootloader. | Host CLI / GUI |
+
+---
+
+## Appendix A: Tight-SRAM Stage 0 Design (Unimplemented Reference)
+
+> **Status: Reference only — not implemented.** There is currently no practical use case for flashing smaller 4 KB SRAM modules that lack headroom for the normal Stage 1 loader. This appendix records the verified constraints and design so it could be implemented cleanly if a need ever arises.
+
+### A.1 Why Some 4 KB Modules Cannot Stage `STAGE1_ASM` Directly
+The standard OEM mfg staging layout on 4 KB SRAM (`SramLayout::sram_4k()`, modeled on R50 Mini `862.3`) places the primary code window at `0x00400C00..0x00400E9F` (`672 B`), above `862.3`'s `desc = 0x004009D2` and below `MBOX = 0x00400EA8`. That `672 B` window fits the full `~578 B` `STAGE1_ASM` takeover loader directly.
+
+Early 4 KB SRAM E46 builds with larger BSS (e.g., `805.3`: `CIR = 0xB7A6`, `EPEE = 1`, 256 KB CMFR flash, 4 KB SRAM `0x00400000..0x00401000`) place Level-3 `mfg_rx_descriptor` higher in SRAM (`desc = 0x00400DC6`, `mfg_rx_buf_end = 0x00400F00`), with active BSS up to `0x00400E78`:
+- Because `0xA6 'O'` jumps to `desc + *(u16*)desc + 6` using an **unsigned** 16-bit offset, `0x00400C00 < desc + 6` is unreachable.
+- Only the already-claimed `MBOX`/`DATA` ceiling (`0x00400E7C..0x00400FFF`, idle at Level 3) sits above active BSS — specifically `0x00400EC0..0x00400FF3` (`308 B`) above `MBOX`.
+- Compact read-only routines (`flash_discriminators.asm`, `flash_size_probe.asm`, `LFSR_SCAN_STUB_ASM`) fit cleanly inside this static `DATA`-tail fallback (`bench/core/src/ops.rs`), whereas the full `~578 B` `STAGE1_ASM` does not.
+
+### A.2 Stage 0 Takeover Design (`~120–160 B` → Existing Stage 1)
+Because SBL entry is a **one-way takeover** (it only reads the 16-byte arg header at `MBOX+0x00..0x0F`, never writes `DATA`, and never returns to OEM firmware), the full `308 B` static `DATA` region above `MBOX` is available to stage a minimal **Stage 0** loader that chains straight into the existing `512 B` `s1_body` (`stage1_body_bytes()` in `bench/core/src/sbl.rs`):
+
+1. **Stage & Verify Static (`ops.rs`):** Confirm `[stage_addr..stage_addr + len)` is static across 25 ms (`> 3 × 7 ms` ticks) via read-twice `0xA4 'U'`, stage the `~120–160 B` Stage 0 stub into `0x00400EC0..0x00400FF3` (no `DATA` headroom needed), write the 4 args at `MBOX+0x00..0x0F`, and trigger `0xA6 'O'`.
+2. **CPU Takeover (inside Stage 0):**
+   - Elevate to Supervisor mode (`mfcr r1, ss4`) and permanently mask `FE`/`IE` (`PSR` bits 4 and 6) — OEM firmware is frozen and all 4 KB of SRAM (`0x00400000..0x00401000`) is now owned exclusively by SBL.
+   - Read `(toucan_base, flash_size, sram_size, lfsr_tok_addr)` from `(r5, 0..12)` and snapshot live `(lfsr_tok, lfsr_state)` into `r8..r13` (identical to `STAGE1_ASM` entry).
+3. **Stream `s1_body` to `0x00400040`:**
+   - Send a 1-byte ready marker on SCI1 at the already-negotiated OEM mfg baud (e.g., 57,600–109,375 baud).
+   - Receive the exact `512 B` `s1_body` image straight into `0x00400040..0x0040023F` (`~47–89 ms` on the wire) followed by a 2-byte `sum16`, issuing Safety ASIC keep-alive kicks as needed if the transfer spans a `~7 ms` kick interval.
+   - On `sum16` mismatch, reply with an error byte and loop to accept a retry; on match, reply OK and jump to `0x00400040`.
+4. **Reuse Existing Pipeline Unchanged:** From `0x00400040` onward, the existing `s1_body` zeros all 4 KB SRAM, initializes `VBR`/`SP`/Safety ASIC keep-alive, receives Layer 1 Stage 2 at `0x00400240`, and runs the normal SBL protocol unchanged.
+
+### A.3 Flash-Layout Caveat for Full-Image 256 KB Modules
+Even with Stage 0 providing transient SRAM SBL access (for `dump-shadow --no-rbl` or raw bench flashing), 256 KB E46 images like `805.3` occupy Blocks `0..7` (`0x00000..0x399CF` plus a 9-byte `PROD` tag at `0x3FFF7..0x3FFFF`) and therefore have **no empty 32 KB block** for a resident flash Layer 2 Recovery Bootloader (`RBL3`). Flashing such a module directly via transient SRAM SBL would require a dedicated `--no-rbl` bench-only flash flow (with no power-loss recovery during Block 0 unless converting the unit to a smaller 4 KB image like `862.3` that leaves Block 6 erased `0xFF` so `RBL3` can be installed first).
