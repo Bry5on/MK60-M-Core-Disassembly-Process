@@ -1585,9 +1585,9 @@ fn mfg_reply_is_ack(rx: &[u8], echo: &[u8]) -> bool {
 
 /// Bulk-verify `expected` (4-byte padded) at `target_addr` via `0xA4 'U'` (32 B chunks, safely
 /// under MK60's 36 B / 38 B `0xA4 'U'` firmware cap on 862.3 / 817.3) and patch any mismatched
-/// 32-bit word via `write_word_verified`. Returns `Some(patched_words)` when 100% verified, or
-/// `None` if a word could not be patched.
-fn verify_and_patch_sram(br: &mut Bridge, target_addr: u32, expected: &[u8]) -> Option<usize> {
+/// 32-bit word via `write_word_verified`. Returns `Ok(patched_words)` when 100% verified, or
+/// `Err(bad_addr)` with the first word address that could not be written/verified.
+fn verify_and_patch_sram(br: &mut Bridge, target_addr: u32, expected: &[u8]) -> Result<usize, u32> {
     debug_assert_eq!(expected.len() % 4, 0);
     let mut off = 0usize;
     let mut patched = 0usize;
@@ -1617,8 +1617,9 @@ fn verify_and_patch_sram(br: &mut Bridge, target_addr: u32, expected: &[u8]) -> 
                 b[w..w + 4] == expected[off + w..off + w + 4]
             });
             if !matches {
-                if write_word_verified(br, chunk_addr + w as u32, exp_word) != exp_word {
-                    return None;
+                let bad_addr = chunk_addr + w as u32;
+                if write_word_verified(br, bad_addr, exp_word) != exp_word {
+                    return Err(bad_addr);
                 }
                 patched += 1;
             }
@@ -1626,7 +1627,40 @@ fn verify_and_patch_sram(br: &mut Bridge, target_addr: u32, expected: &[u8]) -> 
         }
         off += take;
     }
-    Some(patched)
+    Ok(patched)
+}
+
+/// Read `[addr..addr+len)` twice via `0xA4 'U'` spaced 25 ms apart (> 3 MK60 7 ms ticks) and
+/// return `true` only if both full reads succeed and match byte-for-byte. Used before the
+/// tight-SRAM DATA-tail fallback so we never overwrite a live BSS/ISR variable on unseen modules.
+fn verify_sram_window_static(br: &mut Bridge, addr: u32, len: usize) -> bool {
+    let read_all = |br: &mut Bridge| -> Option<Vec<u8>> {
+        let mut buf = Vec::with_capacity(len);
+        let mut off = 0usize;
+        while off < len {
+            let take = (len - off).min(32);
+            let chunk_addr = addr + off as u32;
+            let read = mfg_read_reply(br, chunk_addr, take as u8).or_else(|| {
+                br.kline_reset().ok();
+                std::thread::sleep(Duration::from_millis(10));
+                mfg_read_reply(br, chunk_addr, take as u8)
+            });
+            match read {
+                Some((0x72, b)) if b.len() >= take => buf.extend_from_slice(&b[..take]),
+                _ => return None,
+            }
+            off += take;
+        }
+        Some(buf)
+    };
+    let Some(first) = read_all(br) else {
+        return false;
+    };
+    std::thread::sleep(Duration::from_millis(25));
+    let Some(second) = read_all(br) else {
+        return false;
+    };
+    first == second
 }
 
 /// Stage `bytes` into guaranteed-free upper SRAM at `target_addr` and arm `0xA6 'O'` to jump
@@ -1643,20 +1677,32 @@ fn stage_to_upper_sram(
     bytes: &[u8],
     verbose_sink: Option<Sink>,
 ) -> bool {
-    stage_to_upper_sram_stats(br, desc, target_addr, bytes, verbose_sink).is_some()
+    stage_to_upper_sram_stats(br, desc, target_addr, bytes, verbose_sink).is_ok()
 }
 
-/// Like [`stage_to_upper_sram`], returning `Some((ack_blocks, total_blocks, patched_words))` on
-/// success so callers can log staging telemetry if a fallback occurs.
+/// Like [`stage_to_upper_sram`], returning `Ok((ack_blocks, total_blocks, patched_words))` on
+/// success or `Err(reason)` describing the exact failing step.
 fn stage_to_upper_sram_stats(
     br: &mut Bridge,
     desc: u32,
     target_addr: u32,
     bytes: &[u8],
     verbose_sink: Option<Sink>,
-) -> Option<(usize, usize, usize)> {
-    if target_addr < desc + 6 || target_addr % 4 != 0 || (target_addr - (desc + 6)) > 0xFFFF {
-        return None;
+) -> Result<(usize, usize, usize), String> {
+    let min_target = desc.saturating_add(6);
+    if target_addr < min_target {
+        return Err(format!(
+            "target 0x{target_addr:08X} lies below desc+6 (0x{min_target:08X}; unsigned desc[0] jump cannot go backwards)"
+        ));
+    }
+    if target_addr % 4 != 0 {
+        return Err(format!("target 0x{target_addr:08X} is not 4-byte aligned"));
+    }
+    if target_addr - min_target > 0xFFFF {
+        return Err(format!(
+            "jump offset 0x{:X} from desc+6 (0x{min_target:08X}) to 0x{target_addr:08X} exceeds u16",
+            target_addr - min_target
+        ));
     }
     let mut padded = bytes.to_vec();
     while padded.len() % 4 != 0 {
@@ -1690,11 +1736,12 @@ fn stage_to_upper_sram_stats(
         }
         off += take;
     }
-    let patched = verify_and_patch_sram(br, target_addr, &padded)?;
+    let patched = verify_and_patch_sram(br, target_addr, &padded)
+        .map_err(|bad_addr| format!("SRAM write/verify failed at 0x{bad_addr:08X}"))?;
     if !arm_desc_jump(br, desc, target_addr, verbose_sink) {
-        return None;
+        return Err(format!("0xA6 K/L/K arm_desc_jump (desc 0x{desc:08X} -> 0x{target_addr:08X}) got no 0x01 reply"));
     }
-    Some((ack_blocks, total_blocks, patched))
+    Ok((ack_blocks, total_blocks, patched))
 }
 
 /// Write a 32-bit `value` to RAM `addr` via `0xA5 'R'` and READ IT BACK (`0xA4 'U'`) to confirm it landed,
@@ -1825,7 +1872,6 @@ pub fn mfg_exec_routine_on_live_session(
     };
     let mbox = layout.mbox_addr; // mailbox header, pinned against detected SRAM ceiling
     let start_addr = layout.mbox_start; // DATA buffer base (= mbox + MBOX_HDR)
-    let end_addr = layout.buf_end;
     let code_room = mbox.saturating_sub(desc + 6);
 
     if args.len() > 4 {
@@ -1841,6 +1887,11 @@ pub fn mfg_exec_routine_on_live_session(
     let mut staged = match stage_routine_auto(br, layout, desc, routine, kline_stage, verbose, sink)? {
         Some(s) => s,
         None => return Ok(()),
+    };
+    let end_addr = if staged.stage_addr > start_addr && staged.stage_addr < layout.buf_end {
+        staged.stage_addr
+    } else {
+        layout.buf_end
     };
 
     // Write the general arg array (arg0..argN) into the mailbox header (MBOX+4*i). Zero all four slots
@@ -1902,7 +1953,7 @@ pub fn mfg_exec_routine_on_live_session(
         )));
         if let Some((plen, sum16)) = can_upload_payload(br, layout, desc, toucan, load_addr, routine, sink)? {
             staged.can_loaded = Some((toucan, hdr_addr, load_addr, plen, sum16));
-            if staged.stage_desc(br, verbose, sink) {
+            if staged.stage_desc(br, verbose, sink).is_ok() {
                 let _ = write_user_args(br);
                 let _ = mfg_tx_one_quiet(br, &staged.o_exec);
                 std::thread::sleep(Duration::from_millis(100));
@@ -2157,6 +2208,44 @@ impl SramLayout {
         }
     }
 
+    /// Minimum untouched DATA buffer bytes preserved ahead of a tight-SRAM DATA-tail fallback.
+    const MIN_FALLBACK_DATA_HEADROOM: u32 = 64;
+
+    /// Choose the K-line upper-SRAM staging address for `combined_len` bytes (including the
+    /// `r5 = MBOX` prologue).
+    ///
+    /// - **Primary:** `self.can_user_load_addr` (`0x401428` on 6 KB, `0x400C00` on 4 KB) whenever
+    ///   `desc + 6 <= self.can_user_load_addr` (zero behavior change on all existing layouts).
+    /// - **Fallback:** when `desc + 6 > self.can_user_load_addr` (e.g. early 4 KB SRAM E46 builds
+    ///   like `805.3`, where `desc = 0x00400DC6`), stage compact routines in the top tail of the
+    ///   already-claimed `DATA` buffer (`align4_down(self.can_verify_hdr_addr - padded_len)`),
+    ///   preserving at least `MIN_FALLBACK_DATA_HEADROOM` (64 B) after `self.mbox_start` and
+    ///   touching zero bytes outside `MBOX`/`DATA`.
+    fn select_kline_stage_addr(self, desc: u32, combined_len: usize) -> Result<(u32, bool), String> {
+        let padded_len = ((combined_len + 3) & !3) as u32;
+        if desc.saturating_add(6) <= self.can_user_load_addr {
+            if combined_len > self.can_user_load_max {
+                return Err(format!(
+                    "routine too large for upper-SRAM staging - {combined_len} B (incl. r5=MBOX prologue) exceeds {}-byte upper-SRAM window at 0x{:08X}.",
+                    self.can_user_load_max, self.can_user_load_addr
+                ));
+            }
+            return Ok((self.can_user_load_addr, false));
+        }
+        let ceiling = self.can_verify_hdr_addr & !3;
+        let floor = (self.mbox_start + Self::MIN_FALLBACK_DATA_HEADROOM)
+            .max((desc.saturating_add(6) + 3) & !3);
+        let max_fit = ceiling.saturating_sub(floor);
+        if padded_len > max_fit {
+            return Err(format!(
+                "routine too large for tight-SRAM DATA-tail fallback (desc 0x{desc:08X} > primary 0x{:08X}) - {combined_len} B (padded {padded_len} B) exceeds {max_fit}-byte safe tail 0x{floor:08X}..0x{ceiling:08X}.",
+                self.can_user_load_addr
+            ));
+        }
+        let addr = (ceiling - padded_len) & !3;
+        Ok((addr, true))
+    }
+
     /// Retarget `CAN_STREAM_ASM` for this SRAM layout (MBOX + 1 KB-aligned VBR), TouCAN channel,
     /// and live-tick cutoff (`max_slot`: 4 on-car = 1.75 ms margin before slot 6; 5 on bench).
     fn retarget_stream_asm(self, toucan: ToucanChannel, max_slot: u8) -> String {
@@ -2176,10 +2265,16 @@ impl SramLayout {
 }
 
 /// Safely auto-detect 4 KB vs 6 KB SRAM using ONLY a read-only `0xA4 'U'` probe at `0x00401000`.
-/// Directly proven on 862.3 (4 KB SRAM): `0xA4 'U'` on unmapped `0x00401000` returns no reply and
-/// keeps the MCU alive, whereas `0xA5 'R'` writes to unmapped SRAM hang the MCU.
+/// Directly proven on 862.3 & 805.3 (4 KB SRAM): `0xA4 'U'` on unmapped `0x00401000` returns no
+/// reply and keeps the MCU alive, whereas `0xA5 'R'` writes to unmapped SRAM hang the MCU.
+/// Retries once on miss so a single transient K-line glitch never misclassifies 6 KB as 4 KB.
 pub(crate) fn detect_sram_layout(br: &mut Bridge, sink: Option<Sink>) -> SramLayout {
-    let layout = match mfg_read_reply_probe(br, 0x0040_1000, 4) {
+    let probe = mfg_read_reply_probe(br, 0x0040_1000, 4).or_else(|| {
+        br.kline_reset().ok();
+        std::thread::sleep(Duration::from_millis(15));
+        mfg_read_reply_probe(br, 0x0040_1000, 4)
+    });
+    let layout = match probe {
         Some((0x72, b)) if b.len() >= 4 => {
             let non_zero = b[..4].iter().any(|&x| x != 0);
             SramLayout::sram_6k(non_zero)
@@ -2238,9 +2333,9 @@ fn discover_desc_zero_overflow(br: &mut Bridge, layout: SramLayout) -> Option<u3
         return None;
     }
     let candidates: &[u32] = if layout.is_6k {
-        &[0x0040_1172, 0x0040_11AA, 0x0040_0D92] // 817.3/818.3/813.3, 820.3, 870.3
+        &[0x0040_1172, 0x0040_11AA, 0x0040_0D92, 0x0040_0DC6] // 817.3/818.3/813.3, 820.3, 870.3, 811.3
     } else {
-        &[0x0040_09D2] // 862.3
+        &[0x0040_09D2, 0x0040_0DC6] // 862.3, 805.3
     };
     for &cand in candidates {
         if let Some((0x72, b)) = mfg_read_reply(br, cand - 2, 8) {
@@ -2418,11 +2513,6 @@ pub fn mfg_loop_exec_on_live_session(
     };
     let mbox = layout.mbox_addr; // mailbox header, pinned against detected SRAM ceiling
     let start_arg = layout.mbox_start; // DATA buffer base (= mbox + MBOX_HDR; derived in-routine)
-    let end_arg = layout.buf_end;
-    sink(Event::Log(format!(
-        "  DATA buffer 0x{start_arg:08X}..0x{end_arg:08X} ({} bytes, auto).",
-        end_arg - start_arg
-    )));
 
     // Stage the routine once BEFORE writing user args (CAN loader by default on Gauge.S,
     // upper-SRAM K-line staging on cable / --kline-stage; CAN is closed before returning).
@@ -2430,6 +2520,15 @@ pub fn mfg_loop_exec_on_live_session(
         Some(s) => s,
         None => return Ok(()),
     };
+    let end_arg = if staged.stage_addr > start_arg && staged.stage_addr < layout.buf_end {
+        staged.stage_addr
+    } else {
+        layout.buf_end
+    };
+    sink(Event::Log(format!(
+        "  DATA buffer 0x{start_arg:08X}..0x{end_arg:08X} ({} bytes, auto).",
+        end_arg - start_arg
+    )));
 
     // Per-pass exec: write the 0x10 header word = clear STATUS/COUNT/DONE and set the PASS byte (0x13) to
     // the SKIP request (1 = the routine must step past the dead address in arg0 before resuming; 0 =
@@ -3554,14 +3653,14 @@ pub(crate) struct StagedRoutine {
 }
 
 impl StagedRoutine {
-    fn stage_desc(&self, br: &mut Bridge, verbose: bool, sink: Sink) -> bool {
-        if !stage_to_upper_sram(br, self.desc, self.stage_addr, &self.stage_bytes, verbose.then_some(sink)) {
-            return false;
-        }
+    fn stage_desc(&self, br: &mut Bridge, verbose: bool, sink: Sink) -> Result<(), String> {
+        stage_to_upper_sram_stats(br, self.desc, self.stage_addr, &self.stage_bytes, verbose.then_some(sink))?;
         if let Some((_, hdr_addr, addr, plen, sum16)) = self.can_loaded {
-            return write_can_verify_hdr(br, hdr_addr, addr, plen, sum16);
+            if !write_can_verify_hdr(br, hdr_addr, addr, plen, sum16) {
+                return Err(format!("failed to write CAN_VERIFY_HDR at 0x{hdr_addr:08X}"));
+            }
         }
-        true
+        Ok(())
     }
 }
 
@@ -3748,7 +3847,7 @@ fn run_parity_clear_once(br: &mut Bridge, layout: SramLayout, desc: u32, toucan:
     let mut clear_combined = mcore_build_u32(5, 6, mbox);
     clear_combined.extend_from_slice(&clear_routine);
     let t0 = Instant::now();
-    if let Some((ack_blks, tot_blks, patched)) =
+    if let Ok((ack_blks, tot_blks, patched)) =
         stage_to_upper_sram_stats(br, desc, layout.helper_stage_addr, &clear_combined, None)
     {
         if patched > 0 || ack_blks < tot_blks {
@@ -3790,6 +3889,12 @@ pub(crate) fn stage_routine_auto(
         sink(Event::Log("  K+DCAN cable: using K-line upper-SRAM staging.".into()));
     } else if kline_stage {
         sink(Event::Log("  --kline-stage: using K-line upper-SRAM staging.".into()));
+    } else if desc.saturating_add(6) > layout.can_user_load_addr {
+        sink(Event::Log(format!(
+            "  primary CAN load window 0x{:08X} lies below desc+6 (0x{:08X}); skipping CAN probe and using K-line DATA-tail fallback.",
+            layout.can_user_load_addr,
+            desc.saturating_add(6)
+        )));
     } else if routine.len() <= layout.can_user_load_max {
         if probe_can_load_window(br, layout) {
             let (toucan, _was_halted) = detect_toucan_channel(br, layout, desc, sink)?;
@@ -3821,8 +3926,10 @@ pub(crate) fn stage_routine_auto(
             o_exec,
             can_loaded: Some((toucan, hdr_addr, load_addr, plen, sum16)),
         };
-        if !staged.stage_desc(br, verbose, sink) {
-            sink(Event::Log(format!("  failed to stage CAN_VERIFY_JUMP_ASM at 0x{stage_addr:08X} / header at 0x{hdr_addr:08X}.")));
+        if let Err(err) = staged.stage_desc(br, verbose, sink) {
+            sink(Event::Log(format!(
+                "  failed to stage CAN_VERIFY_JUMP_ASM at 0x{stage_addr:08X} / header at 0x{hdr_addr:08X}: {err}."
+            )));
             return Ok(None);
         }
         sink(Event::Log(format!(
@@ -3831,27 +3938,44 @@ pub(crate) fn stage_routine_auto(
         return Ok(Some(staged));
     }
 
-    // K-line upper-SRAM staging (zero bytes written past desc+5; fits up to layout.can_user_load_max).
+    // K-line upper-SRAM staging (zero bytes written past desc+5; falls back to the static top
+    // tail of DATA only when desc+6 exceeds layout.can_user_load_addr, e.g. 4 KB 805.3).
     let mut combined = mcore_build_u32(5, 6, mbox);
     combined.extend_from_slice(routine);
-    if combined.len() > layout.can_user_load_max {
+    let (stage_addr, used_fallback) = match layout.select_kline_stage_addr(desc, combined.len()) {
+        Ok(v) => v,
+        Err(msg) => {
+            sink(Event::Log(format!("  {msg}")));
+            return Ok(None);
+        }
+    };
+    if used_fallback {
+        let padded_len = (combined.len() + 3) & !3;
+        if !verify_sram_window_static(br, stage_addr, padded_len) {
+            sink(Event::Log(format!(
+                "  tight-SRAM DATA-tail fallback aborted: 0x{stage_addr:08X}..0x{:08X} is unreadable or actively changing between ticks (live BSS/ISR).",
+                stage_addr + padded_len as u32
+            )));
+            return Ok(None);
+        }
         sink(Event::Log(format!(
-            "  routine too large for upper-SRAM staging - {} B (incl. r5=MBOX prologue) exceeds {}-byte upper-SRAM window at 0x{:08X}.",
-            combined.len(), layout.can_user_load_max, layout.can_user_load_addr
+            "  tight-SRAM fallback (desc 0x{desc:08X} > primary 0x{:08X}): staging {} B in static DATA tail 0x{stage_addr:08X}..0x{:08X} ({} B DATA headroom).",
+            layout.can_user_load_addr,
+            combined.len(),
+            stage_addr + padded_len as u32,
+            stage_addr.saturating_sub(layout.mbox_start)
         )));
-        return Ok(None);
     }
     let staged = StagedRoutine {
         desc,
-        stage_addr: layout.can_user_load_addr,
+        stage_addr,
         stage_bytes: combined,
         o_exec,
         can_loaded: None,
     };
-    if !staged.stage_desc(br, verbose, sink) {
+    if let Err(err) = staged.stage_desc(br, verbose, sink) {
         sink(Event::Log(format!(
-            "  failed to stage routine in upper SRAM at 0x{:08X}.",
-            layout.can_user_load_addr
+            "  failed to stage routine in upper SRAM at 0x{stage_addr:08X}: {err}."
         )));
         return Ok(None);
     }
@@ -3906,7 +4030,7 @@ fn can_upload_payload(
     br.can_close().ok();
     br.set_timeout(Duration::from_millis(20));
     let stage_t0 = Instant::now();
-    let Some((ack_blks, tot_blks, patched)) =
+    let Ok((ack_blks, tot_blks, patched)) =
         stage_to_upper_sram_stats(br, desc, layout.can_loader_addr, &loader_combined, None)
     else {
         return Ok(None);
@@ -6780,5 +6904,47 @@ mod tests {
                 assert_eq!(dec_bad.mode, super::CustomMode::Stock);
             }
         }
+    }
+
+    #[test]
+    fn tight_sram_data_tail_fallback_selection() {
+        let l4 = super::SramLayout::sram_4k();
+        let l6 = super::SramLayout::sram_6k(false);
+        let prol4 = mcore_build_u32(5, 6, l4.mbox_addr).len();
+        let prol6 = mcore_build_u32(5, 6, l6.mbox_addr).len();
+
+        // 862.3 (4 KB, desc = 0x4009D2): stays on primary 0x400C00 (zero behavior change).
+        assert_eq!(l4.select_kline_stage_addr(0x0040_09D2, 124), Ok((0x0040_0C00, false)));
+        assert_eq!(l4.select_kline_stage_addr(0x0040_09D2, l4.can_user_load_max), Ok((0x0040_0C00, false)));
+        assert!(l4.select_kline_stage_addr(0x0040_09D2, l4.can_user_load_max + 2).is_err());
+
+        // 6 KB builds (817.3 / 820.3 / 811.3): always stay on primary 0x401428.
+        for desc in [0x0040_1172, 0x0040_11AA, 0x0040_0DC6, 0x0040_0D92] {
+            assert_eq!(l6.select_kline_stage_addr(desc, 124 + prol6), Ok((0x0040_1428, false)));
+        }
+
+        // 805.3 (4 KB, desc = 0x400DC6 > 0x400C00): compact routines land in static DATA tail.
+        let disc_asm = crate::masm::assemble(include_str!("../../examples/asm/flash_discriminators.asm")).unwrap();
+        let (addr_disc, fb_disc) = l4
+            .select_kline_stage_addr(0x0040_0DC6, disc_asm.len() + prol4)
+            .expect("flash_discriminators.asm must fit in 805.3 DATA-tail fallback");
+        assert!(fb_disc);
+        assert_eq!(addr_disc % 4, 0);
+        assert!(addr_disc >= 0x0040_0DC6 + 6);
+        assert!(addr_disc - l4.mbox_start >= 128, "flash_discriminators DATA headroom should be >= 128 B");
+        let _ = super::exec_jump_frames(0x0040_0DC6, addr_disc);
+
+        let size_asm = crate::masm::assemble(include_str!("../../examples/asm/flash_size_probe.asm")).unwrap();
+        let (addr_size, fb_size) = l4
+            .select_kline_stage_addr(0x0040_0DC6, size_asm.len() + prol4)
+            .expect("flash_size_probe.asm must fit in 805.3 DATA-tail fallback");
+        assert!(fb_size);
+        assert_eq!(addr_size % 4, 0);
+        assert!(addr_size >= 0x0040_0DC6 + 6);
+        assert!(addr_size - l4.mbox_start >= 64, "flash_size_probe DATA headroom must be >= 64 B (uses 48 B)");
+        let _ = super::exec_jump_frames(0x0040_0DC6, addr_size);
+
+        // Oversized routine (e.g. ~550 B SBL Stage 1) must be refused cleanly on 805.3.
+        assert!(l4.select_kline_stage_addr(0x0040_0DC6, 550).is_err());
     }
 }
