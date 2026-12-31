@@ -56,12 +56,14 @@ struct Cli {
 
 /// `mfg-loop --data` selector; maps 1:1 to `ops::LoopData` so the CLI shares the GUI's consumer + fault
 /// policy (save stops on a fault to keep the dump contiguous; sweep/none skip faults).
+#[cfg(feature = "dev-tools")]
 #[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
 enum DataMode {
     Save,
     Sweep,
     None,
 }
+#[cfg(feature = "dev-tools")]
 impl DataMode {
     fn to_loop_data(self) -> ops::LoopData {
         match self {
@@ -84,6 +86,7 @@ enum Cmd {
         no_backup: bool,
     },
     /// Listen-only: print the unique CAN ids seen
+    #[cfg(feature = "dev-tools")]
     Sniff {
         #[arg(long, default_value_t = 3000)]
         ms: u64,
@@ -98,6 +101,7 @@ enum Cmd {
     },
     /// Send a raw KWP2000/UDS request over K-line; the tool frames + checksums it for you (e.g. `kwp "1A 94"`,
     /// `kwp "27 FC 12 34"`).
+    #[cfg(feature = "dev-tools")]
     Kwp {
         /// Service bytes in hex: `10 87`, `21 06`, `1A 94`, `27 FC <key>` (spaces/0x optional).
         bytes: String,
@@ -121,22 +125,27 @@ enum Cmd {
         set: Option<u8>,
     },
     /// Relay (EE MOSFET) ON - energise the module's switched ignition (FW >= 0x0012).
+    #[cfg(feature = "dev-tools")]
     #[command(name = "relay-on")]
     RelayOn,
     /// Relay (EE MOSFET) OFF (FW >= 0x0012).
+    #[cfg(feature = "dev-tools")]
     #[command(name = "relay-off")]
     RelayOff,
     /// Read the A5 ignition-feedback once: prints line mV / voltage (FW >= 0x0012; line mV since 0x0014).
+    #[cfg(feature = "dev-tools")]
     #[command(name = "adc-read")]
     AdcRead,
     /// mfg end-session: close the K-line and drop KL15/the relay to power the module down after a keep-alive
     /// run.
+    #[cfg(feature = "dev-tools")]
     #[command(name = "mfg-end-session")]
     MfgEndSession,
     /// mfg raw: enter the session, optionally raise to level 3 (--raise), then send ONE arbitrary framed
     /// mfg command and print the tagged reply. BYTES = class + sub + params as hex (the tool appends len +
     /// checksum), e.g. `mfg-raw "A0 31"` = class 0xA0 sub '1' (session info). For empirically probing the
     /// protocol. Read-only unless the payload writes; a command that hangs the module needs a KL30 cycle.
+    #[cfg(feature = "dev-tools")]
     #[command(name = "mfg-raw")]
     MfgRaw {
         /// Payload as hex bytes: class, sub, params. e.g. "A0 31" (0xA0 '1'); sub/params are usually ASCII ('1' = 0x31).
@@ -158,6 +167,7 @@ enum Cmd {
     },
     /// mfg dump: stream 0xA4 'U' reads from --addr for --len bytes into --out (.bin), in one persistent mfg
     /// session (re-entering on any drop). The firmware dump over the OBD K-line.
+    #[cfg(feature = "dev-tools")]
     #[command(name = "mfg-dump")]
     MfgDump {
         #[arg(long, default_value = "0x00000000", value_parser = parse_hex32)]
@@ -186,6 +196,7 @@ enum Cmd {
     /// routine is M-CORE assembly (--asm) or raw hex (--routine) and MUST end in `jmp r15` (00 CF). Pass
     /// --no-mailbox-setup to run it raw (no setup, no read-back - inspect memory yourself). Arbitrary code at
     /// the 'O' handler's privilege - a bad routine can HANG the module (KL30 power cycle to recover).
+    #[cfg(feature = "dev-tools")]
     #[command(name = "mfg-exec-routine")]
     MfgExecRoutine {
         /// Routine as M-CORE assembly: statements separated by newline or `;`, `#` starts a comment.
@@ -231,6 +242,7 @@ enum Cmd {
     /// on a fault to keep the dump contiguous); sweep = log addr=value per 16-bit sample (SKIPS faults);
     /// none = per-pass status only (skips faults). A hang stops + reports where to resume. Same mailbox
     /// contract and shared logic as the GUI Loop mode.
+    #[cfg(feature = "dev-tools")]
     #[command(name = "mfg-loop")]
     MfgLoop {
         /// Routine as M-CORE assembly (newline/';'-separated, '#' = comment).
@@ -270,6 +282,7 @@ enum Cmd {
     },
     /// mfg-can-dump: high-speed 500 kbps TouCAN memory dump via Gauge.S (K-line stages + triggers 1 KB
     /// bursts on MB15 / IDs 0x680..0x69F while Gauge.S ACKs and captures CAN frames). ~100x+ faster than K-line.
+    #[cfg(feature = "dev-tools")]
     #[command(name = "mfg-can-dump")]
     MfgCanDump {
         /// Start address (hex, halfword-aligned; default 0x00000000).
@@ -339,6 +352,9 @@ enum Cmd {
         /// Install Layer 2 only without modifying Block 0 (leaves Block 0 100% stock; skips prompt).
         #[arg(long, conflicts_with = "hook")]
         no_hook: bool,
+        /// Re-flash Layer 2 even if the installed Recovery Bootloader already matches the latest CRC.
+        #[arg(long)]
+        force: bool,
         #[arg(long, default_value_t = 500)]
         off_ms: u64,
         #[arg(long, default_value_t = 10000)]
@@ -378,6 +394,7 @@ enum Cmd {
     },
     /// Bench/car read-only full-duplex CAN + USB-CDC stress test: uses the MK60's own ~430 fps normal-app
     /// telemetry as background RX traffic while blasting LOAD_BUF-shaped 64-frame TX bursts (zero flash writes).
+    #[cfg(feature = "dev-tools")]
     #[command(name = "can-stress")]
     CanStress {
         /// Number of 64-frame TX bursts to send (default 100 = 6,500 TX frames).
@@ -389,25 +406,6 @@ enum Cmd {
         /// Skip sending the MK60 wake keepalive burst (use when already awake on car).
         #[arg(long)]
         no_wake: bool,
-    },
-    /// Update an installed Layer 2 Recovery Bootloader in-place via 0x0E CHAIN_SRAM
-    /// (zero OEM mfg knock, Block 0 untouched, works even if app Blocks 1..3 are erased).
-    #[command(name = "sbl-update")]
-    SblUpdate {
-        /// Do not cycle the KL15 relay before knocking.
-        #[arg(long)]
-        no_cycle: bool,
-        /// Force K-line-only transport (skip CAN_PROBE upgrade).
-        #[arg(long)]
-        kline_only: bool,
-        /// Re-flash even if the installed Recovery Bootloader already matches the latest CRC.
-        #[arg(long)]
-        force: bool,
-        /// Initial K-line knock baud (default 9600; pass 4800 to recover a 14 MHz RFD=1 image).
-        #[arg(long, default_value_t = 9600)]
-        knock_baud: u32,
-        #[arg(long, default_value_t = 500)]
-        off_ms: u64,
     },
     /// Phase 3: Block-diff flash an application .bin via the installed Layer 2 Recovery Bootloader
     /// (preserves Block 0 hook, uses PROG_MULTI with automatic PROG_BUF fallback, enforces shadow save/restore).
@@ -436,6 +434,7 @@ enum Cmd {
         #[arg(long)]
         allow_block0: bool,
         /// Power-loss recovery drill: intentionally drop KL15 relay immediately after erasing this block index.
+        #[cfg(feature = "dev-tools")]
         #[arg(long)]
         abort_after_erase_block: Option<u8>,
         #[arg(long, default_value_t = 500)]
@@ -473,9 +472,48 @@ enum Cmd {
         /// Skip the 9600-baud RBL knock and enter OEM manufacturing mode directly (saves one ignition cycle on stock or unhooked modules).
         #[arg(long)]
         no_rbl: bool,
+        /// Opt in to the tight-SRAM Stage 0 loader when the module's descriptor overlaps Stage 1 (e.g. 4 KB 805.3).
+        #[cfg(feature = "dev-tools")]
+        #[arg(long)]
+        stage0: bool,
         /// Use fast 500 kbps CAN (Gauge.S only); defaults to off (stepped-up K-line).
         #[arg(long)]
         can: bool,
+        #[arg(long, default_value_t = 500)]
+        off_ms: u64,
+        #[arg(long, default_value_t = 10000)]
+        threshold_mv: u16,
+    },
+    /// Bench-only CMFR flash endurance stress test on a single sacrificial 32 KB block (e.g. Block 5 on 805.3 / 862.3).
+    ///
+    /// Permanently refuses Block 0 / Block 8 (shadow rows), the RBL home block, and the last block.
+    /// Alternates 0x0001 / 0x0002 patterns (100% parity + 93.75%/cycle main bit flips) and logs per-cycle
+    /// erase pulses, total & worst-chunk program pulses, timings, vbat_mv, CRC_BLOCK/perr, and status to CSV
+    /// (flushed every cycle; auto-resumes cycle numbers if the CSV already exists).
+    #[cfg(feature = "dev-tools")]
+    #[command(name = "sbl-endurance-test")]
+    SblEnduranceTest {
+        /// Sacrificial 32 KB block index to cycle (required; refuses Block 0/8, RBL home block, and last block).
+        #[arg(long)]
+        block: u8,
+        /// Number of erase + 32 KB program + verify cycles to run in this session (required).
+        #[arg(long)]
+        cycles: u32,
+        /// CSV log file path (required; auto-appends and resumes cycle numbering if it already exists).
+        #[arg(long)]
+        csv: String,
+        /// Skip the 9600-baud RBL knock and enter OEM manufacturing mode directly (recommended on stock 805.3).
+        #[arg(long)]
+        no_rbl: bool,
+        /// Opt in to the tight-SRAM Stage 0 loader when the module's descriptor overlaps Stage 1 (e.g. 4 KB 805.3).
+        #[arg(long)]
+        stage0: bool,
+        /// Use fast 500 kbps CAN (Gauge.S only); defaults to off (stepped-up K-line).
+        #[arg(long)]
+        can: bool,
+        /// Keep running remaining cycles even after a cycle reports ERR_ERASE / ERR_PROG / ERR_VERIFY / perr != 0.
+        #[arg(long)]
+        continue_on_error: bool,
         #[arg(long, default_value_t = 500)]
         off_ms: u64,
         #[arg(long, default_value_t = 10000)]
@@ -493,6 +531,7 @@ enum Cmd {
     },
     /// Assemble M-CORE assembly to hex bytes (offline; no device). The local assembler behind
     /// `mfg-exec-routine --asm`; also the primitive the masm-bless Ghidra harness uses.
+    #[cfg(feature = "dev-tools")]
     #[command(name = "masm")]
     Masm {
         /// Assembly source (statements separated by newline or ';', '#' = comment).
@@ -507,6 +546,7 @@ enum Cmd {
     },
 }
 
+#[cfg(feature = "dev-tools")]
 fn parse_hex32(s: &str) -> Result<u32, std::num::ParseIntError> {
     u32::from_str_radix(s.trim_start_matches("0x"), 16)
 }
@@ -640,6 +680,7 @@ fn main() -> Result<()> {
         }
         return Ok(());
     }
+    #[cfg(feature = "dev-tools")]
     if let Cmd::Masm { asm, asm_file, out } = &cli.cmd {
         let src = match (asm, asm_file) {
             (Some(a), None) => a.clone(),
@@ -654,6 +695,7 @@ fn main() -> Result<()> {
         }
         return Ok(());
     }
+    #[cfg(feature = "dev-tools")]
     if matches!(cli.cmd, Cmd::MfgCanDump { .. }) && cli.link != Link::Gauges {
         anyhow::bail!(
             "mfg-can-dump requires --link gauges (Gauge.S); K+DCAN cables do not support simultaneous K-line + CAN. Use `mfg-dump` instead."
@@ -743,6 +785,7 @@ fn main() -> Result<()> {
             None => println!("no reply from dongle"),
         },
         Cmd::FlashFw { .. } => unreachable!("flash-fw is handled before the bridge opens"),
+        #[cfg(feature = "dev-tools")]
         Cmd::Sniff { ms } => {
             let ids = ops::sniff(&mut br, Duration::from_millis(ms), &mut log)?;
             println!(
@@ -754,22 +797,29 @@ fn main() -> Result<()> {
         Cmd::CanMonitor { ms, wake } => {
             ops::can_monitor(&mut br, Duration::from_millis(ms), wake, &mut log)?;
         }
+        #[cfg(feature = "dev-tools")]
         Cmd::Kwp { bytes } => {
             let raw = ops::parse_hex_bytes(&bytes).map_err(anyhow::Error::msg)?;
             ops::kwp_cmd(&mut br, &raw, &mut log)?;
         }
         Cmd::RestoreNvm { file, base } => ops::restore_nvm(&mut br, &file, base, &mut log)?,
+        #[cfg(feature = "dev-tools")]
         Cmd::RelayOn => ops::relay_set(&mut br, true, &mut log)?,
+        #[cfg(feature = "dev-tools")]
         Cmd::RelayOff => ops::relay_set(&mut br, false, &mut log)?,
+        #[cfg(feature = "dev-tools")]
         Cmd::AdcRead => ops::adc_read(&mut br, &mut log)?,
+        #[cfg(feature = "dev-tools")]
         Cmd::MfgEndSession => {
             ops::mfg_end_session(&mut br, &mut log)?
         }
+        #[cfg(feature = "dev-tools")]
         Cmd::MfgRaw { bytes, raise, off_ms, threshold_mv, first_delay, attempts, keep_alive } => {
             ops::set_keep_session_alive(keep_alive);
             let payload = ops::parse_hex_bytes(&bytes).map_err(anyhow::Error::msg)?;
             ops::mfg_raw(&mut br, off_ms, threshold_mv, first_delay, attempts, b'0', 4800, 1, ext_edge, &payload, raise, &mut log)?
         }
+        #[cfg(feature = "dev-tools")]
         Cmd::MfgDump { addr, len, out, off_ms, threshold_mv, first_delay, attempts, auto_ign } => {
             let never = std::sync::atomic::AtomicBool::new(false);
             let ext = auto_ign || cli.on_car;
@@ -781,6 +831,7 @@ fn main() -> Result<()> {
             std::fs::write(&out, &data)?;
             log(Event::Log(format!("wrote {} bytes to {out}", data.len())));
         }
+        #[cfg(feature = "dev-tools")]
         Cmd::MfgExecRoutine { asm, asm_file, routine, no_mailbox_setup, args, off_ms, threshold_mv, first_delay, attempts, keep_alive, kline_stage, verbose } => {
             let asm_src = match asm_file {
                 Some(ref p) => Some(std::fs::read_to_string(p)?),
@@ -800,6 +851,7 @@ fn main() -> Result<()> {
             ops::set_keep_session_alive(keep_alive);
             ops::mfg_exec_routine(&mut br, off_ms, threshold_mv, first_delay, attempts, b'0', 4800, 1, ext_edge, &code, no_mailbox_setup, &arg_words, kline_stage, verbose, &mut log)?
         }
+        #[cfg(feature = "dev-tools")]
         Cmd::MfgLoop { asm, asm_file, routine, args, data, out, off_ms, threshold_mv, first_delay, attempts, keep_alive, kline_stage } => {
             let asm_src = match asm_file {
                 Some(ref p) => Some(std::fs::read_to_string(p)?),
@@ -827,6 +879,7 @@ fn main() -> Result<()> {
                 }
             }
         }
+        #[cfg(feature = "dev-tools")]
         Cmd::MfgCanDump { addr, len, out, pace, burst, no_stream, off_ms, threshold_mv, first_delay, attempts, keep_alive } => {
             ops::set_keep_session_alive(keep_alive);
             let cancel = std::sync::atomic::AtomicBool::new(false);
@@ -853,7 +906,7 @@ fn main() -> Result<()> {
                 log(Event::Log(format!("wrote {} bytes to {out}", bytes.len())));
             }
         }
-        Cmd::SblInstallAuto { backup_dir, can, hook, no_hook, off_ms, threshold_mv, first_delay, attempts } => {
+        Cmd::SblInstallAuto { backup_dir, can, hook, no_hook, force, off_ms, threshold_mv, first_delay, attempts } => {
             let cancel = std::sync::atomic::AtomicBool::new(false);
             let dir = backup_dir
                 .map(std::path::PathBuf::from)
@@ -875,6 +928,7 @@ fn main() -> Result<()> {
                 attempts,
                 ext_edge,
                 !can,
+                force,
                 &cancel,
                 |sess| {
                     if !std::io::stdin().is_terminal() {
@@ -916,13 +970,24 @@ fn main() -> Result<()> {
         Cmd::SblSelfTest { can, off_ms, threshold_mv } => {
             rbl::sbl_self_test_auto_op(&mut br, off_ms, threshold_mv, ext_edge, !can, &mut log)?;
         }
+        #[cfg(feature = "dev-tools")]
         Cmd::CanStress { bursts, filter, no_wake } => {
             ops::can_stress(&mut br, bursts, filter, !no_wake, &mut log)?;
         }
-        Cmd::SblUpdate { no_cycle, kline_only, force, knock_baud, off_ms } => {
-            rbl::sbl_update_op(&mut br, !no_cycle && !ext_edge, off_ms, kline_only, force, knock_baud, &mut log)?;
-        }
-        Cmd::SblFlash { file, backup_dir, no_cycle, no_parallel, kline_only, auto_update, allow_block0, abort_after_erase_block, off_ms } => {
+        Cmd::SblFlash {
+            file,
+            backup_dir,
+            no_cycle,
+            no_parallel,
+            kline_only,
+            auto_update,
+            allow_block0,
+            #[cfg(feature = "dev-tools")]
+            abort_after_erase_block,
+            off_ms,
+        } => {
+            #[cfg(not(feature = "dev-tools"))]
+            let abort_after_erase_block: Option<u8> = None;
             let dir = backup_dir
                 .map(std::path::PathBuf::from)
                 .unwrap_or_else(rbl::mk60_backup_dir);
@@ -995,7 +1060,17 @@ fn main() -> Result<()> {
                 &mut log,
             )?;
         }
-        Cmd::DumpShadow { out_dir, no_rbl, can, off_ms, threshold_mv } => {
+        Cmd::DumpShadow {
+            out_dir,
+            no_rbl,
+            #[cfg(feature = "dev-tools")]
+            stage0,
+            can,
+            off_ms,
+            threshold_mv,
+        } => {
+            #[cfg(not(feature = "dev-tools"))]
+            let stage0 = false;
             rbl::sbl_dump_shadow_op(
                 &mut br,
                 std::path::Path::new(&out_dir),
@@ -1004,6 +1079,34 @@ fn main() -> Result<()> {
                 ext_edge,
                 !can,
                 no_rbl,
+                stage0,
+                &mut log,
+            )?;
+        }
+        #[cfg(feature = "dev-tools")]
+        Cmd::SblEnduranceTest {
+            block,
+            cycles,
+            csv,
+            no_rbl,
+            stage0,
+            can,
+            continue_on_error,
+            off_ms,
+            threshold_mv,
+        } => {
+            rbl::sbl_endurance_test_op(
+                &mut br,
+                block,
+                cycles,
+                std::path::Path::new(&csv),
+                off_ms,
+                threshold_mv,
+                ext_edge,
+                !can,
+                no_rbl,
+                stage0,
+                continue_on_error,
                 &mut log,
             )?;
         }
@@ -1018,6 +1121,7 @@ fn main() -> Result<()> {
             }
         }
         Cmd::FixChecksum { .. } => unreachable!("fix-checksum is handled offline before the bridge opens"),
+        #[cfg(feature = "dev-tools")]
         Cmd::Masm { .. } => unreachable!("masm is handled offline before the bridge opens"),
     }
     Ok(())

@@ -39,7 +39,8 @@ drops them next to each other in `gui/`:
 - `gui/E46 MK60 Tool arm64.exe` (Windows, 64-bit ARM, static CRT)
 
 ```bash
-bench/gui/make-app.sh
+bench/gui/make-app.sh          # end-user release (default; omits dev-tools controls)
+bench/gui/make-app.sh --dev    # dev build (--features dev-tools; replaces existing artifacts in place)
 ```
 
 If `cargo-xwin` is missing it still builds the macOS app and prints a loud warning that the
@@ -48,18 +49,20 @@ Windows builds were skipped (so a macOS-only update can't slip out silently).
 ## Build manually
 
 The GUI is kept out of the workspace (heavy egui deps, its own lock), so build it separately.
-`-C target-feature=+crt-static` gives the standalone static-CRT exe, and `--remap-path-prefix=$HOME=~`
-keeps the build machine's paths (incl. `~/.cargo/registry/...`, which contains the username) out of the
-shipped binary - always build release with it. Swap the triple for `aarch64-pc-windows-msvc` to build ARM64.
+`-C target-feature=+crt-static` gives the standalone static-CRT exe, `-C link-arg=/ignore:4099`
+silences harmless missing-CRT-PDB `lld-link` warnings, and `--remap-path-prefix=$HOME=~` keeps the
+build machine's paths (incl. `~/.cargo/registry/...`, which contains the username) out of the
+shipped binary - always build release with it. Swap the triple for `aarch64-pc-windows-msvc` to
+build ARM64, and append `--features dev-tools` for bench/dev builds.
 
 ```bash
 # CLI (workspace: core + flash + host)
-cd bench && PATH="$HOME/.cargo/bin:$PATH" RUSTFLAGS="-C target-feature=+crt-static --remap-path-prefix=$HOME=~" cargo xwin build --release --target x86_64-pc-windows-msvc
+cd bench && PATH="$HOME/.cargo/bin:$PATH" RUSTFLAGS="-C target-feature=+crt-static -C link-arg=/ignore:4099 --remap-path-prefix=$HOME=~" cargo xwin build --release --target x86_64-pc-windows-msvc
 ```
 
 ```bash
 # GUI
-cd bench/gui && PATH="$HOME/.cargo/bin:$PATH" RUSTFLAGS="-C target-feature=+crt-static --remap-path-prefix=$HOME=~" cargo xwin build --release --target x86_64-pc-windows-msvc
+cd bench/gui && PATH="$HOME/.cargo/bin:$PATH" RUSTFLAGS="-C target-feature=+crt-static -C link-arg=/ignore:4099 --remap-path-prefix=$HOME=~" cargo xwin build --release --target x86_64-pc-windows-msvc
 ```
 
 Artifacts (drop `--release` for debug; swap the triple for the ARM64 path):

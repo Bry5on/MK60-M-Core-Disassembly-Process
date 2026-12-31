@@ -194,6 +194,218 @@ jmp    r15
 "#;
 
 // ============================================================================
+// Stage 0 Tight-SRAM Takeover Loader (<= 312 B, fits in 4 KB MBOX+0x10..0x401000)
+// ============================================================================
+//
+// Used ONLY on tight 4 KB SRAM modules whose Level-3 `desc + 6` exceeds the
+// primary 0x00400C00 window (e.g. 805.3 with `desc = 0x00400DC6`, where ~578 B
+// STAGE1_ASM cannot fit in the 328 B static takeover window 0x00400EB8..0x00401000).
+//
+// Entry from OEM mfg mode O-exec (r5 = MBOX = 0x00400EA8):
+//   MBOX+0x00..0x0F: [toucan_base, flash_size, sram_size, lfsr_tok_addr]
+//
+// Wire protocol over SCI1 (at current OEM mfg baud, e.g. 57,600 / 109,375):
+//   1) Stage 0 sends 1-byte ready banner: '0' (0x30)
+//   2) Host sends: [0x5A, s1_body[0..512], sum16_hi, sum16_lo] (515 B)
+//      (Stage 0 keeps Safety ASIC alive via GPT 0x06D0 dual-LFSR + QSPI CS0 kicks)
+//   3) On sum16 match: Stage 0 replies 'K' (0x4B), restores r8..r10 from MBOX
+//      with live (r12=lfsr_tok, r13=lfsr_state), and jumps straight to s1_body @ 0x00400040!
+//      On mismatch: replies 'E' (0x45) and loops for retry.
+pub const STAGE0_ASM: &str = r#"
+# Elevate to Supervisor mode & mask FE/IE permanently
+mfcr   r1, ss4
+mfcr   r1, psr
+btsti  r1, 31
+bt     s0_sup
+jmp    r15
+s0_sup:
+bclri  r1, 4
+bclri  r1, 6
+mtcr   r1, psr
+
+# Zero stack usage in Stage 0: keep MBOX pointer in r0; snapshot LFSR (tok, state) -> r12, r13
+mov    r0, r5
+ld.w   r1, (r0, 12)
+movi   r12, 0
+movi   r13, 0
+cmpnei r1, 0
+bf     s0_init
+ld.b   r12, (r1, 0)
+ld.b   r13, (r1, 2)
+
+s0_init:
+# r6 = GPT TCNT @ 0x00FF8010
+bmaski r1, 9
+lsli   r1, 15
+ld.w   r6, (r1, 0x10)
+# r7 = 0x00FFFA00 (SCI1); r3 = 0x00FFFA18 (QSPIS); r5 = 0x00FFFB00 (QSPI RX RAM); r11 = 0x00EFFF21 (CS0)
+bmaski r7, 16
+lsli   r7, 8
+bclri  r7, 10
+bclri  r7, 8
+mov    r3, r7
+addi   r3, 0x18
+mov    r5, r7
+bseti  r5, 8
+mov    r10, r5
+bseti  r10, 6               # 0x00FFFB40 (QSPI CMD RAM)
+movi   r1, 0
+st.h   r1, (r3, 4)          # SPCR2 = 0
+st.b   r1, (r10, 0)         # CMD RAM[0] = 0
+bmaski r11, 16
+lsli   r11, 8
+bclri  r11, 20
+addi   r11, 0x20
+addi   r11, 1               # 0x00EFFF21 (CS0 GPIO)
+# SCI1 SCC1R1 = 0x000C (TX+RX polling), drain RX
+movi   r1, 0x0C
+st.h   r1, (r7, 10)
+ld.h   r1, (r7, 12)
+ld.h   r1, (r7, 14)
+
+# Send ready byte '0' (0x30); mismatch retries jump to s0_send with r1='E' (0x45)
+movi   r1, 0x30
+s0_send:
+bsr    s0_tx
+
+# Receive [0x5A, s1_body[0..512], sum16_hi, sum16_lo]
+s0_loop:
+bsr    s0_rx
+movi   r2, 0x5A
+cmpne  r1, r2
+bt     s0_loop
+bgeni  r4, 22
+bseti  r4, 6                # dst = 0x00400040
+bgeni  r9, 9                # 512 bytes
+movi   r8, 0                # sum16
+s0_rx_d:
+bsr    s0_rx
+st.b   r1, (r4, 0)
+addu   r8, r1
+addi   r4, 1
+subi   r9, 1
+cmpnei r9, 0
+bt     s0_rx_d
+bsr    s0_rx
+mov    r2, r1
+lsli   r2, 8
+bsr    s0_rx
+or     r2, r1
+zexth  r8
+cmpne  r8, r2
+bf     s0_ok
+movi   r1, 0x45             # 'E'
+br     s0_send
+s0_ok:
+movi   r1, 0x4B             # 'K'
+bsr    s0_tx
+ld.w   r8, (r0, 0)          # toucan_base
+ld.w   r9, (r0, 4)          # flash_size
+ld.w   r10, (r0, 8)         # sram_size
+bclri  r4, 9                # 0x00400240 -> 0x00400040 (s1_body!)
+jmp    r4                   # -> s1_body @ 0x00400040 (r12/r13 live!)
+
+# s0_tx (leaf, zero stack): ~0.7 ms turnaround + sends 1 byte in r1, drains half-duplex echo.
+s0_tx:
+mov    r10, r1
+bgeni  r14, 12
+s0_ta:
+subi   r14, 1
+cmpnei r14, 0
+bt     s0_ta
+s0_tx_w1:
+ld.h   r1, (r7, 12)
+btsti  r1, 8
+bf     s0_tx_w1
+st.h   r10, (r7, 14)
+s0_tx_w2:
+ld.h   r1, (r7, 12)
+btsti  r1, 7
+bf     s0_tx_w2
+ld.h   r1, (r7, 12)
+ld.h   r1, (r7, 14)
+jmp    r15
+
+# s0_rx (leaf, zero stack, preserves r2): kicks Safety ASIC every 6.976 ms while polling RDRF -> r1.
+s0_rx:
+bmaski r10, 9
+lsli   r10, 15
+ld.w   r10, (r10, 0x10)
+mov    r1, r10
+subu   r1, r6
+zexth  r1
+movi   r14, 0x6D
+lsli   r14, 4
+cmphs  r1, r14
+bf     s0_rx_poll
+mov    r6, r10
+# Advance dual-LFSR (r12=tok, r13=state) without touching r2
+movi   r1, 0x77
+mov    r10, r12
+and    r10, r1
+lsli   r10, 1
+mov    r14, r12
+lsri   r14, 1
+xor    r14, r12
+btsti  r14, 6
+bf     s0_lf1
+bseti  r10, 4
+s0_lf1:
+mov    r1, r13
+lsri   r1, 4
+xor    r1, r14
+btsti  r1, 0
+bf     s0_lf2
+bseti  r10, 0
+s0_lf2:
+bclri  r13, 4
+btsti  r12, 3
+bf     s0_lf3
+bseti  r13, 4
+s0_lf3:
+mov    r12, r10
+# 2-byte QSPI CS0 kick (r3=0xFFFA18, r5=0xFFFB00, r11=0xEFFF21)
+mov    r10, r5
+addi   r10, 32
+ld.b   r1, (r11, 0)
+bclri  r1, 0
+st.b   r1, (r11, 0)
+movi   r14, 0
+s0_ka_tx:
+movi   r1, 0
+st.b   r1, (r3, 7)
+cmpnei r14, 0
+bf     s0_ka_b0
+mov    r1, r12
+s0_ka_b0:
+st.h   r1, (r10, 0)
+ld.h   r1, (r3, 2)
+bseti  r1, 15
+st.h   r1, (r3, 2)
+s0_ka_w:
+ld.b   r1, (r3, 7)
+btsti  r1, 7
+bf     s0_ka_w
+ld.h   r1, (r3, 2)
+bclri  r1, 15
+st.h   r1, (r3, 2)
+ld.h   r1, (r5, 0)
+addi   r14, 1
+cmplti r14, 2
+bt     s0_ka_tx
+ld.b   r1, (r11, 0)
+bseti  r1, 0
+st.b   r1, (r11, 0)
+s0_rx_poll:
+ld.h   r1, (r7, 12)
+btsti  r1, 6
+bf     s0_rx
+ld.h   r1, (r7, 14)
+zextb  r1
+jmp    r15
+"#;
+
+// ============================================================================
 // Stage 1 Takeover Loader (<= 672 B, self-relocates to 0x00400100, body <= 512 B)
 // ============================================================================
 //
@@ -2824,18 +3036,20 @@ pub fn stage1_body_bytes() -> Result<[u8; SBL_BUF_SIZE]> {
 
 /// Wait for Stage 1's `[0xA5, 'S', '1']` ready banner over K-line, stream `STAGE2_ASM` in 256 B
 /// `sum16`-verified chunks into `0x00400240`, verify `PING`, and optionally upgrade to 500 kbps CAN.
-pub(crate) fn upload_stage2_into_bridge(
-    br: &mut Bridge,
-    skip_echo: usize,
-    kline_only: bool,
-    sink: Sink<'_>,
-) -> Result<(SblTransport, PingInfo)> {
-    upload_stage2_into_bridge_baud(br, skip_echo, kline_only, None, sink)
-}
-
 pub(crate) fn upload_stage2_into_bridge_baud(
     br: &mut Bridge,
     skip_echo: usize,
+    kline_only: bool,
+    post_exec_baud: Option<u32>,
+    sink: Sink<'_>,
+) -> Result<(SblTransport, PingInfo)> {
+    upload_stage2_into_bridge_inner(br, skip_echo, false, kline_only, post_exec_baud, sink)
+}
+
+fn upload_stage2_into_bridge_inner(
+    br: &mut Bridge,
+    skip_echo: usize,
+    banner_already_seen: bool,
     kline_only: bool,
     post_exec_baud: Option<u32>,
     sink: Sink<'_>,
@@ -2848,12 +3062,14 @@ pub(crate) fn upload_stage2_into_bridge_baud(
         SBL_STAGE2_MAX
     );
 
-    let banner = s1_wait_bytes(br, skip_echo, 3, Duration::from_millis(1500))?;
-    ensure!(
-        banner == [0xA5, b'S', b'1'],
-        "SBL Stage 1 unexpected banner: [{}]",
-        ops::hexs(&banner)
-    );
+    if !banner_already_seen {
+        let banner = s1_wait_bytes(br, skip_echo, 3, Duration::from_millis(1500))?;
+        ensure!(
+            banner == [0xA5, b'S', b'1'],
+            "SBL Stage 1 unexpected banner: [{}]",
+            ops::hexs(&banner)
+        );
+    }
     sink(Event::Log(format!(
         "SBL: Stage 1 active ('S1' ready) - uploading Stage 2 ({} B)...",
         stage2.len()
@@ -2953,6 +3169,121 @@ pub(crate) fn upload_stage2_into_bridge_baud(
     Ok((transport, p))
 }
 
+/// Drain `skip_echo` K-line echo bytes and (when `accept` is non-empty) return the first
+/// subsequent byte matching `accept`.
+fn s0_wait_byte(
+    br: &mut Bridge,
+    skip_echo: usize,
+    accept: &[u8],
+    timeout: Duration,
+) -> Result<Option<u8>> {
+    let deadline = Instant::now() + timeout;
+    let mut rx: Vec<u8> = Vec::new();
+    while Instant::now() < deadline {
+        if let Some(f) = br.poll()? {
+            if f.cmd == proto::EVT_KLINE_RX {
+                rx.extend_from_slice(&f.payload);
+                if rx.len() >= skip_echo {
+                    if accept.is_empty() {
+                        return Ok(None);
+                    }
+                    if let Some(&b) = rx[skip_echo..].iter().find(|b| accept.contains(b)) {
+                        return Ok(Some(b));
+                    }
+                }
+            }
+        }
+    }
+    bail!(
+        "Stage 0 K-line timeout after {} ms (rx {} B, skip_echo={skip_echo}: [{}])",
+        timeout.as_millis(),
+        rx.len(),
+        ops::hexs(&rx[..rx.len().min(32)])
+    )
+}
+
+/// After sending the final Stage 0 chunk, drain `skip_echo` echo bytes and wait in ONE unified RX
+/// buffer for either Stage 1's `[0xA5, 'S', '1']` banner (after Stage 0's `'K'` handoff — avoiding
+/// any race when `'K'` and `[0xA5, 'S', '1']` coalesce into the same USB-CDC frame) or Stage 0's
+/// `'E'` sum16-mismatch NACK. Returns `Ok(true)` once `[0xA5, 'S', '1']` is seen, `Ok(false)` on `'E'`.
+fn s0_wait_s1_handoff(br: &mut Bridge, skip_echo: usize, timeout: Duration) -> Result<bool> {
+    let deadline = Instant::now() + timeout;
+    let mut rx: Vec<u8> = Vec::new();
+    while Instant::now() < deadline {
+        if let Some(f) = br.poll()? {
+            if f.cmd == proto::EVT_KLINE_RX {
+                rx.extend_from_slice(&f.payload);
+                if rx.len() > skip_echo {
+                    let tail = &rx[skip_echo..];
+                    if tail.windows(3).any(|w| w == [0xA5, b'S', b'1']) {
+                        return Ok(true);
+                    }
+                    if !tail.contains(&b'K') && tail.contains(&b'E') {
+                        return Ok(false);
+                    }
+                }
+            }
+        }
+    }
+    bail!(
+        "Stage 0 -> Stage 1 handoff timeout after {} ms (rx {} B, skip_echo={skip_echo}: [{}])",
+        timeout.as_millis(),
+        rx.len(),
+        ops::hexs(&rx[..rx.len().min(32)])
+    )
+}
+
+/// Wait for Stage 0's 1-byte `'0'` (0x30) ready banner over K-line, stream the 512-byte `s1_body`
+/// into `0x00400040` with `sum16` verification (chunked to <=256 B per `kline_tx` with per-chunk
+/// echo drain so Gauge.S/FTDI buffers never overflow), and wait for Stage 1's `[0xA5, 'S', '1']`
+/// ready banner after Stage 0's `'K'` handoff.
+fn upload_s1_from_s0(br: &mut Bridge, skip_echo: usize, sink: Sink<'_>) -> Result<()> {
+    let body = stage1_body_bytes()?;
+    let banner = s0_wait_byte(br, skip_echo, &[b'0'], Duration::from_millis(1500))?;
+    ensure!(banner == Some(b'0'), "SBL Stage 0 unexpected banner");
+    let sum = s1_sum16(&body);
+    sink(Event::Log(format!(
+        "SBL: Stage 0 active ('0' ready) - streaming Stage 1 body ({} B, sum16=0x{sum:04X})...",
+        body.len()
+    )));
+
+    let mut wire = Vec::with_capacity(1 + body.len() + 2);
+    wire.push(0x5A);
+    wire.extend_from_slice(&body);
+    wire.push((sum >> 8) as u8);
+    wire.push((sum & 0xFF) as u8);
+
+    let mut last_err = String::new();
+    for attempt in 0..3 {
+        br.drain_ready();
+        let chunks: Vec<&[u8]> = wire.chunks(256).collect();
+        let mut chunk_err = None;
+        for (idx, chunk) in chunks.iter().enumerate() {
+            br.kline_tx(chunk)?;
+            let is_last = idx + 1 == chunks.len();
+            if !is_last {
+                if let Err(e) = s0_wait_byte(br, chunk.len(), &[], Duration::from_millis(1500)) {
+                    chunk_err = Some(e.to_string());
+                    break;
+                }
+            } else {
+                match s0_wait_s1_handoff(br, chunk.len(), Duration::from_millis(2000)) {
+                    Ok(true) => return Ok(()),
+                    Ok(false) => chunk_err = Some("Stage 0 sum16 NACK ('E')".into()),
+                    Err(e) => chunk_err = Some(e.to_string()),
+                }
+            }
+        }
+        if let Some(e) = chunk_err {
+            last_err = e;
+        }
+        if attempt < 2 {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+    bail!("SBL Stage 0 upload of Stage 1 body failed after 3 tries ({last_err})")
+}
+
 pub(crate) fn upload_stage2_from_s1<'a>(
     br: &'a mut Bridge,
     flash_size: u32,
@@ -2961,7 +3292,29 @@ pub(crate) fn upload_stage2_from_s1<'a>(
     kline_only: bool,
     sink: Sink<'a>,
 ) -> Result<SblSession<'a>> {
-    let (transport, _p) = upload_stage2_into_bridge(br, skip_echo, kline_only, sink)?;
+    let (transport, _p) =
+        upload_stage2_into_bridge_inner(br, skip_echo, false, kline_only, None, sink)?;
+    Ok(SblSession {
+        br,
+        transport,
+        flash_size,
+        sram_size,
+        sink,
+        disarmed: false,
+        stats: SblStats::default(),
+        verbose_retries: false,
+    })
+}
+
+fn upload_stage2_after_s0<'a>(
+    br: &'a mut Bridge,
+    flash_size: u32,
+    sram_size: u32,
+    kline_only: bool,
+    sink: Sink<'a>,
+) -> Result<SblSession<'a>> {
+    let (transport, _p) =
+        upload_stage2_into_bridge_inner(br, 0, true, kline_only, None, sink)?;
     Ok(SblSession {
         br,
         transport,
@@ -2976,10 +3329,15 @@ pub(crate) fn upload_stage2_from_s1<'a>(
 
 impl<'a> SblSession<'a> {
     /// Enter transient SRAM SBL on an ALREADY-OPEN OEM mfg session (after `mfg_enter` + `detect_flash_top`).
+    ///
+    /// When the module's tight SRAM layout overlaps the primary Stage 1 staging window (e.g. 4 KB `805.3`
+    /// with `desc = 0x00400DC6 > 0x00400C00`), Stage 0 is **never** chosen automatically: callers must
+    /// explicitly pass `allow_stage0 = true` (CLI `--stage0`), otherwise this returns an error.
     pub(crate) fn connect_transient_on_live_mfg(
         br: &'a mut Bridge,
         flash_size: u32,
         kline_only: bool,
+        allow_stage0: bool,
         sink: Sink<'a>,
     ) -> Result<Self> {
         let stage1 = masm::assemble(STAGE1_ASM).map_err(|e| anyhow!("STAGE1_ASM error: {e}"))?;
@@ -3002,29 +3360,61 @@ impl<'a> SblSession<'a> {
         let (toucan, _was_halted) = ops::detect_toucan_channel(br, layout, desc, sink)?;
         let lfsr_tok_addr = discover_lfsr_tok_addr(br, layout, desc, sink)?;
 
-        let staged = ops::stage_routine_auto(br, layout, desc, &stage1, kline_only, false, sink)?
-            .ok_or_else(|| anyhow!("SBL connect: failed to stage Stage 1 ({} B)", stage1.len()))?;
-
-        // Write Stage 1 MBOX args: [toucan_base, flash_size, sram_size, lfsr_tok_addr]
         let mbox = layout.mbox_addr;
         let args = [toucan.base_addr(), flash_size, sram_size, lfsr_tok_addr];
-        for (i, &a) in args.iter().enumerate() {
-            let got = ops::write_word_verified(br, mbox + (i as u32) * 4, a);
-            ensure!(got == a, "SBL Stage 1 arg{i} verify failed (wrote 0x{a:08X}, read 0x{got:08X})");
+
+        if layout.primary_window_fits_desc(desc) {
+            let staged = ops::stage_routine_auto(br, layout, desc, &stage1, kline_only, false, sink)?
+                .ok_or_else(|| anyhow!("SBL connect: failed to stage Stage 1 ({} B)", stage1.len()))?;
+
+            // Write Stage 1 MBOX args: [toucan_base, flash_size, sram_size, lfsr_tok_addr]
+            for (i, &a) in args.iter().enumerate() {
+                let got = ops::write_word_verified(br, mbox + (i as u32) * 4, a);
+                ensure!(got == a, "SBL Stage 1 arg{i} verify failed (wrote 0x{a:08X}, read 0x{got:08X})");
+            }
+
+            sink(Event::Log(format!(
+                "SBL: launching Stage 1 ({} B, {}, flash={} KB, SRAM={} KB)...",
+                stage1.len(),
+                toucan.label(),
+                flash_size / 1024,
+                sram_size / 1024
+            )));
+
+            // Trigger O-exec -> Stage 1 sends [0xA5, 'S', '1']
+            br.drain_ready();
+            br.kline_tx(&staged.o_exec)?;
+            upload_stage2_from_s1(br, flash_size, sram_size, staged.o_exec.len(), kline_only, sink)
+        } else if allow_stage0 {
+            // Explicit tight-SRAM Stage 0 path (e.g. 4 KB 805.3 with desc=0x00400DC6 > primary 0x00400C00):
+            // stage compact Stage 0 in the static DATA window, stream 512 B s1_body -> 0x00400040.
+            let stage0 = masm::assemble(STAGE0_ASM).map_err(|e| anyhow!("STAGE0_ASM error: {e}"))?;
+            let staged = ops::stage_takeover_kline(br, layout, desc, &stage0, sink)?
+                .ok_or_else(|| anyhow!("SBL connect: failed to stage Stage 0 ({} B)", stage0.len()))?;
+
+            for (i, &a) in args.iter().enumerate() {
+                let got = ops::write_word_verified(br, mbox + (i as u32) * 4, a);
+                ensure!(got == a, "SBL Stage 0 arg{i} verify failed (wrote 0x{a:08X}, read 0x{got:08X})");
+            }
+
+            sink(Event::Log(format!(
+                "SBL: launching explicit --stage0 loader ({} B, {}, flash={} KB, SRAM={} KB)...",
+                stage0.len(),
+                toucan.label(),
+                flash_size / 1024,
+                sram_size / 1024
+            )));
+
+            br.drain_ready();
+            br.kline_tx(&staged.o_exec)?;
+            upload_s1_from_s0(br, staged.o_exec.len(), sink)?;
+            upload_stage2_after_s0(br, flash_size, sram_size, kline_only, sink)
+        } else {
+            bail!(
+                "SBL connect: tight SRAM layout (desc=0x{desc:08X} on {} KB SRAM overlaps primary Stage 1 window); automatic Stage 0 fallback is disabled — pass --stage0 to explicitly opt in",
+                sram_size / 1024
+            )
         }
-
-        sink(Event::Log(format!(
-            "SBL: launching Stage 1 ({} B, {}, flash={} KB, SRAM={} KB)...",
-            stage1.len(),
-            toucan.label(),
-            flash_size / 1024,
-            sram_size / 1024
-        )));
-
-        // Trigger O-exec -> Stage 1 sends [0xA5, 'S', '1']
-        br.drain_ready();
-        br.kline_tx(&staged.o_exec)?;
-        upload_stage2_from_s1(br, flash_size, sram_size, staged.o_exec.len(), kline_only, sink)
     }
 
     pub fn log(&mut self, msg: String) {
@@ -3596,6 +3986,27 @@ mod tests {
         assert!(bin.len() <= 200, "LFSR_SCAN_STUB_ASM unexpectedly large: {} B", bin.len());
         assert_eq!(&bin[bin.len() - 2..], &[0x00, 0xCF]);
         eprintln!("LFSR_SCAN_STUB_ASM: {} B", bin.len());
+    }
+
+    #[test]
+    fn stage0_assembles_and_fits_tight_4kb_data_window() {
+        let bin = masm::assemble(STAGE0_ASM).expect("STAGE0_ASM must assemble cleanly");
+        eprintln!("STAGE0_ASM total: {} B", bin.len());
+        let l4 = ops::SramLayout::sram_4k();
+        let prol4 = 16usize; // exact r5=0x00400EA8 prologue length
+        let padded = ((bin.len() + prol4 + 3) & !3) as u32;
+        let ceiling = l4.sram_end & !3;
+        let floor = (l4.mbox_addr + 16).max((0x0040_0DC6u32 + 6 + 3) & !3);
+        let max_fit = ceiling - floor;
+        assert!(
+            padded <= max_fit,
+            "STAGE0_ASM ({} B + {prol4} B prologue -> {padded} B) exceeds {max_fit} B 805.3 takeover window 0x{floor:08X}..0x{ceiling:08X}",
+            bin.len()
+        );
+        let stage_addr = (ceiling - padded) & !3;
+        assert_eq!(stage_addr % 4, 0);
+        assert!(stage_addr >= 0x0040_0DC6 + 6);
+        assert!(stage_addr >= l4.mbox_addr + 16);
     }
 
     #[test]

@@ -14,6 +14,11 @@ edition = "2021"
 [profile.release]
 strip = true
 
+[features]
+default = []
+# Enable bench / reverse-engineering UI controls (MFG EXEC, Boot to Mfg Diag, raw KWP, raw CAN Sniff).
+dev-tools = []
+
 [dependencies]
 e46-mk60-tool-core = { path = "../core" }
 e46-mk60-tool-flash = { path = "../flash" }

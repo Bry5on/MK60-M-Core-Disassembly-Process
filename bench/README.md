@@ -32,14 +32,17 @@ required. Gauge.S firmware builds and Windows cross-builds are optional extras.
 - **CLI** (`core` + `flash` + `host`, Cargo workspace rooted at `bench/`):
   ```bash
   cd bench
-  cargo build --release        # e46-mk60-tool-core + e46-mk60-tool CLI
-  cargo test --workspace       # unit tests (KWP, masm, CAN, SBL/RBL assembly, MISR across all 8 variants)
+  cargo build --release                      # end-user CLI (default; omits dev/bench commands)
+  cargo build --release --features dev-tools # full bench/dev CLI (adds mfg-*, kwp, sniff, masm, stress/endurance tests, --stage0)
+  cargo test --workspace                     # unit tests (KWP, masm, CAN, SBL/RBL assembly, MISR across all 8 variants)
   ```
 - **GUI** (standalone crate with its own `Cargo.lock`):
   ```bash
   cd bench/gui
-  cargo build --release        # e46-mk60-tool-gui
-  ./make-app.sh                # macOS "E46 MK60 Tool.app" + .zip (+ Windows .exes if cargo-xwin is set up)
+  cargo build --release                      # end-user GUI (default; hides MFG EXEC, Boot to Mfg Diag, raw KWP, raw CAN Sniff)
+  cargo build --release --features dev-tools # full bench/dev GUI
+  ./make-app.sh                              # end-user macOS "E46 MK60 Tool.app" + .zip (+ Windows .exes if cargo-xwin is set up)
+  ./make-app.sh --dev                        # dev-tools build (replaces the existing .app/.zip/.exes in place)
   ```
   The GUI can back up and flash the Gauge.S board directly; `build.rs` embeds the dongle firmware
   (preferring a live `firmware/.pio/build`, falling back to the committed snapshot in
@@ -65,9 +68,10 @@ set from one source:
    optional `Fast dump over CAN` on Gauge.S).
 3. **`FLASH`** — `Install/Update Bootloader` (backs up full stock flash + all CMFR shadow rows to
    `~/.e46-mk60-tool/mk60_backups` before any write, installs & self-tests Layer 2, prompts for
-   optional Block 0 boot hook), `Boot to Bootloader` / `Boot to Mfg Diag` *(Gauge.S only)* / `Exit Mfg Diag` *(Gauge.S only)* /
-   `Exit Bootloader`, `Flash Binary` (block-diff flash with Block 0 change gate, optional
-   `Fast flash over CAN`, and full post-flash self-test across all blocks + all shadow rows).
+   optional Block 0 boot hook), `Boot to Bootloader` / `Boot to Mfg Diag` *(Gauge.S, `--features dev-tools`)* /
+   `Exit Mfg Diag` *(Gauge.S, `--features dev-tools`)* / `Exit Bootloader`, `Flash Binary` (block-diff flash
+   with Block 0 change gate, optional `Fast flash over CAN`, and full post-flash self-test across all
+   blocks + all shadow rows).
 
 **`Advanced` pane** (auto-widens when open, snaps back on close):
 1. **`BOOTLOADER`** — `Run Self Test` (+ `Self-test over CAN` on Gauge.S: read-only 4-part Safety
@@ -80,11 +84,11 @@ set from one source:
 3. **`RELAY / IGNITION`** — Global ignition-mode toggle (`Manual` | `Relay` on Gauge.S, defaulting
    to `Manual` with a top-bar `[Relay]` badge when active; `Auto-Respond to Ignition` | `Manual` on
    K+DCAN), plus Gauge.S relay and A5 ADC controls.
-4. **`KWP`** — Raw KWP2000 hex input + `Send KWP` (e.g. `1A 94` ident, `18 02 FF FF` Read DTCs, `14 FF 00` Clear DTCs).
-5. **`CAN`** *(Gauge.S only)* — `Sniff` and `Wake + sniff + decode` (auto-opens the right-hand `CAN MONITOR` drawer).
+4. **`KWP`** *(`--features dev-tools`)* — Raw KWP2000 hex input + `Send KWP` (e.g. `1A 94` ident, `18 02 FF FF` Read DTCs, `14 FF 00` Clear DTCs).
+5. **`CAN`** *(Gauge.S only)* — `Wake + Sniff + Decode` (auto-opens the right-hand `CAN MONITOR` drawer), plus raw `Sniff` *(`--features dev-tools`)*.
 6. **`NVM`** — `Dump NVM (0x23)` (`0x000..0x1FF`) and `Restore NVM from file` (`0x3D`, configurable base address).
 7. **`GAUGE.S FIRMWARE`** *(Gauge.S only)* — Backup / Flash / Restore ESP32 dongle firmware.
-8. **`MFG EXEC`** — Run custom M-CORE assembly or raw hex routines (single-shot or Loop mode with Save/Sweep/None sink).
+8. **`MFG EXEC`** *(`--features dev-tools`)* — Run custom M-CORE assembly or raw hex routines (single-shot or Loop mode with Save/Sweep/None sink).
 
 ---
 
@@ -96,35 +100,32 @@ K+DCAN), `--on-car` (Gauge.S watches A5 for manual key-on instead of toggling re
 (hex-dump wire frames).
 
 ```bash
-# Dumping & flashing (same code paths as the GUI)
+# Always compiled (end-user CLI, default build)
 e46-mk60-tool dump-binary --out mk60.bin                  # Layer 2-first dump (K-line; add --can on Gauge.S)
 e46-mk60-tool dump-shadow [--out-dir dir] [--no-rbl]      # Read-only dump of all CMFR shadow rows (Bank 0 / Bank 1)
-e46-mk60-tool sbl-install-auto                            # Install / update Recovery Bootloader (with backup + hook prompt)
+e46-mk60-tool sbl-install-auto [--force]                  # Install / update Recovery Bootloader (with backup + hook prompt)
 e46-mk60-tool sbl-boot                                    # Boot into Recovery Bootloader & print status
 e46-mk60-tool sbl-self-test [--can]                       # Read-only 4-part + 32 KB LOAD_BUF stress test (0 flash writes)
 e46-mk60-tool sbl-flash --file custom.bin                 # Block-diff flash + full post-flash self-test
-e46-mk60-tool sbl-update                                  # In-place Layer 2 self-update via CHAIN_SRAM
 e46-mk60-tool sbl-uninstall                               # Remove Recovery Bootloader & boot hook (leaves app FW intact)
-
-# Diagnostics, NVM, & CAN
-e46-mk60-tool kwp "1A 94"                                 # SW-number ident block
-e46-mk60-tool kwp "18 02 FF FF"                           # Read DTCs
 e46-mk60-tool dump-nvm                                    # Dump 512 B config EEPROM (0x000..0x1FF)
+e46-mk60-tool restore-nvm --file nvm.bin                  # Restore config EEPROM (guarded 512 B window)
 e46-mk60-tool custom-mode [--set 0|1|2|3]                 # Read/set 817.3 custom mode (gated on KWP 21 46)
-e46-mk60-tool sniff --ms 3000                             # List active CAN IDs (Gauge.S)
 e46-mk60-tool can-monitor --wake --ms 5000                # Wake & decode MK60 CAN telemetry (Gauge.S)
-e46-mk60-tool can-stress --bursts 200 [--filter]          # Full-duplex live CAN + USB-CDC stress test (Gauge.S)
+e46-mk60-tool fix-checksum --file patched.bin             # Offline: verify/fix MK60 MISR-32 check words
 
-# OEM manufacturing mode & reverse engineering (see examples/asm/ for ready-to-run routines)
+# Bench & reverse-engineering commands (requires `--features dev-tools`)
+e46-mk60-tool kwp "1A 94"                                 # Raw KWP2000 request (e.g. ident, "18 02 FF FF" Read DTCs)
+e46-mk60-tool sniff --ms 3000                             # List active CAN IDs (Gauge.S)
+e46-mk60-tool can-stress --bursts 200 [--filter]          # Full-duplex live CAN + USB-CDC stress test (Gauge.S)
 e46-mk60-tool mfg-can-dump --out dump.bin                 # Fast 500 kbps TouCAN dump via OEM mfg (Gauge.S)
 e46-mk60-tool mfg-exec-routine \
   --asm-file bench/examples/asm/flash_discriminators.asm  # Upload & execute read-only EPEE/CIR probe
 e46-mk60-tool mfg-exec-routine \
   --asm-file bench/examples/asm/flash_size_probe.asm      # Detect 256 / 384 / 512 KB flash + CMFR islands
-
-# Offline utilities (no hardware required)
-e46-mk60-tool fix-checksum --file patched.bin             # Verify/fix MK60 MISR-32 check words
-e46-mk60-tool masm --asm "movi r2, 0x55; jmp r15"         # Assemble M-CORE instructions to hex
+e46-mk60-tool sbl-endurance-test --block 5 --cycles 100 \
+  --csv endurance.csv --no-rbl --stage0 --can             # Bench CMFR endurance stress test on a sacrificial block
+e46-mk60-tool masm --asm "movi r2, 0x55; jmp r15"         # Offline: assemble M-CORE instructions to hex
 ```
 
 ---

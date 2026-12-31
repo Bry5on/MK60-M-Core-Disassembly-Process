@@ -4,6 +4,12 @@ version = "0.1.0"
 edition = "2021"
 description = "E46 MK60 Tool CLI — dump, flash, diagnose, and manage the MK60 Recovery Bootloader over Gauge.S or K+DCAN"
 
+[features]
+default = []
+# Enable bench / reverse-engineering / stress-test CLI commands (mfg-*, kwp, sniff, masm,
+# can-stress, sbl-update, sbl-endurance-test, relay/adc raw controls, --stage0, --abort-after-erase-block).
+dev-tools = []
+
 [dependencies]
 e46-mk60-tool-core = { path = "../core" }
 e46-mk60-tool-flash = { path = "../flash" }

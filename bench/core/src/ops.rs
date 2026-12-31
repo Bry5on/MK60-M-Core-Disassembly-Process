@@ -2153,7 +2153,7 @@ impl SramLayout {
         }
     }
 
-    const fn sram_4k() -> Self {
+    pub(crate) const fn sram_4k() -> Self {
         // 862.3 (MCPA2181.QC4) proven map: active BSS ends at 0x00400BFF; 0x00400C00..0x00400FFF
         // (1 KB, 1 KB aligned) is free. Layout:
         //   0x00400C00..0x00400CFF  256 B VBR table (or start of CAN-loaded user stub up to 672 B)
@@ -2211,6 +2211,12 @@ impl SramLayout {
     /// Minimum untouched DATA buffer bytes preserved ahead of a tight-SRAM DATA-tail fallback.
     const MIN_FALLBACK_DATA_HEADROOM: u32 = 64;
 
+    /// Returns `true` if `desc + 6` sits at or below `self.can_user_load_addr` (i.e. the primary
+    /// upper-SRAM staging window is reachable via `0xA6 'O'`'s unsigned `desc[0]` forward jump).
+    pub(crate) const fn primary_window_fits_desc(self, desc: u32) -> bool {
+        desc.saturating_add(6) <= self.can_user_load_addr
+    }
+
     /// Choose the K-line upper-SRAM staging address for `combined_len` bytes (including the
     /// `r5 = MBOX` prologue).
     ///
@@ -2219,11 +2225,16 @@ impl SramLayout {
     /// - **Fallback:** when `desc + 6 > self.can_user_load_addr` (e.g. early 4 KB SRAM E46 builds
     ///   like `805.3`, where `desc = 0x00400DC6`), stage compact routines in the top tail of the
     ///   already-claimed `DATA` buffer (`align4_down(self.can_verify_hdr_addr - padded_len)`),
-    ///   preserving at least `MIN_FALLBACK_DATA_HEADROOM` (64 B) after `self.mbox_start` and
-    ///   touching zero bytes outside `MBOX`/`DATA`.
-    fn select_kline_stage_addr(self, desc: u32, combined_len: usize) -> Result<(u32, bool), String> {
+    ///   preserving at least `min_data_headroom` bytes after `self.mbox_start` and touching zero
+    ///   bytes outside `MBOX`/`DATA`.
+    pub(crate) fn select_kline_stage_addr_with_headroom(
+        self,
+        desc: u32,
+        combined_len: usize,
+        min_data_headroom: u32,
+    ) -> Result<(u32, bool), String> {
         let padded_len = ((combined_len + 3) & !3) as u32;
-        if desc.saturating_add(6) <= self.can_user_load_addr {
+        if self.primary_window_fits_desc(desc) {
             if combined_len > self.can_user_load_max {
                 return Err(format!(
                     "routine too large for upper-SRAM staging - {combined_len} B (incl. r5=MBOX prologue) exceeds {}-byte upper-SRAM window at 0x{:08X}.",
@@ -2233,7 +2244,7 @@ impl SramLayout {
             return Ok((self.can_user_load_addr, false));
         }
         let ceiling = self.can_verify_hdr_addr & !3;
-        let floor = (self.mbox_start + Self::MIN_FALLBACK_DATA_HEADROOM)
+        let floor = (self.mbox_start + min_data_headroom)
             .max((desc.saturating_add(6) + 3) & !3);
         let max_fit = ceiling.saturating_sub(floor);
         if padded_len > max_fit {
@@ -2244,6 +2255,10 @@ impl SramLayout {
         }
         let addr = (ceiling - padded_len) & !3;
         Ok((addr, true))
+    }
+
+    fn select_kline_stage_addr(self, desc: u32, combined_len: usize) -> Result<(u32, bool), String> {
+        self.select_kline_stage_addr_with_headroom(desc, combined_len, Self::MIN_FALLBACK_DATA_HEADROOM)
     }
 
     /// Retarget `CAN_STREAM_ASM` for this SRAM layout (MBOX + 1 KB-aligned VBR), TouCAN channel,
@@ -3976,6 +3991,61 @@ pub(crate) fn stage_routine_auto(
     if let Err(err) = staged.stage_desc(br, verbose, sink) {
         sink(Event::Log(format!(
             "  failed to stage routine in upper SRAM at 0x{stage_addr:08X}: {err}."
+        )));
+        return Ok(None);
+    }
+    Ok(Some(staged))
+}
+
+/// Stage a one-way K-line takeover stub (such as SBL `STAGE0_ASM`, which only reads
+/// `MBOX+0x00..0x0F`, never writes `MBOX+0x10..` or `DATA`, and never returns to OEM mfg)
+/// inside the verified-static upper-SRAM region `MBOX+0x10..sram_end` (up to 328 B on 4 KB SRAM).
+pub(crate) fn stage_takeover_kline(
+    br: &mut Bridge,
+    layout: SramLayout,
+    desc: u32,
+    routine: &[u8],
+    sink: Sink,
+) -> Result<Option<StagedRoutine>> {
+    let mbox = layout.mbox_addr;
+    let o_exec = mfg_build_frame(&[0xA6u8, b'O']);
+    let mut combined = mcore_build_u32(5, 6, mbox);
+    combined.extend_from_slice(routine);
+    let padded_len = ((combined.len() + 3) & !3) as u32;
+    let ceiling = layout.sram_end & !3;
+    let floor = (mbox + 16).max((desc.saturating_add(6) + 3) & !3);
+    let max_fit = ceiling.saturating_sub(floor);
+    if padded_len > max_fit {
+        sink(Event::Log(format!(
+            "  Stage 0 too large for tight-SRAM takeover window (desc 0x{desc:08X}) - {} B (padded {padded_len} B) exceeds {max_fit}-byte window 0x{floor:08X}..0x{ceiling:08X}.",
+            combined.len()
+        )));
+        return Ok(None);
+    }
+    let stage_addr = (ceiling - padded_len) & !3;
+    if !verify_sram_window_static(br, stage_addr, padded_len as usize) {
+        sink(Event::Log(format!(
+            "  tight-SRAM Stage 0 aborted: 0x{stage_addr:08X}..0x{:08X} is unreadable or actively changing between ticks (live BSS/ISR).",
+            stage_addr + padded_len
+        )));
+        return Ok(None);
+    }
+    sink(Event::Log(format!(
+        "  tight-SRAM Stage 0 (desc 0x{desc:08X} > primary 0x{:08X}): staging {} B in static upper SRAM 0x{stage_addr:08X}..0x{:08X}.",
+        layout.can_user_load_addr,
+        combined.len(),
+        stage_addr + padded_len
+    )));
+    let staged = StagedRoutine {
+        desc,
+        stage_addr,
+        stage_bytes: combined,
+        o_exec,
+        can_loaded: None,
+    };
+    if let Err(err) = staged.stage_desc(br, false, sink) {
+        sink(Event::Log(format!(
+            "  failed to stage Stage 0 in upper SRAM at 0x{stage_addr:08X}: {err}."
         )));
         return Ok(None);
     }

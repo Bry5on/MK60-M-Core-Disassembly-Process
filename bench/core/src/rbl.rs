@@ -5805,40 +5805,6 @@ pub fn sbl_update_in_place(
     sbl_update_in_place_baud(sess, cfg, kline_only, None)
 }
 
-/// Phase 3 `sbl-update`: Cold-boot knock into an installed Layer 2 Recovery Bootloader, check
-/// whether it matches the latest embedded image, and update it in-place via `0x0E CHAIN_SRAM`
-/// (zero OEM mfg knock, Block 0 untouched).
-#[allow(clippy::too_many_arguments)]
-pub fn sbl_update_op(
-    br: &mut Bridge,
-    cycle_relay: bool,
-    off_ms: u64,
-    kline_only: bool,
-    force: bool,
-    knock_baud: u32,
-    sink: Sink,
-) -> Result<()> {
-    let mut sess = connect_knock_at_baud(br, cycle_relay, off_ms, 3000, kline_only, knock_baud, sink)?;
-    let st = check_rbl_status(&mut sess)?;
-    ensure!(st.present, "Second-to-last block does not contain a valid RBL3 Recovery Bootloader");
-    if st.up_to_date && !force {
-        sess.log(format!(
-            "sbl-update: installed Recovery Bootloader is ALREADY up to date (CRC=0x{:08X}, perr=0).",
-            st.live_crc
-        ));
-        sess.close();
-        return Ok(());
-    }
-    sess.log(format!(
-        "sbl-update: live CRC=0x{:08X} (perr={}) vs latest CRC=0x{:08X} -> updating in-place...",
-        st.live_crc, st.live_perr, st.latest_crc
-    ));
-    let post_exec_baud = if knock_baud == 4800 { Some(9600) } else { None };
-    sbl_update_in_place_baud(&mut sess, st.cfg, kline_only, post_exec_baud)?;
-    sess.close();
-    Ok(())
-}
-
 /// Hook Block 0 on an ALREADY-OPEN flash-resident Layer 2 session (never uses Layer 1 SRAM SBL!).
 /// Extensively validates the installed flash Recovery Bootloader (`RBL3` header, `CRC_BLOCK(stl_blk)`
 /// exact match with `perr == 0`, `EPEE == 1`, `fault_pc == 0`, advancing ASIC kicks, `0x000002FC`
@@ -5981,12 +5947,13 @@ pub fn sbl_install_hook_auto_op(
 }
 
 /// Update an already-connected Layer 2 session (checking version, updating in-place via
-/// `0x0E CHAIN_SRAM` if outdated, and optionally adding the Block 0 boot hook if currently unhooked).
+/// `0x0E CHAIN_SRAM` if outdated or `force == true`, and optionally adding the Block 0 boot hook if currently unhooked).
 /// Leaves `sess` OPEN so callers can either keep a live Bootloader Session running or call `sess.close()`.
 pub fn sbl_update_on_session<F>(
     sess: &mut SblSession,
     backup_dir: &Path,
     kline_only: bool,
+    force: bool,
     mut on_add_hook: F,
 ) -> Result<()>
 where
@@ -6000,9 +5967,10 @@ where
     let meta_raw = sess.read_mem(RBL_META_ADDR, RBL_META_SIZE as u16)?;
     let blk0_hooked = SblMeta::parse(&meta_raw).is_ok();
 
-    if !st.up_to_date {
+    if !st.up_to_date || force {
         sess.log(format!(
-            "Installed Recovery Bootloader is outdated (live=0x{:08X} perr={}, latest=0x{:08X}) — updating in-place via 0x0E CHAIN_SRAM...",
+            "Installed Recovery Bootloader {} (live=0x{:08X} perr={}, latest=0x{:08X}) — updating in-place via 0x0E CHAIN_SRAM...",
+            if st.up_to_date { "matches latest (--force)" } else { "is outdated" },
             st.live_crc, st.live_perr, st.latest_crc
         ));
         sbl_update_in_place(sess, st.cfg, kline_only)?;
@@ -6023,7 +5991,7 @@ where
 /// Unified `Install/Update Bootloader` workflow (doubles as recovery) shared by GUI and CLI:
 /// 1. Checks for an installed Layer 2 Recovery Bootloader via 9600-baud knock (hooked) OR OEM mfg
 ///    + tiny RAM jump stub (unhooked):
-///    - If installed & outdated: updates Layer 2 in-place via `0x0E CHAIN_SRAM` -> Layer 1 in SRAM.
+///    - If installed & outdated (or `force == true`): updates Layer 2 in-place via `0x0E CHAIN_SRAM` -> Layer 1 in SRAM.
 ///    - If installed without a Block 0 boot hook: resolves `hook_override.unwrap_or_else(|| on_hook_prompt(&mut sess))`.
 /// 2. If no Layer 2 Recovery Bootloader is present (stock module, reusing the ALREADY-OPEN OEM mfg
 ///    session with zero extra ignition cycles!):
@@ -6045,6 +6013,7 @@ pub fn sbl_install_or_update_op<F>(
     attempts: u64,
     auto_ign: bool,
     kline_only: bool,
+    force: bool,
     cancel: &AtomicBool,
     mut on_hook_prompt: F,
     sink: Sink,
@@ -6054,7 +6023,7 @@ where
 {
     // Phase 1: Check whether a hooked (or already-waiting) Layer 2 Recovery Bootloader answers knock
     if let Some(mut sess) = connect_knock_auto(br, auto_ign, off_ms, threshold_mv, true, kline_only, sink)? {
-        sbl_update_on_session(&mut sess, backup_dir, kline_only, |s| {
+        sbl_update_on_session(&mut sess, backup_dir, kline_only, force, |s| {
             hook_override.unwrap_or_else(|| on_hook_prompt(s))
         })?;
         sess.close();
@@ -6098,7 +6067,7 @@ where
         "Bootstrapping transient SRAM SBL (Layer 1) to inspect/install Layer 2 safely..."
             .into(),
     ));
-    let mut sess = SblSession::connect_transient_on_live_mfg(br, flash_size, kline_only, sink)?;
+    let mut sess = SblSession::connect_transient_on_live_mfg(br, flash_size, kline_only, false, sink)?;
     let sbl_base = flash_size - 0x0001_0000;
     let stl_blk = ((flash_size >> 15) - 2) as u8;
 
@@ -6131,7 +6100,7 @@ where
     let mut already_installed = false;
     if ff != 0xFFFF_FFFF {
         let (got_stl_crc, stl_perr) = sess.crc_block(stl_blk)?;
-        if got_stl_crc == exp_stl_crc && stl_perr == 0 {
+        if got_stl_crc == exp_stl_crc && stl_perr == 0 && !force {
             already_installed = true;
         } else {
             let hdr = sess.read_mem(sbl_base + 4, 4)?;
@@ -6851,6 +6820,7 @@ pub fn sbl_dump_shadow_op(
     auto_ign: bool,
     kline_only: bool,
     skip_rbl_knock: bool,
+    allow_stage0: bool,
     sink: Sink,
 ) -> Result<()> {
     let knock_nonce = if skip_rbl_knock {
@@ -6897,7 +6867,7 @@ pub fn sbl_dump_shadow_op(
             sink(Event::Log(
                 "dump-shadow: no Recovery Bootloader installed — launching transient SRAM SBL (read-only, zero flash writes)...".into(),
             ));
-            SblSession::connect_transient_on_live_mfg(br, flash_size, kline_only, sink)?
+            SblSession::connect_transient_on_live_mfg(br, flash_size, kline_only, allow_stage0, sink)?
         }
     };
 
@@ -6946,6 +6916,396 @@ pub fn sbl_dump_shadow_op(
         out_dir.display()
     ));
     sess.close();
+    Ok(())
+}
+
+/// CSV header written by `sbl_endurance_test_op`. Every completed (or failed) P/E cycle appends
+/// one flushed row, and re-running against an existing CSV auto-resumes from `last_cycle + 1`.
+pub const ENDURANCE_CSV_HEADER: &str = "cycle,timestamp_unix_s,elapsed_s,block,pattern,vbat_mv,erase_main_pulses,erase_par_pulses,erase_ms,check_ff_ok,prog_par_pulses,prog_main_pulses,max_chunk_par_pulses,max_chunk_main_pulses,max_chunk_offset,prog_ms,crc_expected,crc_actual,crc_ok,perr,cycle_total_ms,kicks,fault_pc,status,fail_offset";
+
+/// Inspect an existing endurance CSV (if any) and return `(next_cycle, needs_header)`.
+/// If the file does not exist or is empty, returns `(1, true)`.
+fn endurance_csv_next_cycle(path: &Path) -> Result<(u32, bool)> {
+    if !path.exists() {
+        return Ok((1, true));
+    }
+    let text = fs::read_to_string(path)
+        .with_context(|| format!("read existing endurance CSV {}", path.display()))?;
+    if text.trim().is_empty() {
+        return Ok((1, true));
+    }
+    let mut last_cycle = 0u32;
+    for line in text.lines().skip(1) {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some(first) = trimmed.split(',').next() {
+            if let Ok(c) = first.trim().parse::<u32>() {
+                last_cycle = last_cycle.max(c);
+            }
+        }
+    }
+    Ok((last_cycle + 1, false))
+}
+
+/// Build the 512 B repeating chunk and 32 KB block IEEE CRC32 for a 16-bit big-endian pattern word.
+/// Alternating `0x0001` (odd cycles) and `0x0002` (even cycles) programs 15/16 main bits per word
+/// (93.75% per cycle, 100% every 2 cycles) and 100% of odd-parity bits (every word has popcount 1,
+/// so CMFR odd parity = 0 -> programmed every single cycle!).
+fn endurance_pattern_chunk(pattern_word: u16) -> ([u8; SBL_BUF_SIZE], u32, u32) {
+    let be = pattern_word.to_be_bytes();
+    let mut chunk = [0u8; SBL_BUF_SIZE];
+    for pair in chunk.chunks_exact_mut(2) {
+        pair[0] = be[0];
+        pair[1] = be[1];
+    }
+    let chunk_crc = ieee_crc32(&chunk);
+    let mut full_blk = Vec::with_capacity(32768);
+    for _ in 0..(32768 / SBL_BUF_SIZE) {
+        full_blk.extend_from_slice(&chunk);
+    }
+    let block_crc = ieee_crc32(&full_blk);
+    (chunk, chunk_crc, block_crc)
+}
+
+fn sanitize_csv_status(s: &str) -> String {
+    s.chars()
+        .map(|c| match c {
+            ',' | '\r' | '\n' => ';',
+            _ => c,
+        })
+        .collect()
+}
+
+/// Bench-only CMFR flash endurance stress test on a single non-critical 32 KB block.
+///
+/// Repeatedly erases `block` (`ERASE_BLOCK` + `CHECK_FF`), programs all 32 KB (`64 × 512 B`)
+/// with alternating `0x0001` / `0x0002` words (15/16 main bits + 100% parity bits programmed per
+/// cycle; 100% of all main + parity cells exercised every 2 cycles), verifies full-block IEEE CRC32
+/// and hardware parity errors (`CRC_BLOCK`), and appends a flushed telemetry row to `csv_path`.
+///
+/// Hard-refuses Block `0` and Block `8` (shadow rows), the RBL home block (`num_blocks - 2`),
+/// and the last block (`num_blocks - 1`, `PROT`/`PMNL`).
+#[allow(clippy::too_many_arguments)]
+pub fn sbl_endurance_test_op(
+    br: &mut Bridge,
+    block: u8,
+    cycles: u32,
+    csv_path: &Path,
+    off_ms: u64,
+    threshold_mv: u16,
+    auto_ign: bool,
+    kline_only: bool,
+    skip_rbl_knock: bool,
+    allow_stage0: bool,
+    continue_on_error: bool,
+    sink: Sink,
+) -> Result<()> {
+    use std::io::Write;
+
+    ensure!(cycles > 0, "sbl-endurance-test: --cycles must be >= 1");
+    ensure!(
+        (block & 7) != 0,
+        "sbl-endurance-test: refusing Block {block} (Bank {} shadow-row block 0/8 is protected)",
+        block >> 3
+    );
+
+    let (start_cycle, needs_header) = endurance_csv_next_cycle(csv_path)?;
+    if let Some(parent) = csv_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)
+                .with_context(|| format!("create CSV directory {}", parent.display()))?;
+        }
+    }
+
+    let knock_nonce = if skip_rbl_knock {
+        sink(Event::Log(
+            "sbl-endurance-test (--no-rbl): skipping RBL knock and entering OEM manufacturing mode directly..."
+                .into(),
+        ));
+        None
+    } else {
+        let n = probe_knock_nonce_auto(br, auto_ign, off_ms, threshold_mv, true, sink)?;
+        if n.is_none() {
+            if ops::cancel_requested() {
+                return Ok(());
+            }
+            log_no_hook_entering_mfg(br, auto_ign, "run CMFR endurance stress test via SRAM SBL", sink);
+        }
+        n
+    };
+
+    let mut sess = if let Some(nonce) = knock_nonce {
+        complete_knock_handshake(br, nonce, 9600, kline_only, sink)?
+    } else {
+        br.can_close().ok();
+        if ops::mfg_enter(br, off_ms, threshold_mv, 40, 4, b'0', 4800, 1, auto_ign, sink)?.is_none() {
+            if !auto_ign && !br.kind().is_cable() {
+                br.relay_set(false).ok();
+                sink(Event::Ign(false));
+            }
+            if ops::cancel_requested() {
+                return Ok(());
+            }
+            anyhow::bail!("sbl-endurance-test: could not enter OEM manufacturing mode.");
+        }
+        std::thread::sleep(Duration::from_millis(200));
+        let flash_size = ops::detect_flash_top(br, "sbl-endurance-test auto-size", sink);
+        ensure!(
+            flash_size == 262_144 || flash_size == 524_288,
+            "sbl-endurance-test: unsupported flash size {} KB (expected 256 KB or 512 KB CMFR module)",
+            flash_size / 1024
+        );
+        if has_rbl3_on_live_mfg(br, flash_size) {
+            jump_to_rbl_on_live_mfg(br, flash_size, kline_only, sink)?
+        } else {
+            sink(Event::Log(
+                "sbl-endurance-test: launching transient SRAM SBL...".into(),
+            ));
+            SblSession::connect_transient_on_live_mfg(br, flash_size, kline_only, allow_stage0, sink)?
+        }
+    };
+
+    let flash_kb = sess.flash_size / 1024;
+    let num_blocks = (sess.flash_size >> 15) as u8;
+    let stl_blk = num_blocks - 2;
+    let last_blk = num_blocks - 1;
+    if block >= num_blocks || block == stl_blk || block == last_blk {
+        sess.close();
+        anyhow::bail!(
+            "sbl-endurance-test: refusing Block {block} on {flash_kb} KB module (valid stress-test blocks: 1..{} excluding 0, 8, {stl_blk} [RBL], {last_blk} [PROT])",
+            num_blocks - 1
+        );
+    }
+
+    let mut csv_file = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(csv_path)
+        .with_context(|| format!("open endurance CSV {}", csv_path.display()))?;
+    if needs_header {
+        writeln!(csv_file, "{ENDURANCE_CSV_HEADER}")?;
+        csv_file.flush()?;
+    }
+
+    let pat_odd = endurance_pattern_chunk(0x0001);
+    let pat_even = endurance_pattern_chunk(0x0002);
+    let block_base = (block as u32) << 15;
+    let end_cycle = start_cycle + cycles - 1;
+
+    sess.log(format!(
+        "sbl-endurance-test: Block {block} (0x{block_base:06X}..0x{:06X}), {} KB flash, {} KB SRAM, {:?}, cycles {start_cycle}..={end_cycle} -> {}",
+        block_base + 0x7FFF,
+        sess.flash_size / 1024,
+        sess.sram_size / 1024,
+        sess.transport,
+        csv_path.display()
+    ));
+
+    let run_t0 = Instant::now();
+    let mut ok_count = 0u32;
+    let mut fail_count = 0u32;
+    let mut first_err: Option<anyhow::Error> = None;
+
+    for cycle in start_cycle..=end_cycle {
+        if ops::cancel_requested() {
+            sess.log(format!("sbl-endurance-test: cancelled before cycle {cycle}."));
+            break;
+        }
+
+        let cyc_t0 = Instant::now();
+        let unix_s = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs_f64();
+        let elapsed_s = run_t0.elapsed().as_secs_f64();
+
+        let (pat_word, (chunk, chunk_crc, exp_block_crc)) = if (cycle & 1) == 1 {
+            (0x0001u16, &pat_odd)
+        } else {
+            (0x0002u16, &pat_even)
+        };
+
+        let vbat_mv: u16 = if !sess.br.kind().is_cable() {
+            sess.br
+                .read_12v_in()
+                .or_else(|_| sess.br.adc_read())
+                .unwrap_or(0)
+        } else {
+            0
+        };
+
+        let mut erase_main_pulses: u16 = 0;
+        let mut erase_par_pulses: u16 = 0;
+        let erase_ms: u128;
+        let mut check_ff_ok: u8 = 0;
+        let mut prog_par_pulses: u32 = 0;
+        let mut prog_main_pulses: u32 = 0;
+        let mut max_chunk_par: u16 = 0;
+        let mut max_chunk_main: u16 = 0;
+        let mut max_chunk_off: u32 = 0;
+        let mut prog_ms: u128 = 0;
+        let mut crc_actual: u32 = 0;
+        let mut crc_ok: u8 = 0;
+        let mut perr: u32 = 0;
+        let mut status = "OK".to_string();
+        let mut fail_offset = String::new();
+        let mut cyc_err: Option<anyhow::Error> = None;
+
+        // 1) Erase full 32 KB block (main + parity arrays)
+        let t_er = Instant::now();
+        match sess.erase_block(block, 0, 0) {
+            Ok((pm, pp, _sh)) => {
+                erase_main_pulses = pm;
+                erase_par_pulses = pp;
+                erase_ms = t_er.elapsed().as_millis();
+            }
+            Err(e) => {
+                erase_ms = t_er.elapsed().as_millis();
+                status = sanitize_csv_status(&format!("ERASE_ERR: {e}"));
+                cyc_err = Some(e);
+            }
+        }
+
+        // 2) Verify all 32 KB main + parity bits are erased (CHECK_FF returns 0xFFFFFFFF if clean)
+        if cyc_err.is_none() {
+            match sess.check_ff(block) {
+                Ok(0xFFFF_FFFF) => {
+                    check_ff_ok = 1;
+                }
+                Ok(off) => {
+                    fail_offset = format!("0x{off:04X}");
+                    let msg = format!("CHECK_FF non-FF at +0x{off:04X}");
+                    status = sanitize_csv_status(&msg);
+                    cyc_err = Some(anyhow!("{msg}"));
+                }
+                Err(e) => {
+                    status = sanitize_csv_status(&format!("CHECK_FF_ERR: {e}"));
+                    cyc_err = Some(e);
+                }
+            }
+        }
+
+        // 3) Program 64 × 512 B chunks (load staging buffer once; prog_buf re-verifies CRC32 every call)
+        if cyc_err.is_none() {
+            let t_pr = Instant::now();
+            match sess.load_buf(0, chunk) {
+                Ok(got_crc) if got_crc == *chunk_crc => {
+                    let mut best_score = 0u32;
+                    for chunk_idx in 0u32..(32768 / SBL_BUF_SIZE as u32) {
+                        let off = chunk_idx * (SBL_BUF_SIZE as u32);
+                        let addr = block_base + off;
+                        match sess.prog_buf(addr, SBL_BUF_SIZE as u16, *chunk_crc, 0) {
+                            Ok((pp, pm)) => {
+                                prog_par_pulses += pp as u32;
+                                prog_main_pulses += pm as u32;
+                                if pp > max_chunk_par {
+                                    max_chunk_par = pp;
+                                }
+                                if pm > max_chunk_main {
+                                    max_chunk_main = pm;
+                                }
+                                let score = (pm as u32) + (pp as u32);
+                                if score > best_score {
+                                    best_score = score;
+                                    max_chunk_off = off;
+                                }
+                            }
+                            Err(e) => {
+                                fail_offset = format!("0x{off:04X}");
+                                status = sanitize_csv_status(&format!("PROG_ERR: {e}"));
+                                cyc_err = Some(e);
+                                break;
+                            }
+                        }
+                    }
+                }
+                Ok(got_crc) => {
+                    let msg = format!("LOAD_BUF CRC mismatch (got 0x{got_crc:08X}, exp 0x{chunk_crc:08X})");
+                    status = sanitize_csv_status(&msg);
+                    cyc_err = Some(anyhow!("{msg}"));
+                }
+                Err(e) => {
+                    status = sanitize_csv_status(&format!("LOAD_BUF_ERR: {e}"));
+                    cyc_err = Some(e);
+                }
+            }
+            prog_ms = t_pr.elapsed().as_millis();
+        }
+
+        // 4) Full-block IEEE CRC32 + hardware parity error check
+        if cyc_err.is_none() {
+            match sess.crc_block(block) {
+                Ok((crc, p)) => {
+                    crc_actual = crc;
+                    perr = p;
+                    if crc == *exp_block_crc && p == 0 {
+                        crc_ok = 1;
+                    } else {
+                        let msg = format!(
+                            "VERIFY_FAIL: crc=0x{crc:08X} (exp 0x{exp_block_crc:08X}), perr={p}"
+                        );
+                        status = sanitize_csv_status(&msg);
+                        cyc_err = Some(anyhow!("{msg}"));
+                    }
+                }
+                Err(e) => {
+                    status = sanitize_csv_status(&format!("CRC_ERR: {e}"));
+                    cyc_err = Some(e);
+                }
+            }
+        }
+
+        // 5) Best-effort PING to capture Safety ASIC kicks + fault_pc (also confirms link is alive)
+        let ping_res = sess.ping_once(Duration::from_millis(500));
+        let (kicks, fault_pc, link_alive) = match ping_res {
+            Ok(p) => (p.asic_kicks, p.fault_pc, true),
+            Err(_) => (0, 0, false),
+        };
+        let cycle_total_ms = cyc_t0.elapsed().as_millis();
+
+        writeln!(
+            csv_file,
+            "{cycle},{unix_s:.3},{elapsed_s:.3},{block},0x{pat_word:04X},{vbat_mv},{erase_main_pulses},{erase_par_pulses},{erase_ms},{check_ff_ok},{prog_par_pulses},{prog_main_pulses},{max_chunk_par},{max_chunk_main},0x{max_chunk_off:04X},{prog_ms},0x{exp_block_crc:08X},0x{crc_actual:08X},{crc_ok},{perr},{cycle_total_ms},{kicks},0x{fault_pc:08X},{status},{fail_offset}"
+        )?;
+        csv_file.flush()?;
+
+        if let Some(e) = cyc_err {
+            fail_count += 1;
+            sess.log(format!(
+                "  [cycle {cycle}/{end_cycle}] FAIL pat=0x{pat_word:04X} vbat={vbat_mv}mV er={erase_main_pulses}m/{erase_par_pulses}p({erase_ms}ms) pr={prog_main_pulses}m/{prog_par_pulses}p({prog_ms}ms) perr={perr} status={status} off={fail_offset}"
+            ));
+            if first_err.is_none() {
+                first_err = Some(anyhow!("cycle {cycle} failed: {e}"));
+            }
+            if !continue_on_error || !link_alive {
+                if !link_alive {
+                    sess.log("  SBL link lost (PING failed) — stopping endurance test.".into());
+                }
+                break;
+            }
+        } else {
+            ok_count += 1;
+            sess.log(format!(
+                "  [cycle {cycle}/{end_cycle}] OK pat=0x{pat_word:04X} vbat={vbat_mv}mV er={erase_main_pulses}m/{erase_par_pulses}p({erase_ms}ms) pr={prog_main_pulses}m/{prog_par_pulses}p [max {max_chunk_main}m/{max_chunk_par}p @+0x{max_chunk_off:04X}] ({prog_ms}ms) perr={perr} total={cycle_total_ms}ms"
+            ));
+        }
+    }
+
+    sess.log(format!(
+        "sbl-endurance-test DONE: ok={ok_count}, fail={fail_count}, elapsed={:.1}s, retries=[{}], csv={}",
+        run_t0.elapsed().as_secs_f64(),
+        sess.stats.summary(),
+        csv_path.display()
+    ));
+    sess.close();
+
+    if let Some(err) = first_err {
+        if !continue_on_error {
+            return Err(err);
+        }
+    }
     Ok(())
 }
 
@@ -7161,5 +7521,35 @@ mod tests {
                 "*(u32*)orig_vec0=0x{bad_code:08X} should have been rejected"
             );
         }
+    }
+
+    #[test]
+    fn endurance_pattern_and_csv_resume_helpers() {
+        let (c1, crc1, blk1) = endurance_pattern_chunk(0x0001);
+        let (c2, crc2, blk2) = endurance_pattern_chunk(0x0002);
+        assert_eq!(c1.len(), SBL_BUF_SIZE);
+        assert_eq!(&c1[0..4], &[0x00, 0x01, 0x00, 0x01]);
+        assert_eq!(&c2[0..4], &[0x00, 0x02, 0x00, 0x02]);
+        assert_ne!(crc1, crc2);
+        assert_ne!(blk1, blk2);
+        // Every 16-bit word in both patterns has odd popcount (1), so odd parity = 0 (programmed!)
+        for w in [0x0001u16, 0x0002u16] {
+            assert_eq!(w.count_ones(), 1);
+        }
+        // Combining two cycles covers 100% of all 16 bit positions (0x0001 & 0x0002 == 0).
+        assert_eq!(0x0001u16 & 0x0002u16, 0);
+
+        assert_eq!(sanitize_csv_status("a,b\nc\rd"), "a;b;c;d");
+
+        let tmp = std::env::temp_dir().join(format!(
+            "mk60_endurance_test_{}.csv",
+            std::process::id()
+        ));
+        let _ = fs::remove_file(&tmp);
+        assert_eq!(endurance_csv_next_cycle(&tmp).unwrap(), (1, true));
+        fs::write(&tmp, format!("{ENDURANCE_CSV_HEADER}\n1,0.0,0.0,5,0x0001\n42,1.0,1.0,5,0x0002\n"))
+            .unwrap();
+        assert_eq!(endurance_csv_next_cycle(&tmp).unwrap(), (43, false));
+        let _ = fs::remove_file(&tmp);
     }
 }

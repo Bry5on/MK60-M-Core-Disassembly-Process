@@ -7,6 +7,7 @@
 // Windows: hide the console window for release builds (a GUI app shouldn't spawn a terminal), but
 // keep it in debug builds so panics/logs are visible while developing. No-op on macOS/Linux.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+#![cfg_attr(not(feature = "dev-tools"), allow(dead_code, unused_imports))]
 
 use e46_mk60_tool_flash as flash;
 
@@ -772,6 +773,7 @@ impl App {
                                     &mut sess,
                                     &backup_dir,
                                     ko,
+                                    false,
                                     move |s| prompt_boot_hook_blocking(&tx_p, s),
                                 );
                                 let _ = tx.send(Msg::RblOpDone(op_res.map_err(|e| e.to_string())));
@@ -2107,6 +2109,7 @@ impl eframe::App for App {
             let idle = busy_free && !cable;
             let idle_k = busy_free;
             let rbl_action_ok = !self.busy && !mfg_on;
+            #[cfg(feature = "dev-tools")]
             let mfg_action_ok = !self.busy && !rbl_on;
             // The "external ignition edge" flag the mfg ops take: on a cable it's auto-respond-to-ignition
             // (default on); on the Gauge.S it's on-car mode (default on = manual key cycle).
@@ -2279,6 +2282,7 @@ impl eframe::App for App {
                                 4,
                                 auto_ign,
                                 !use_can_flash,
+                                false,
                                 &cancel,
                                 move |s| prompt_boot_hook_blocking(&tx_p, s),
                                 &mut sink,
@@ -2288,6 +2292,7 @@ impl eframe::App for App {
                 }
             }
             if rbl_on {
+                #[cfg(feature = "dev-tools")]
                 if !self.link.is_cable()
                     && ui
                         .add_enabled(!self.busy, egui::Button::new("Boot to Mfg Diag").min_size(big))
@@ -2738,7 +2743,9 @@ impl eframe::App for App {
                 }
             }
 
-            // 4. KWP (K-line only)
+            // 4. KWP (K-line only, dev-tools)
+            #[cfg(feature = "dev-tools")]
+            {
             ui.add_space(8.0);
             ui.separator();
             ui.add_space(4.0);
@@ -2760,6 +2767,7 @@ impl eframe::App for App {
                     Err(e) => self.log(format!("bad KWP bytes: {e}")),
                 }
             }
+            }
 
             // 5. CAN (Gauge.S only)
             if !cable {
@@ -2777,6 +2785,7 @@ impl eframe::App for App {
                     );
                 });
                 let scan_ms = self.scan_ms.parse::<u64>().unwrap_or(3000);
+                #[cfg(feature = "dev-tools")]
                 if ui.add_enabled(idle, egui::Button::new("Sniff").min_size(big)).clicked() {
                     self.can.clear();
                     self.show_can_monitor = true;
@@ -2930,7 +2939,9 @@ impl eframe::App for App {
                 });
             }
 
-            // 8. MFG EXEC
+            // 8. MFG EXEC (dev-tools)
+            #[cfg(feature = "dev-tools")]
+            {
             ui.add_space(8.0);
             ui.separator();
             ui.add_space(4.0);
@@ -3075,6 +3086,7 @@ impl eframe::App for App {
                     }
                     Err(e) => self.log(format!("mfg exec: {} - {e}", if as_hex { "bad hex" } else { "assembly error" })),
                 }
+            }
             }
 
             }); // close Advanced (collapsible)

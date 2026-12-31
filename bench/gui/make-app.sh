@@ -4,12 +4,44 @@
 #              transfer-safe ditto archive for sending the app to another Mac.
 #   - Windows: "E46 MK60 Tool x64.exe" and "E46 MK60 Tool arm64.exe", cross-compiled via
 #              cargo-xwin with a static CRT (when it is installed).
+# Usage:
+#   ./make-app.sh              # End-user release build (default; omits dev-tools controls)
+#   ./make-app.sh --dev        # Dev build (--features dev-tools); replaces existing build in place
+#
 # All embed the same freshly-refreshed firmware. Re-run after code changes to refresh everything.
 # See BUILD_WINDOWS.md for the one-time cargo-xwin setup.
 set -euo pipefail
 cd "$(dirname "$0")"
 
-APP="E46 MK60 Tool.app"
+DEV_TOOLS=0
+for arg in "$@"; do
+  case "$arg" in
+    --dev|--dev-tools)
+      DEV_TOOLS=1
+      ;;
+    -h|--help)
+      echo "Usage: $0 [--dev|--dev-tools]"
+      echo "  (default)          Build end-user release artifacts (no dev-tools controls)"
+      echo "  --dev, --dev-tools Build with --features dev-tools (replaces existing artifacts in place)"
+      exit 0
+      ;;
+    *)
+      echo "Unknown option: $arg (use --dev / --dev-tools or --help)" >&2
+      exit 1
+      ;;
+  esac
+done
+
+NAME="E46 MK60 Tool"
+if [ "$DEV_TOOLS" -eq 1 ]; then
+  CARGO_FEAT=(--features dev-tools)
+  echo "=== Building DEV-TOOLS release (--features dev-tools) ==="
+else
+  CARGO_FEAT=()
+  echo "=== Building END-USER release (default features, no dev-tools) ==="
+fi
+
+APP="$NAME.app"
 BIN="e46-mk60-tool-gui"
 # Windows cross targets -> output-name label. 64-bit Intel/AMD and 64-bit ARM.
 WIN_TARGETS=("x86_64-pc-windows-msvc:x64" "aarch64-pc-windows-msvc:arm64")
@@ -31,20 +63,20 @@ done
 BA="$HOME/.platformio/packages/framework-arduinoespressif32/tools/partitions/boot_app0.bin"
 [ -f "$BA" ] && cp "$BA" firmware/
 
-RUSTFLAGS="$REMAP" cargo build --release
+RUSTFLAGS="$REMAP" cargo build --release ${CARGO_FEAT[@]+"${CARGO_FEAT[@]}"}
 
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp "target/release/$BIN" "$APP/Contents/MacOS/$BIN"
 chmod +x "$APP/Contents/MacOS/$BIN"
 
-cat > "$APP/Contents/Info.plist" <<'PLIST'
+cat > "$APP/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-  <key>CFBundleName</key><string>E46 MK60 Tool</string>
-  <key>CFBundleDisplayName</key><string>E46 MK60 Tool</string>
+  <key>CFBundleName</key><string>$NAME</string>
+  <key>CFBundleDisplayName</key><string>$NAME</string>
   <key>CFBundleIdentifier</key><string>com.e46mk60.tool</string>
   <key>CFBundleVersion</key><string>0.1.0</string>
   <key>CFBundleShortVersionString</key><string>0.1.0</string>
@@ -76,9 +108,9 @@ echo "built: $PWD/$ZIP"
 if [ -x "$HOME/.cargo/bin/cargo-xwin" ]; then
   rm -f "E46 MK60 Tool.exe" # drop the old unlabeled artifact from before the x64/arm64 split
   for pair in "${WIN_TARGETS[@]}"; do
-    t="${pair%%:*}"; label="${pair##*:}"; out="E46 MK60 Tool $label.exe"
-    PATH="$HOME/.cargo/bin:$PATH" RUSTFLAGS="-C target-feature=+crt-static $REMAP" \
-      cargo xwin build --release --target "$t"
+    t="${pair%%:*}"; label="${pair##*:}"; out="$NAME $label.exe"
+    PATH="$HOME/.cargo/bin:$PATH" RUSTFLAGS="-C target-feature=+crt-static -C link-arg=/ignore:4099 $REMAP" \
+      cargo xwin build --release ${CARGO_FEAT[@]+"${CARGO_FEAT[@]}"} --target "$t"
     cp "target/$t/release/$BIN.exe" "$out"
     echo "built: $PWD/$out"
   done
